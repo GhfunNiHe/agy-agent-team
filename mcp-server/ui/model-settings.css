@@ -1,0 +1,265 @@
+/* Share the settings palette and scroll container; only discovery results scroll locally. */
+.ms-panel {
+  container-type: inline-size;
+  display: grid;
+  gap: 12px;
+  min-inline-size: 0;
+  color: var(--ink);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.ms-panel :is(h3, h4, h5, p) { margin: 0; }
+.ms-panel .ms-heading { font-size: 14px; font-weight: 700; }
+.ms-panel .ms-subheading { padding: 0; font-size: 12.5px; font-weight: 650; }
+.ms-panel .ms-caption { color: var(--muted); font-size: 11px; }
+.ms-panel .ms-mono { font-family: var(--font-mono); }
+.ms-panel .ms-empty { color: var(--muted); padding: 10px 12px; border: 1px dashed var(--line); border-radius: 12px; }
+.ms-panel :is(.ms-status, .ms-new-mount, .ms-list):empty { display: none; }
+.ms-panel .ms-status { color: var(--muted); font-size: 11.5px; }
+.ms-panel :is(.ms-error, .ms-auth-warn, .ms-auth-ready) { font-weight: 600; }
+.ms-panel .ms-error { color: color-mix(in srgb, var(--red) 52%, var(--ink)); }
+.ms-panel .ms-success { color: var(--ink); }
+.ms-panel .ms-auth-warn { color: color-mix(in srgb, var(--amber) 48%, var(--ink)); }
+.ms-panel .ms-auth-ready { color: color-mix(in srgb, var(--green) 48%, var(--ink)); }
+.ms-panel > .ms-button { justify-self: start; }
+
+.ms-panel :is(.ms-header, .ms-actions, .ms-provider-title) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-inline-size: 0;
+}
+.ms-panel .ms-header { justify-content: space-between; align-items: start; gap: 8px; }
+.ms-panel .ms-copy { display: grid; gap: 3px; flex: 1 1 132px; min-inline-size: 0; }
+.ms-panel .ms-provider { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.ms-panel .ms-provider .ms-copy { flex-basis: auto; }
+.ms-panel .ms-provider-actions { flex-shrink: 0; flex-wrap: nowrap; }
+.ms-panel .ms-credential {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--muted);
+  font-size: 11px;
+}
+.ms-panel .ms-credential::before {
+  content: "";
+  flex: 0 0 7px;
+  block-size: 7px;
+  border-radius: 50%;
+  border: 1px solid color-mix(in srgb, var(--amber) 65%, var(--ink));
+  background: var(--amber);
+}
+.ms-panel .ms-detected::before { background: var(--green); border-color: color-mix(in srgb, var(--green) 65%, var(--ink)); }
+
+.ms-panel .ms-list { display: grid; gap: 8px; min-inline-size: 0; }
+.ms-panel .ms-card {
+  display: grid;
+  gap: 10px;
+  min-inline-size: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--line-soft);
+  border-radius: 12px;
+  background: var(--bg-panel);
+}
+.ms-panel .ms-confirm {
+  display: grid;
+  gap: 6px;
+  border-block-start: 1px solid var(--line-soft);
+  padding-block-start: 8px;
+}
+
+.ms-panel .ms-button {
+  min-block-size: 33px;
+  max-inline-size: 100%;
+  padding: 5px 9px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--panel-raised);
+  color: var(--ink);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+.ms-panel .ms-primary { border-color: var(--ink); background: var(--ink); color: var(--bg); }
+.ms-panel .ms-quiet { border-color: transparent; background: transparent; }
+.ms-panel .ms-danger { color: color-mix(in srgb, var(--red) 52%, var(--ink)); }
+.ms-panel .ms-button:active:not(:disabled) { border-color: var(--gold); }
+.ms-panel :is(.ms-button, .ms-input):disabled { opacity: .55; cursor: not-allowed; }
+@media (hover: hover) and (pointer: fine) {
+  .ms-panel .ms-button:hover:not(:disabled) { border-color: var(--gold); }
+  .ms-panel .ms-option:hover { background: var(--bg-panel); }
+}
+
+.ms-panel .ms-editor {
+  display: grid;
+  gap: 10px;
+  min-inline-size: 0;
+  padding: 12px;
+  border: 1px solid var(--line-soft);
+  border-radius: 12px;
+  background: var(--panel);
+}
+.ms-panel :is(.ms-fields, .ms-toolset) {
+  min-inline-size: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.ms-panel .ms-fields { display: grid; gap: 9px; }
+.ms-panel .ms-fields > legend { margin-block-end: 7px; }
+.ms-panel .ms-mode {
+  width: fit-content;
+  max-inline-size: 100%;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--line-soft);
+  border-radius: 99px;
+  background: var(--bg-panel);
+}
+.ms-panel .ms-mode > .ms-button {
+  min-inline-size: 0;
+  border-color: transparent;
+  border-radius: inherit;
+  background: transparent;
+  color: var(--muted);
+}
+.ms-panel .ms-mode > [aria-pressed="true"] {
+  border-color: var(--line);
+  background: color-mix(in srgb, var(--ink) 10%, var(--bg-panel));
+  color: var(--ink);
+}
+.ms-panel .ms-mode-fixed { color: var(--muted); font-size: 11.5px; }
+.ms-panel :is(.ms-source-primary, .ms-provider-advanced-fields, .ms-field-grid) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  min-inline-size: 0;
+}
+.ms-panel .ms-source-primary > .ms-auth-hint { margin-block-start: -4px; }
+@container (min-width: 520px) {
+  .ms-panel .ms-field-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+.ms-panel .ms-field { display: grid; gap: 3px; align-content: start; min-inline-size: 0; }
+.ms-panel .ms-label { color: var(--ink); font-size: 11.5px; font-weight: 600; }
+.ms-panel .ms-input {
+  inline-size: 100%;
+  min-inline-size: 0;
+  min-block-size: 35px;
+  padding: 5px 7px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--bg-panel);
+  color: var(--ink);
+  font: inherit;
+}
+.ms-panel .ms-input::placeholder, .ms-panel .ms-input[readonly] { color: var(--muted); }
+.ms-panel .ms-input[readonly] { background: var(--panel); }
+.ms-panel [aria-invalid="true"] { border-color: var(--red); }
+.ms-panel .ms-check {
+  display: flex;
+  align-items: center;
+  min-inline-size: 0;
+  min-block-size: 28px;
+  gap: 6px;
+  cursor: pointer;
+}
+.ms-panel .ms-check input {
+  flex: 0 0 auto;
+  inline-size: 15px;
+  block-size: 15px;
+  margin: 0;
+  accent-color: var(--gold);
+}
+.ms-panel .ms-check:has(input:disabled) { opacity: .6; cursor: not-allowed; }
+.ms-panel .ms-manual-row { align-items: end; }
+.ms-panel .ms-manual-row > .ms-field { flex: 1 1 136px; }
+.ms-panel .ms-footer { justify-content: end; }
+
+.ms-panel :is(.ms-picker, .ms-model-section, .ms-models, .ms-model-detail) {
+  display: grid;
+  min-inline-size: 0;
+  gap: 7px;
+}
+.ms-panel .ms-model-section { border-block-start: 1px solid var(--line-soft); padding-block-start: 9px; }
+.ms-panel .ms-model-section .ms-header > .ms-copy { flex-basis: 125px; }
+.ms-panel .ms-picker {
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--bg-panel);
+}
+.ms-panel .ms-options {
+  max-block-size: min(235px, 40dvh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  padding: 3px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius);
+  background: var(--panel);
+}
+.ms-panel .ms-options > .ms-caption { padding: 6px; }
+.ms-panel .ms-picker > .ms-button { justify-self: start; }
+.ms-panel .ms-option { min-block-size: 33px; padding: 4px 5px; border-radius: var(--radius); }
+.ms-panel .ms-option:has(input:checked) { background: color-mix(in srgb, var(--gold) 8%, var(--panel)); }
+.ms-panel .ms-option-copy { display: grid; gap: 1px; min-inline-size: 0; }
+
+.ms-panel :is(.ms-provider-advanced, .ms-model-row) {
+  min-inline-size: 0;
+  border: 1px solid var(--line-soft);
+  border-radius: 8px;
+  background: var(--bg-panel);
+}
+.ms-panel .ms-model-row { position: relative; }
+.ms-panel .ms-model-row > .ms-button { position: absolute; inset-block-start: 2px; inset-inline-end: 4px; }
+.ms-panel :is(.ms-provider-advanced, .ms-model) > summary {
+  min-block-size: 35px;
+  padding: 7px 8px;
+  cursor: pointer;
+  font-weight: 600;
+}
+.ms-panel .ms-model > summary { padding-inline-end: 64px; }
+.ms-panel .ms-model-title { display: inline-grid; max-inline-size: calc(100% - 18px); gap: 1px; vertical-align: top; }
+.ms-panel :is(.ms-provider-advanced, .ms-model)[open] > summary { border-block-end: 1px solid var(--line-soft); }
+.ms-panel :is(.ms-provider-advanced-fields, .ms-model-detail) { padding: 8px; }
+.ms-panel .ms-tools {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 114px), 1fr));
+  gap: 0 6px;
+  min-inline-size: 0;
+  font-size: 10.5px;
+}
+/* Quick preset rows stay one per line on a 360px panel and never clip their labels. */
+.ms-panel .ms-tool-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-inline-size: 0;
+  margin-block: 7px 6px;
+}
+.ms-panel .ms-tool-presets > .ms-button {
+  flex: 1 1 64px;
+  min-inline-size: 0;
+  min-block-size: 28px;
+  padding: 3px 7px;
+  border-radius: 99px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+.ms-panel .ms-tool-presets > [aria-pressed="true"] {
+  border-color: var(--gold);
+  background: color-mix(in srgb, var(--gold) 12%, var(--panel));
+  color: var(--ink);
+}
+
+@media (forced-colors: active) {
+  .ms-panel .ms-mode > [aria-pressed="true"] { border-color: Highlight; }
+  .ms-panel .ms-tool-presets > [aria-pressed="true"] { border-color: Highlight; }
+  .ms-panel .ms-credential::before { border-color: CanvasText; }
+  .ms-panel .ms-detected::before { background: CanvasText; forced-color-adjust: none; }
+}

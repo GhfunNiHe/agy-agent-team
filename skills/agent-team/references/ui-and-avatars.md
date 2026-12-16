@@ -1,0 +1,126 @@
+# Agent Team UI, Aux Pane Sidecar, and Pixel Avatar Reference
+
+Read this reference when troubleshooting or customizing the `ui://task-board` MCP App, the `team-wake` Aux Pane Web UI Sidecar, or v2 avatar packs.
+
+## MCP App task board (`ui://task-board`) & Aux Pane Sidecar
+
+Resource `ui://task-board`, name `Agent Team · 任务看板`, MIME
+`text/html;profile=mcp-app`, served through MCP `resources/read` from
+`dist/ui/task-board.html`, at most 10 MiB, symlinks refused, `_meta.ui.csp`
+empty (default deny). `team_ui_open({workspace_root, board_id?})` mounts the
+side panel (`aux_pane`), returns `structuredContent` `{board_id,
+needs_selection?, message?}` plus an opaque 43-char `_meta.view_token` that is
+app-bound and must never appear in model-visible text. Multiple/no workspace
+roots return `needs_selection`; ask the human, do not retry the error. There
+is no UI entrypoint that reopens itself; if the UI cannot decide, it shows a
+message asking the user to have the Lead call `team_ui_open` again.
+
+When the `agent-team/team-wake` Sidecar is enabled (`has_web_ui: true`,
+`SIDECAR_UI_ENTRYPOINT_AUX_PANE`), the same UI runs persistently in the right
+Aux Pane over loopback HTTP + SSE (`127.0.0.1:$ANTIGRAVITY_SIDECAR_WEB_PORT`),
+auto-follows workspace/theme/conversation changes, and exposes read-only
+wide-screen member views (`/member/<boardId>/<memberId>`). Live runtime
+actions (`team_ui_member_action`, `team_ui_task_reassign_retry`,
+`team_ui_member_switch_model`) remain bound to the MCP process view or Lead.
+
+The hosted snapshot, avatar, and member-action tools require the view token.
+Invalid/expired/other-board tokens return compact `isError` text and no data.
+The avatar plane and pack preview tools accept an optional numeric `cursor`;
+the app follows `nextCursor` to merge subsequent bounded pages. In MCP App
+mode, the view polls `team_ui_get_snapshot` every 800ms while visible, pauses
+on `document.hidden`, cancels stale responses, and backs off on failure.
+The hosted app uses MCP `tools/call`, not a CDN. It renders untrusted text as
+`textContent`. When storage is available it remembers display preferences,
+not board data or view tokens. Board selection is scoped to the listed roots.
+Avatar art comes from
+`team_ui_get_avatars` on mounting, board selection or saving avatar settings;
+snapshots omit it. Send a message only when the snapshot says `can_message`
+(live external runtime); `kill` requires a human click and inline confirmation;
+never auto-message or auto-kill from polling. `team_ui_get_snapshot` also has a
+CLI form (`workspace_root`, `board_id?`) returning the same compact
+`UiSnapshot` JSON without a token; CLI cannot use tokens.
+
+The bounded snapshot includes nodes, edges, active tasks, an optional plan
+summary and `updatedAt`. A draft plan may include a bounded list of task
+subjects and optional write scopes. Full descriptions and avatar data are
+omitted. Task detail fetches the redacted description with `team_ui_task_diff`
+on demand, even outside Git. Worktree paths come only from a bound runtime,
+not from guessed paths. Without trustworthy Hook
+activity, fall back to board state. The lead is `lead`; an external member is
+addressed by `ext:<name>` only while its runtime is live. Message edges last
+5s; conflict edges require overlapping scopes of two in-progress tasks. The
+snapshot is read-only.
+
+## Pixel avatar topology & v2 packs
+
+One activity source: `.agent-team/<board_id>/activity.json`. External members
+write it from `pi-agent-core` `agent.subscribe`; native members write it via
+the `track-activity` Hook. `chibi-doll` is the default built-in pack. The
+second, `community-vendor-logos` v1.0.0, includes ten vendor PNGs and a
+trademark notice. Both are read-only. Avatar resolution supports 10+1
+standard model-family keys (`gemini`, `claude`, `openai`, `deepseek`, `kimi`,
+`qwen`, `zai`, `grok`, `minimax`, `llama`, `default`) with zero-config global
+matching and smooth fallback for stale `activePackId` values (`builtin`,
+`style1-bust`, `style2-chibi-doll`, or removed custom packs). Loose assets
+merge built-in, global `~/.gemini/config/agent-team/avatars`, and workspace
+`.agent-team/avatars`.
+
+Settings → 外观与头像 provides one active pack selector, nine-state preview,
+and global ZIP import. A successful ZIP import installs the pack globally and
+activates it immediately (`activate: true`); the UI reports that it is enabled
+globally. Packs use `avatar-packs/<id>/pack.json` under either config
+directory; see `AVATAR-PACK-SPEC.md`. An existing project selection still
+overrides the global one. When you switch to a global or built-in pack,
+the selector asks before clearing the project selection. The separate
+「清除项目单独设置」 button clears it without a second confirmation. Both
+actions preserve existing bindings. Member, role and `model:<alias>`
+mappings still work without per-binding controls. Unbound members fall
+back to pack mappings, standard keys and loose assets.
+
+### Local pixelizer script
+
+`node scripts/pixelize-avatars.mjs --input <dir> [--output <dir>] [--size 64]
+[--palette 48] [--global]`: `--input` must exist; `--output` defaults to
+`<cwd>/.agent-team/avatars` and is exclusive with `--global`
+(`~/.gemini/config/agent-team/avatars`); `--size` is 8..128, `--palette` 2..64.
+Sources are `<key>.(png|jpg|jpeg|webp)` with key `[a-z0-9][a-z0-9_-]{0,63}`:
+center-crop square, rotate, nearest-neighbor to `size×size`, palette quantize,
+keep alpha, strip metadata, atomic write `<key>.png`, and update `avatars.json`.
+Optional spritesheet sources `<key>-<state>.(png|jpg|jpeg|webp)` must be
+horizontal sheets (width = frames×height, frames 2..16); write
+`<key>-<state>.png` and `sprites[state]={src,frames,fps:6}`. `avatars.json` is
+`{defaultSize, mapping:{key:{mode: single|spritesheet, src, accent, label,
+sprites?}}}`; unknown keys get label=key and a stable auto accent; unlisted
+states fall back to `single`. V2 display/rendering modes inherit from the pack
+with per-avatar overrides; a sprite is a borderless transparent 64px (tight
+56px) image. Nine activity states animate with reduced-motion support. The
+member view loads PNG originals on demand. Use the script above for loose
+PNGs and sheets; pixelation needs optional `sharp`.
+
+### Topology interaction
+
+Lead crown at top, native/external layers below with line-1 teammate short
+names (stripping `ext:`/`native:` and `provider/` prefixes) and line-2
+`原生 ·` / `外部 ·` task subtitles; each node shows its activity indicator and
+state color. Message edges highlight for 5s with a pixel-envelope flow;
+overlapping write scopes have distinct conflict edges. A full topology card
+opens member detail; in the compact strip, click to focus matching tasks or
+double-click to open detail. Click a task for its description, artifacts and
+scoped diff. Both details dock beside the board at pane widths of 760px or
+more. In narrower panes they overlay the board and trap focus. Use Escape,
+back or close to return, or click the backdrop in overlay mode. Escape
+first closes an open native select, not the surrounding panel.
+Standalone member windows stay read-only. The top bar switches topology,
+tasks or split mode. At 720px of usable board width, status filters can
+collapse the kanban to one column. Normal refreshes do not replay the motion.
+Shared transitions are instant with keyboard navigation, reduced motion,
+solid-minimal or 4× mode.
+
+### Optional manual Worktree controls
+
+Settings → 外观与头像 → 显示手动 Worktree 合入控件 is off by default. It is
+a local display preference, not authorization and not a merge command.
+When enabled, external members with owned tasks expose the manual controls
+in member and task details. Select the intended task, preflight conflicts,
+choose Squash or Merge, and confirm. Hiding the controls does not disable
+the Lead’s review, preflight or merge tools or change any server checks.

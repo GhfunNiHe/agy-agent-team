@@ -1,0 +1,63 @@
+{
+  "write-scope-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "^(edit_file|write_file|call_mcp_tool|mcp_agent-team_task-board_team_plan_decide)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./dist/hooks/check-write-scope.js",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
+  "activity-tracking": {
+    "PreToolUse": [
+      {
+        "matcher": "^(read_file|list_dir|grep_search|search_web|run_command|send_message|mcp_agent-team_task-board_(team_task_update|team_external_message))$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./dist/hooks/track-activity.js --pre-tool-use",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "^(read_file|list_dir|grep_search|search_web|write_file|edit_file|run_command|send_message|call_mcp_tool|mcp_.*)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./dist/hooks/track-activity.js",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ./dist/hooks/track-activity.js",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./dist/hooks/track-activity.js",
+        "timeout": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./dist/hooks/track-activity.js",
+        "timeout": 5
+      }
+    ]
+  }
+}

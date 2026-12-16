@@ -1,0 +1,722 @@
+import { type ViewContext, type SettingsTab, type ConnectionScope, type ConnectionTab, store, CREW_COMPACT_KEY } from "./view-context.js";
+import { createModelSettingsPanel } from "./model-settings.js";
+import { createWebSettingsPanel } from "./web-settings.js";
+import { readConnectionDiagnosticError } from "./connection-diagnostic.js";
+import { createAvatarSettingsPanel, type AvatarPackAction } from "./avatar-settings.js";
+import { createAppearanceView } from "./appearance-view.js";
+import { createRuntimePolicyView } from "./runtime-policy-view.js";
+import { resolveCrewCompact } from "./attention.js";
+import { type ApprovalMode, type ApprovalState, readApprovalSettings, payloadOf, readRecord, readNumber, readString } from "./snapshot-reader.js";
+import { actionButton, el, setText } from "./view-utils.js";
+import { animateSection } from "./shared-transition.js";
+import { glideChoice } from "./interaction-motion.js";
+
+const SIDECAR_CONFIG_SNIPPET = '{\n  "sidecars": {\n    "agent-team/team-wake": {\n      "enabled": true\n    }\n  }\n}';
+
+interface ConnectionPanel {
+  update(scope: ConnectionScope, active: boolean, contextKey: string): void;
+  isDirty(): boolean;
+  isBusy(): boolean;
+  dispose(): void;
+}
+
+export function createSettingsView(ctx: ViewContext, actions: {
+  restartAvatarRequest(): void;
+  setBoardMenu(open: boolean): void;
+  setWorkspaceMenu(open: boolean): void;
+  setSurface(surface: "main" | "settings"): void;
+  renderTopology(): void;
+  recoverBoard(token?: string): Promise<void>;
+  runPoll(): Promise<void>;
+  cleanupFinishedBoards(): Promise<void>;
+}) {
+  const { state, elements, callServerTool, showToast } = ctx;
+  const { restartAvatarRequest, setBoardMenu, setWorkspaceMenu, setSurface, renderTopology, recoverBoard, runPoll, cleanupFinishedBoards } = actions;
+
+  let pendingConnectionNav: { navigate: () => void; returnFocus: HTMLElement | null } | undefined;
+  const connectionStateChanged = () => queueMicrotask(updateConnectionLocks);
+  const modelSettings: ConnectionPanel = createModelSettingsPanel(elements.modelSettings, callConnectionSetting, connectionStateChanged);
+  const webSettings: ConnectionPanel = createWebSettingsPanel(elements.webSettings, callConnectionSetting, connectionStateChanged);
+  const avatarSettings = createAvatarSettingsPanel({
+    container: elements.avatarSettings,
+    call: callConnectionSetting,
+    callPack: callAvatarPackAction,
+    onChanged: restartAvatarRequest,
+  });
+
+  const { setHostContext, onThemeChange, applySurfaceStyle, syncThemeSettingsUi, calibrateSurfaceStyle, disposeAppearance } = createAppearanceView(ctx);
+  const {
+    hasPolicyDraft, loadRuntimePolicy, invalidateRuntimePolicy, refreshRuntimePolicyPreview, promoteConfirmedWorkspaceDraft,
+  } = createRuntimePolicyView(ctx, { applySurfaceStyle, runPoll });
+  // One shared lens per tab track; attach only measures geometry, so hidden panels stay cheap.
+  const settingsTabsTrack = elements.tabs[0]?.parentElement ?? null;
+  const connectionTabsTrack = elements.connectionTabs[0]?.parentElement ?? null;
+  state.liquidGlass?.attachSegmentedPill(settingsTabsTrack);
+  state.liquidGlass?.attachSegmentedPill(connectionTabsTrack);
+
+  async function callConnectionSetting(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>> {
+    const token = state.token;
+    if (state.destroyed || !token) throw new Error("看板未打开。");
+    const result = await callServerTool(name, { ...args, view_token: token }, signal ? { signal } : undefined);
+    if (state.destroyed || token !== state.token) throw new Error("看板已切换。");
+    if (result.isError === true && (name === "team_ui_models_fetch" || name === "team_ui_models_test" || name === "team_ui_web_config_test")) {
+      const diagnostic = readConnectionDiagnosticError(payloadOf(result));
+      if (diagnostic) throw diagnostic;
+    }
+    const payload = readRecord(result.structuredContent);
+    if (result.isError === true || !payload) throw new Error("操作未完成，请检查设置后重试。");
+    return payload;
+  }
+
+  // Staging operations must keep the token that began the import, including cleanup
+  // after a board/scope change. This helper is only used for the avatar pack actions.
+  async function callAvatarPackAction(action: AvatarPackAction, viewToken: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const cleanup = action === 'import_abort';
+    if (!cleanup && (state.destroyed || viewToken !== state.token || state.selectingBoardVersion !== undefined)) throw new Error('头像设置已切换。');
+    const timeout = action === 'import_commit' ? 30_000 : 15_000;
+    const result = await callServerTool(`team_ui_avatar_pack_${action}`, { ...args, view_token: viewToken }, { timeout });
+    const payload = payloadOf(result);
+    if (result.isError === true || !payload) {
+      const code = readRecord(payload?.error)?.code;
+      throw Object.assign(new Error('头像包操作未完成。'), { code: code === 'TEAM_CONFLICT' ? code : undefined });
+    }
+    return payload;
+  }
+
+  function connectionShown(): boolean {
+    return !state.destroyed && state.surface === "settings" && state.settingsTab === "models";
+  }
+
+  function currentConnectionPanel(): ConnectionPanel {
+    return state.connectionTab === "model" ? modelSettings : webSettings;
+  }
+
+  function currentConnectionTab(): HTMLButtonElement | undefined {
+    return elements.connectionTabs.find((button) => button.dataset.connectionTab === state.connectionTab);
+  }
+
+  function connectionLocked(): boolean {
+    return connectionShown() && (state.selectingBoardVersion !== undefined || currentConnectionPanel().isBusy());
+  }
+
+  function updateConnectionLocks(): void {
+    const locked = connectionLocked();
+    elements.connectionScope.disabled = !connectionShown() || !state.token || locked;
+    for (const button of elements.connectionTabs) button.disabled = locked;
+    for (const button of [elements.boardTrigger, elements.workspaceTrigger, elements.settings, elements.settingsBack, ...elements.tabs]) {
+      if (locked) button.setAttribute("aria-disabled", "true");
+      else button.removeAttribute("aria-disabled");
+    }
+    if (locked && !elements.boardMenu.hidden) setBoardMenu(false);
+    if (locked && !elements.workspaceMenu.hidden) setWorkspaceMenu(false);
+  }
+
+  // Sidecar tokens can repeat after switching away and reopening the same board.
+  let actionGeneration = 0;
+  const initialDoctorSummary = elements.doctorSummary.textContent ?? "";
+  function settingsActionGuard(token: string): () => boolean {
+    const generation = actionGeneration;
+    return () => !state.destroyed && state.token === token && actionGeneration === generation;
+  }
+
+  function updateSettingsPanels(): void {
+    // Installing a board confirms its identity even while orchestration is hidden.
+    promoteConfirmedWorkspaceDraft();
+    if (!state.token && !state.destroyed) {
+      actionGeneration++;
+      elements.doctorRunBtn.disabled = false;
+      elements.worktreeGcBtn.disabled = false;
+      setText(elements.doctorSummary, initialDoctorSummary);
+      elements.doctorList.replaceChildren();
+      setText(elements.boardMaintenanceNote, "");
+      state.sidecarEnableArmed = state.sidecarEnabling = false;
+      elements.sidecarEnableStatus.hidden = true;
+      setText(elements.sidecarEnableStatus, "");
+    }
+    const shown = connectionShown();
+    const switchingBoard = state.selectingBoardVersion !== undefined;
+    const active = shown && Boolean(state.token) && !switchingBoard;
+    const modelActive = active && state.connectionTab === "model";
+    const webActive = active && state.connectionTab === "web";
+    const focused = document.activeElement;
+    const hadPanelFocus = elements.modelSettings.contains(focused) || elements.webSettings.contains(focused);
+    elements.connectionNote.hidden = !shown || active;
+    elements.connectionNote.textContent = switchingBoard ? "正在切换看板…" : "打开或恢复看板后可编辑模型与联网设置。";
+    elements.modelSettings.hidden = !modelActive;
+    elements.webSettings.hidden = !webActive;
+    for (const button of elements.connectionTabs) {
+      const selected = button.dataset.connectionTab === state.connectionTab;
+      button.setAttribute("aria-selected", String(selected));
+      button.tabIndex = selected ? 0 : -1;
+    }
+    const contextKey = state.token ?? "";
+    modelSettings.update(state.connectionScope, modelActive, contextKey);
+    webSettings.update(state.connectionScope, webActive, contextKey);
+    updateConnectionLocks();
+    if (shown && hadPanelFocus && (focused !== document.activeElement || (focused instanceof HTMLElement && focused.closest("[hidden]")))) {
+      const tab = currentConnectionTab();
+      (tab && !tab.disabled ? tab : elements.settingsBack).focus({ preventScroll: true });
+    }
+    updateAvatarSettings();
+  }
+
+  function acceptConnectionNavigation(navigate: () => void, returnFocus = document.activeElement as HTMLElement | null): void {
+    if (connectionLocked() || pendingConnectionNav) return;
+    if (!connectionShown() || !currentConnectionPanel().isDirty()) { navigate(); return; }
+    pendingConnectionNav = { navigate, returnFocus };
+    elements.connectionDiscard.showModal();
+    elements.connectionStay.focus();
+  }
+
+  function finishConnectionNavigation(discard: boolean): void {
+    const pending = pendingConnectionNav;
+    pendingConnectionNav = undefined;
+    if (!elements.connectionDiscard.open) return;
+    elements.connectionDiscard.close();
+    if (!pending) return;
+    if (discard) pending.navigate();
+    else if (pending.returnFocus?.isConnected) pending.returnFocus.focus({ preventScroll: true });
+  }
+
+  function changeConnectionTab(tab: ConnectionTab): void {
+    if (tab === state.connectionTab) return;
+    acceptConnectionNavigation(() => {
+      const previousIndex = elements.connectionTabs.findIndex((button) => button.dataset.connectionTab === state.connectionTab);
+      const nextIndex = elements.connectionTabs.findIndex((button) => button.dataset.connectionTab === tab);
+      state.connectionTab = tab;
+      updateSettingsPanels();
+      elements.stage.scrollTop = 0;
+      if (connectionTabsTrack) state.liquidGlass?.syncPill(connectionTabsTrack);
+      animateSection(tab === "model" ? elements.modelSettings : elements.webSettings, previousIndex >= 0 && nextIndex < previousIndex);
+      currentConnectionTab()?.focus({ preventScroll: true });
+    }, currentConnectionTab() ?? null);
+  }
+
+  function updateAvatarSettings(): void {
+    avatarSettings.setContext({
+      active: !state.destroyed && state.surface === "settings" && state.settingsTab === "appearance",
+      switching: state.selectingBoardVersion !== undefined,
+      token: state.token,
+      members: state.snapshot?.nodes,
+    });
+  }
+
+  const approvalLabels: Record<ApprovalMode, string> = { "follow-host": "跟随宿主", strict: "严格", auto: "自动" };
+  const approvalModes: readonly ApprovalMode[] = ["follow-host", "strict", "auto"];
+  let pendingAutoApproval: { token: string; approval: ApprovalState; scope: ApprovalState["scope"] } | null = null;
+  let approvalRequestVersion = 0;
+  const approvalRefreshAfterSave = new WeakSet<ApprovalState>();
+
+  function beginApprovalRequest(token: string, approval: ApprovalState): () => boolean {
+    const version = ++approvalRequestVersion;
+    const sessionCurrent = settingsActionGuard(token);
+    return () => version === approvalRequestVersion && approval === state.approval && sessionCurrent();
+  }
+
+  function autoApprovalArmed(): boolean {
+    const pending = pendingAutoApproval;
+    return pending !== null && pending.token === state.token && pending.approval === state.approval && pending.scope === state.approval.scope;
+  }
+
+  function focusApprovalMode(mode: ApprovalMode): void {
+    const controls = elements.approvalBlock.querySelector<HTMLElement>(".mode-switch");
+    const button = controls?.children[approvalModes.indexOf(mode)];
+    if (button instanceof HTMLElement) button.focus({ preventScroll: true });
+  }
+
+  function disarmAutoApproval(): void {
+    pendingAutoApproval = null;
+    renderApproval();
+    focusApprovalMode("auto");
+  }
+
+  function settingsRow(): HTMLElement { return el("div", "settings-row"); }
+
+  function renderApproval(): void {
+    const { approval, token } = state;
+    if (pendingAutoApproval !== null && !autoApprovalArmed()) pendingAutoApproval = null;
+    const autoArmed = pendingAutoApproval !== null;
+    const { settings, status, scope, saving, message } = approval;
+    const confirmed = status === "ready" && !saving;
+    const block = elements.approvalBlock;
+    block.hidden = !token || !settings;
+    elements.sidecarNote.hidden = !settings;
+    elements.sidecarEnable.hidden = !settings || settings.sidecarEnabled;
+    elements.sidecarEnableBtn.textContent = state.sidecarEnableArmed ? "再次点击确认写入 config.json" : "一键写入配置启用";
+    elements.sidecarEnableBtn.disabled = state.sidecarEnabling || !token;
+    setText(elements.sidecarNote, settings?.sidecarEnabled
+      ? "Sidecar 已在 Antigravity 配置中启用；只有宿主正在运行时才能唤醒已绑定的 Lead。"
+      : 'Sidecar 未启用。可点击下方按钮自动安全合并到 ~/.gemini/config/config.json，或手动复制 JSON 配置后重启 Antigravity。');
+    setText(elements.approvalNote, message || (!token ? "先选择看板，再修改审批设置。"
+      : status === "loading" || !settings ? "正在读取审批设置…" : "选择设置范围与审批模式。"));
+    elements.approvalNote.querySelector("button")?.remove();
+    if (autoArmed) setText(elements.approvalNote, "再次点击「自动」确认启用自动审批：会自动批准计划，并对原生队友越界写入只记录冲突；点击「取消」或按 Esc 放弃。");
+    if (status === "error") elements.approvalNote.append(" ", actionButton("重试", () => void loadApproval()));
+    if (!settings || block.hidden) return;
+    const current = settingsRow();
+    const source = ({ env: "环境变量优先", workspace: "工作区", global: "全局", default: "默认" } as Record<string, string>)[settings.source] ?? "未知";
+    current.textContent = (confirmed ? "当前生效：" : "审批状态未确认，上次读取：") + approvalLabels[settings.mode] + "（" + source + "）";
+    const scopes = settingsRow();
+    for (const option of ["workspace", "global"] as const) {
+      const button = actionButton(option === "workspace" ? "工作区" : "全局", () => {
+        if (approval.scope === option) return;
+        pendingAutoApproval = null;
+        const previous = scopes.querySelector('[aria-pressed="true"]')?.getBoundingClientRect();
+        approval.scope = option;
+        renderApproval();
+        const next = block.querySelector<HTMLElement>(".approval-scope");
+        next?.querySelector<HTMLElement>('[aria-pressed="true"]')?.focus({ preventScroll: true });
+        if (next) glideChoice(next, previous);
+      }, "mode-btn");
+      button.setAttribute("aria-pressed", String(scope === option));
+      button.disabled = saving;
+      scopes.append(button);
+    }
+    scopes.classList.add("approval-scope");
+    const controls = el("div", "mode-switch");
+    const setting = confirmed ? (scope === "workspace" ? settings.workspaceMode : settings.globalMode) : null;
+    const help: Record<ApprovalMode, string> = {
+      "follow-host": "由 Antigravity 的权限系统决定是否询问。",
+      strict: "对计划批准和原生队友越界写入显式请求确认。",
+      auto: "自动批准计划；原生队友越界写入只记录冲突，仍受宿主限制。",
+    };
+    for (const mode of approvalModes) {
+      const label = mode === "auto" && autoArmed ? "再次点击确认启用自动审批" : approvalLabels[mode];
+      const button = actionButton(label, () => void saveApproval(mode), "mode-btn");
+      button.disabled = saving;
+      button.title = help[mode];
+      button.setAttribute("aria-pressed", String(mode === setting));
+      controls.append(button);
+    }
+    const hint = el("p", "mode-hint");
+    hint.textContent = !confirmed ? "此范围的审批设置未确认。" : setting ? help[setting] : "此范围未设置，继承上级配置。";
+    block.replaceChildren(current, scopes, controls, hint);
+    if (autoArmed) {
+      const confirm = settingsRow();
+      confirm.classList.add("approval-confirm");
+      confirm.append(actionButton("取消", disarmAutoApproval, "mode-btn"));
+      block.append(confirm);
+    }
+  }
+
+  function refreshSharedApproval(): void {
+    const { token, approval } = state;
+    if (state.destroyed || !token) return;
+    if (approval.saving) {
+      approvalRefreshAfterSave.add(approval);
+    } else if (state.surface === "settings" && state.settingsTab === "orchestration") {
+      // A read already in flight may have snapped the settings before the write.
+      void loadApproval(true);
+    } else {
+      // No background read is needed; opening the panel will read again.
+      ++approvalRequestVersion;
+      pendingAutoApproval = null;
+      approval.status = "unknown";
+      approval.message = "审批设置未确认。";
+    }
+  }
+
+  async function loadApproval(replacePending = false): Promise<void> {
+    const { token, approval } = state;
+    if (state.destroyed || !token || approval.saving || (!replacePending && approval.status === "loading")) return;
+    const current = beginApprovalRequest(token, approval);
+    pendingAutoApproval = null;
+    approval.status = "loading";
+    approval.message = "";
+    renderApproval();
+    refreshRuntimePolicyPreview();
+    try {
+      const result = await callServerTool("team_ui_approval_get", { view_token: token });
+      if (!current()) return;
+      const settings = !result.isError ? readApprovalSettings(payloadOf(result)) : null;
+      if (!settings) throw new Error("unavailable");
+      approval.settings = settings;
+      approval.status = "ready";
+    } catch {
+      if (!current()) return;
+      approval.message = "无法读取审批设置。";
+      approval.status = "error";
+    }
+    renderApproval();
+    refreshRuntimePolicyPreview();
+  }
+
+  async function saveApproval(mode: ApprovalMode): Promise<void> {
+    const { token, approval, workspaceRoot } = state;
+    if (!token || approval.saving) return;
+    const scope = approval.scope;
+    const autoArmed = mode === "auto" && autoApprovalArmed();
+    if (mode === "auto" && !autoArmed) {
+      pendingAutoApproval = { token, approval, scope: approval.scope };
+      renderApproval();
+      focusApprovalMode("auto");
+      return;
+    }
+    pendingAutoApproval = null;
+    // Supersede a pending refresh only when a confirmed save actually starts.
+    const current = beginApprovalRequest(token, approval);
+    const previous = elements.approvalBlock.querySelector('.mode-switch [aria-pressed="true"]')?.getBoundingClientRect();
+    approval.saving = true;
+    approval.message = "正在保存…";
+    renderApproval();
+    refreshRuntimePolicyPreview();
+    let saved = false;
+    try {
+      const result = await callServerTool("team_ui_approval_save", { view_token: token, scope, mode });
+      const settings = !result.isError ? readApprovalSettings(payloadOf(result)) : null;
+      if (!settings) throw new Error("unavailable");
+      saved = true;
+      if (!current()) return;
+      approval.settings = settings;
+      approval.status = "ready";
+      approval.message = "已保存。";
+    } catch {
+      if (!current()) return;
+      // The superseded read cannot finish the loading state on this path.
+      if (approval.status === "loading") approval.status = "error";
+      approval.message = "保存失败，设置未更新。";
+    } finally {
+      approval.saving = false;
+      if (!current()) {
+        // The reply belongs to the old view. Either board may still be missing its root.
+        const currentRoot = state.workspaceRoot;
+        const knownDifferentWorkspace = workspaceRoot !== "" && currentRoot !== "" && workspaceRoot !== currentRoot;
+        if (saved && (scope === "global" || !knownDifferentWorkspace)) {
+          refreshSharedApproval();
+        }
+      } else if (approvalRefreshAfterSave.delete(approval)) {
+        refreshSharedApproval();
+      } else {
+        renderApproval();
+        refreshRuntimePolicyPreview();
+        const track = elements.approvalBlock.querySelector<HTMLElement>(".mode-switch");
+        if (track && !elements.approvalBlock.hidden) glideChoice(track, previous);
+      }
+    }
+  }
+
+  function showSettings(tab: SettingsTab): void {
+    pendingAutoApproval = null;
+    elements.stage.scrollTop = 0;
+    state.settingsTab = tab;
+    for (const button of elements.tabs) {
+      const selected = button.dataset.tab === tab;
+      button.setAttribute("aria-selected", String(selected));
+      button.tabIndex = selected ? 0 : -1;
+      const panel = document.getElementById(button.getAttribute("aria-controls") ?? "");
+      if (panel) panel.hidden = !selected;
+    }
+    updateSettingsPanels();
+    if (tab === "appearance") {
+      syncThemeSettingsUi();
+    } else if (tab === "orchestration") {
+      renderApproval();
+      void loadApproval();
+      if (!hasPolicyDraft()) void loadRuntimePolicy();
+    }
+    window.requestAnimationFrame(() => state.liquidGlass?.syncAllPills());
+  }
+
+  function hasUnsavedSettingsDraft(): boolean {
+    if (state.surface !== "settings") return false;
+    if (hasPolicyDraft() || state.approval.saving || pendingConnectionNav) return true;
+    if (modelSettings.isDirty() || webSettings.isDirty() || avatarSettings.isDirty()) return true;
+    if (modelSettings.isBusy() || webSettings.isBusy() || avatarSettings.isBusy()) return true;
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && elements.viewSettings.contains(active)) {
+      const tag = active.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+    }
+    return false;
+  }
+
+  function renderDoctorReport(payload: Record<string, unknown>): void {
+    const checks = Array.isArray(payload.checks) ? payload.checks : [];
+    const overall = readString(payload.overall) || "ok";
+    const duration = Math.round(readNumber(payload.duration_ms, 0));
+    const labels: Record<string, string> = { ok: "健康", warn: "需关注", error: "异常" };
+    setText(
+      elements.doctorSummary,
+      `总体状态：${labels[overall] ?? overall} · 耗时 ${duration} ms · 运行时通道：${payload.runtime_connected === true ? "已连接" : "未连接"}`,
+    );
+    const frag = document.createDocumentFragment();
+    for (const raw of checks) {
+      const item = readRecord(raw);
+      if (!item) continue;
+      const card = el("div", "doctor-item");
+      const head = el("div", "doctor-item-head");
+      const title = el("span", "doctor-item-title");
+      title.textContent = readString(item.title) || readString(item.id);
+      const status = readString(item.status) || "ok";
+      const badge = el("span", "doctor-badge");
+      badge.dataset.status = status;
+      badge.textContent = labels[status] ?? status;
+      head.append(title, badge);
+      const summary = el("p", "doctor-item-summary");
+      summary.textContent = readString(item.summary);
+      card.append(head, summary);
+      const fix = readRecord(item.fix_action);
+      const fixId = readString(fix?.id);
+      const fixLabel = readString(fix?.label);
+      if (fixId && fixLabel) {
+        const row = el("div", "settings-row");
+        row.append(actionButton(fixLabel, () => void runDoctorFix(fixId), "btn btn-ghost"));
+        card.append(row);
+      }
+      frag.append(card);
+    }
+    elements.doctorList.replaceChildren(frag);
+  }
+
+  async function runDoctor(): Promise<void> {
+    const token = state.token;
+    if (!token || state.destroyed) return;
+    const isCurrent = settingsActionGuard(token);
+    elements.doctorRunBtn.disabled = true;
+    setText(elements.doctorSummary, "正在执行环境体检…");
+    try {
+      const result = await callServerTool("team_ui_doctor", { view_token: token });
+      if (!isCurrent()) return;
+      const payload = payloadOf(result);
+      if (result.isError || !payload) {
+        setText(elements.doctorSummary, "体检失败，请稍后重试。");
+        showToast("环境体检失败。", "error");
+        return;
+      }
+      renderDoctorReport(payload);
+    } catch {
+      if (!isCurrent()) return;
+      setText(elements.doctorSummary, "体检失败，请稍后重试。");
+      showToast("环境体检失败。", "error");
+    } finally {
+      if (isCurrent()) elements.doctorRunBtn.disabled = false;
+    }
+  }
+
+  async function runDoctorFix(action: string): Promise<void> {
+    const token = state.token;
+    if (!token || state.destroyed) return;
+    const isCurrent = settingsActionGuard(token);
+    elements.doctorRunBtn.disabled = true;
+    setText(elements.doctorSummary, "正在应用安全修复…");
+    try {
+      const result = await callServerTool("team_ui_doctor_fix", { view_token: token, action });
+      if (!isCurrent()) return;
+      const payload = payloadOf(result);
+      if (result.isError || !payload) {
+        const msg = readString(readRecord(payload?.error)?.message);
+        setText(elements.doctorSummary, msg || "修复失败。");
+        showToast(msg || "修复失败。", "error");
+        return;
+      }
+      showToast(readString(payload.message) || "已完成修复。", "ok");
+      const report = readRecord(payload.report);
+      if (report) renderDoctorReport(report);
+      void loadApproval();
+    } catch {
+      if (!isCurrent()) return;
+      setText(elements.doctorSummary, "修复失败。");
+      showToast("修复失败。", "error");
+    } finally {
+      if (isCurrent()) elements.doctorRunBtn.disabled = false;
+    }
+  }
+
+  async function runWorktreeGc(): Promise<void> {
+    const token = state.token;
+    if (!token || state.destroyed) return;
+    const isCurrent = settingsActionGuard(token);
+    elements.worktreeGcBtn.disabled = true;
+    setText(elements.boardMaintenanceNote, "正在清理残留 Worktree（不会删除任何分支）…");
+    try {
+      const res = await callServerTool("team_ui_worktree_gc", { view_token: token });
+      if (!isCurrent()) return;
+      const payload = payloadOf(res);
+      if (res.isError || !payload) {
+        setText(elements.boardMaintenanceNote, "Worktree 清理失败。");
+        showToast("Worktree 清理失败。", "error");
+        return;
+      }
+      const msg = readString(payload.message) || "Worktree 清理完成。";
+      setText(elements.boardMaintenanceNote, msg);
+      showToast(msg, "ok");
+    } catch {
+      if (!isCurrent()) return;
+      setText(elements.boardMaintenanceNote, "Worktree 清理失败。");
+      showToast("Worktree 清理失败。", "error");
+    } finally {
+      if (isCurrent()) elements.worktreeGcBtn.disabled = false;
+    }
+  }
+
+  async function enableSidecarOneClick(): Promise<void> {
+    const token = state.token;
+    if (!token || state.destroyed || state.sidecarEnabling) return;
+    const isCurrent = settingsActionGuard(token);
+    if (!state.sidecarEnableArmed) {
+      state.sidecarEnableArmed = true;
+      renderApproval();
+      return;
+    }
+    state.sidecarEnableArmed = false;
+    state.sidecarEnabling = true;
+    elements.sidecarEnableStatus.hidden = false;
+    setText(elements.sidecarEnableStatus, "正在安全合并 ~/.gemini/config/config.json…");
+    renderApproval();
+    try {
+      const result = await callServerTool("team_ui_sidecar_enable", { view_token: token });
+      if (!isCurrent()) return;
+      const payload = payloadOf(result);
+      if (result.isError) {
+        const msg = readString(readRecord(payload?.error)?.message) || "写入配置失败，请检查 ~/.gemini/config/config.json 格式后重试。";
+        setText(elements.sidecarEnableStatus, msg);
+        showToast(msg, "error");
+      } else {
+        setText(elements.sidecarEnableStatus, "已启用 team-wake Sidecar，请重启 Antigravity 生效。");
+        showToast("已启用 Sidecar，请重启 Antigravity 生效。", "ok");
+        void loadApproval();
+      }
+    } catch {
+      if (!isCurrent()) return;
+      setText(elements.sidecarEnableStatus, "写入配置失败，请手动复制 JSON 配置。");
+      showToast("写入配置失败。", "error");
+    } finally {
+      if (isCurrent()) {
+        state.sidecarEnabling = false;
+        renderApproval();
+      }
+    }
+  }
+
+  async function toggleArchiveCurrentBoard(): Promise<void> {
+    const token = state.token;
+    if (!token || state.destroyed) return;
+    const isCurrent = settingsActionGuard(token);
+    const nextArchived = state.snapshot?.archived !== true;
+    try {
+      const result = await callServerTool("team_ui_board_archive", { view_token: token, archived: nextArchived });
+      if (!isCurrent()) return;
+      if (result.isError) {
+        showToast("归档操作失败。", "error");
+      } else {
+        const msg = nextArchived ? "已安全归档当前看板（历史记录已保留）。" : "已取消归档当前看板。";
+        setText(elements.boardMaintenanceNote, msg);
+        showToast(msg, "ok");
+        void recoverBoard(token);
+        void runPoll();
+      }
+    } catch {
+      if (!isCurrent()) return;
+      showToast("归档操作失败。", "error");
+    }
+  }
+
+  function applyCrewCompactOverride(next: boolean | null): void {
+    state.crewCompactOverride = next;
+    store(CREW_COMPACT_KEY, next === null ? "" : String(next));
+    elements.crewCompactMode.value = next === null ? "auto" : String(next);
+    elements.crewCompactReset.hidden = next === null;
+    state.crewCompact = resolveCrewCompact(elements.app.clientWidth || window.innerWidth, state.crewCompactOverride);
+    renderTopology();
+  }
+  elements.crewCompactMode.addEventListener("change", () => {
+    const val = elements.crewCompactMode.value;
+    applyCrewCompactOverride(val === "auto" ? null : val === "true");
+  });
+  elements.crewCompactReset.addEventListener("click", () => {
+    applyCrewCompactOverride(null);
+    elements.crewCompactMode.focus({ preventScroll: true });
+  });
+  elements.settings.addEventListener("click", () => acceptConnectionNavigation(() => setSurface(state.surface === "settings" ? "main" : "settings")));
+  elements.settingsBack.addEventListener("click", () => acceptConnectionNavigation(() => setSurface("main")));
+  elements.connectionStay.addEventListener("click", () => finishConnectionNavigation(false));
+  elements.connectionLeave.addEventListener("click", () => finishConnectionNavigation(true));
+  elements.connectionDiscard.addEventListener("cancel", (event) => { event.preventDefault(); finishConnectionNavigation(false); });
+  elements.connectionScope.addEventListener("change", () => {
+    const next: ConnectionScope = elements.connectionScope.value === "global" ? "global" : "workspace";
+    elements.connectionScope.value = state.connectionScope;
+    if (next === state.connectionScope) return;
+    acceptConnectionNavigation(() => {
+      state.connectionScope = next;
+      elements.connectionScope.value = next;
+      updateSettingsPanels();
+      elements.stage.scrollTop = 0;
+    }, elements.connectionScope);
+  });
+  for (const [index, button] of elements.connectionTabs.entries()) {
+    button.addEventListener("click", () => changeConnectionTab(button.dataset.connectionTab as ConnectionTab));
+    button.addEventListener("keydown", (event) => {
+      const size = elements.connectionTabs.length;
+      const next = event.key === "Home" ? 0 : event.key === "End" ? size - 1
+        : event.key === "ArrowLeft" ? (index + size - 1) % size : event.key === "ArrowRight" ? (index + 1) % size : -1;
+      if (next < 0) return;
+      event.preventDefault();
+      changeConnectionTab(elements.connectionTabs[next]!.dataset.connectionTab as ConnectionTab);
+    });
+  }
+  const visitSettingsTab = (button: HTMLButtonElement) => {
+    const tab = button.dataset.tab as SettingsTab;
+    if (tab === state.settingsTab) return;
+    const selected = elements.tabs.find((item) => item.dataset.tab === state.settingsTab);
+    const panel = document.getElementById(button.getAttribute("aria-controls") ?? "");
+    acceptConnectionNavigation(() => {
+      const previousIndex = elements.tabs.findIndex((item) => item.dataset.tab === state.settingsTab);
+      showSettings(tab);
+      if (settingsTabsTrack) state.liquidGlass?.syncPill(settingsTabsTrack);
+      if (panel) animateSection(panel, previousIndex > elements.tabs.indexOf(button));
+      button.focus();
+    }, selected ?? null);
+  };
+  for (const [index, button] of elements.tabs.entries()) {
+    button.addEventListener("click", () => visitSettingsTab(button));
+    button.addEventListener("keydown", (event) => {
+      const step = event.key === "ArrowLeft" ? -1 : event.key === "ArrowRight" ? 1 : 0;
+      if (!step) return;
+      event.preventDefault();
+      const next = elements.tabs[(index + step + elements.tabs.length) % elements.tabs.length];
+      if (next) visitSettingsTab(next);
+    });
+  }
+  elements.connectionScope.value = state.connectionScope;
+  elements.includeArchived.checked = state.includeArchived;
+
+  elements.sidecarEnableBtn.addEventListener("click", () => void enableSidecarOneClick());
+  elements.sidecarCopyBtn.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(SIDECAR_CONFIG_SNIPPET);
+      showToast("已复制 Sidecar JSON 配置片段。", "ok");
+    } catch {
+      showToast("复制失败，请手动复制提示中的配置。", "error");
+    }
+  });
+  elements.boardArchiveBtn.addEventListener("click", () => void toggleArchiveCurrentBoard());
+  elements.boardCleanupBtn.addEventListener("click", () => void cleanupFinishedBoards());
+  elements.worktreeGcBtn.addEventListener("click", () => void runWorktreeGc());
+  elements.includeArchived.addEventListener("change", () => {
+    state.includeArchived = elements.includeArchived.checked;
+    void recoverBoard(state.token ?? undefined);
+  });
+
+  elements.doctorRunBtn.addEventListener("click", () => void runDoctor());
+  elements.approvalBlock.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || !autoApprovalArmed()) return;
+    event.preventDefault();
+    disarmAutoApproval();
+  });
+
+  function disposeSettings(): void {
+    pendingAutoApproval = null;
+    invalidateRuntimePolicy();
+    disposeAppearance();
+    finishConnectionNavigation(false);
+    modelSettings.dispose();
+    webSettings.dispose();
+    avatarSettings.dispose();
+  }
+
+  return {
+    setHostContext, onThemeChange, showSettings, updateSettingsPanels, updateAvatarSettings,
+    connectionShown, connectionLocked, acceptConnectionNavigation, finishConnectionNavigation, calibrateSurfaceStyle,
+    loadApproval, loadRuntimePolicy, invalidateRuntimePolicy, promoteConfirmedWorkspaceDraft, hasUnsavedSettingsDraft, disposeSettings,
+  };
+}

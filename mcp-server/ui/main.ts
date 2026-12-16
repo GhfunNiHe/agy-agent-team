@@ -1,0 +1,1053 @@
+import { createSidecarHttpTransport, HostPostMessageTransport } from "./host-transport.js";
+import { loadAvatarPages, type LoadedAvatarPages } from "./avatar-view.js";
+import { resolveCrewCompact, budgetNotice, verifyNotice } from "./attention.js";
+import { createTaskBoardView, findTaskOwner, isRunningNode } from "./board-view.js";
+import { createTopology } from "./topology.js";
+import { UI_REFRESH_MS } from "../src/ui/contract.js";
+import {
+  createViewContext, store, freshApproval, MAX_TOP_SIZE, MIN_TOP_SIZE, TOP_SIZE_KEY, CREW_COMPACT_KEY,
+  VIEW_MODE_KEY, type ViewMode,
+} from "./view-context.js";
+import { DraftStash, boardDraftKey, hasUnsentDraft } from "./draft-stash.js";
+import {
+  payloadOf, parseJsonText, readRecord, readString, readContentText, readSnapshot, readOpenResult, readToken,
+  readBoards, readWorkspaces, readNativeActivity, type BoardSummary, type UiSnapshotView,
+} from "./snapshot-reader.js";
+import { clamp } from "./view-utils.js";
+import { createActivityView } from "./activity-view.js";
+import { createChromeView } from "./chrome-view.js";
+import { createDrawerView } from "./drawer-view.js";
+import { createMemberView } from "./member-view.js";
+import { alignSidebar, closeSharedTransition, resetSharedTransition, resizeReadingPanel } from "./shared-transition.js";
+import { flipLayout, swapSurface } from "./interaction-motion.js";
+import { MANUAL_WORKTREE_EVENT } from "./worktree-preference.js";
+import { createSettingsView } from "./settings-view.js";
+
+const POLL_BACKOFF_MIN_MS = 1_200;
+const POLL_BACKOFF_MAX_MS = 6_000;
+const BOOTSTRAP_FALLBACK_MS = 500;
+
+const ctx = createViewContext();
+const { state, elements, app, callServerTool, showToast, announce, avatarFor, findNode, findTask } = ctx;
+
+// Cross-view callbacks are deferred until interaction: no view imports another pane.
+const { renderMemberView, syncMemberWorktree, resetKillArm, closeMember, continueBlockedNode } = createMemberView(ctx, {
+  setSurface, runPoll, setReadingExpanded,
+  selectTask: task => {
+    if (state.standaloneMember !== null) return;
+    drawer.focusTask(task.id);
+  },
+});
+const drawer = createDrawerView(ctx, {
+  runPoll, resetKillArm, continueBlockedNode, setSurface, setReadingExpanded, ensureModelAliases, renderBoard, renderTopology,
+  resizeBoard: () => taskBoardView.resize(),
+  revealTask: id => taskBoardView.reveal(id), revealNode: id => topology.reveal(id),
+});
+const {
+  renderDrawer, openDrawer, closeDrawer, clearFocus, focusMemberInBoard, selectNode, openTaskDiff,
+  selectTask, focusTask, focusMember, restoreFocus,
+} = drawer;
+const { renderActivity, setActivityOpen } = createActivityView(ctx, { focusTask, focusMember });
+const { renderAttentionBanner, renderStatus, updateHeader, setStatsPopoverOpen, setBoardMenu, setWorkspaceMenu, cleanupFinishedBoards } = createChromeView(ctx, {
+  openDrawer, closeDrawer, focusMember, focusTask, connectionLocked: () => settings.connectionLocked(),
+  requestBoardSelection, requestWorkspaceSelection, refreshBoardsForAutoFollow, recoverBoard, runPoll,
+});
+const settings = createSettingsView(ctx, {
+  restartAvatarRequest, setBoardMenu, setWorkspaceMenu, setSurface, renderTopology, recoverBoard, runPoll, cleanupFinishedBoards,
+});
+const {
+  setHostContext, onThemeChange, showSettings, updateSettingsPanels, updateAvatarSettings, connectionShown,
+  acceptConnectionNavigation, finishConnectionNavigation, loadApproval, loadRuntimePolicy, invalidateRuntimePolicy,
+  hasUnsavedSettingsDraft, disposeSettings, calibrateSurfaceStyle, promoteConfirmedWorkspaceDraft,
+} = settings;
+
+let stopSidecarEvents: (() => void) | null = null;
+let stopSidecarHostEvents: (() => void) | null = null;
+// Unsent composer text is kept per board so automatic or explicit board switches
+// never silently drop what the user typed. Bounded: old boards are evicted first.
+const draftStash = new DraftStash();
+
+let navigationVersion = 0;
+let bootTimer: number | undefined;
+
+async function fetchSnapshot(token: string, signal: AbortSignal): Promise<UiSnapshotView> {
+  const result = await callServerTool("team_ui_get_snapshot", { view_token: token }, { signal, timeout: 15_000 });
+  const payload = result.structuredContent ?? parseJsonText(readContentText(result.content));
+  if (result.isError) {
+    const error = readRecord(readRecord(payload)?.error);
+    if (error?.code === "TEAM_UI_VIEW_EXPIRED") throw new Error(TOKEN_EXPIRED_MESSAGE);
+    throw new Error("snapshot_unavailable");
+  }
+  const snapshot = readSnapshot(payload);
+  if (!snapshot) throw new Error("snapshot_unavailable");
+  return snapshot;
+}
+
+function fetchAvatars(token: string, signal: AbortSignal): Promise<LoadedAvatarPages> {
+  return loadAvatarPages(async (cursor) => {
+    const result = await callServerTool("team_ui_get_avatars", { view_token: token, ...(cursor ? { cursor } : {}) }, { signal, timeout: 10_000 });
+    if (result.isError) throw new Error("avatars_unavailable");
+    return payloadOf(result);
+  }, signal);
+}
+let avatarRequest: AbortController | null = null;
+let avatarsToken: string | null = null;
+
+let nextAvatarAttemptAt = 0;
+
+function invalidateAvatarRequest(): void {
+  avatarRequest?.abort();
+  avatarRequest = null;
+  avatarsToken = null;
+  nextAvatarAttemptAt = 0;
+}
+
+function restartAvatarRequest(): void {
+  invalidateAvatarRequest();
+  void ensureAvatars();
+}
+
+async function ensureAvatars(): Promise<void> {
+  const token = state.token;
+  if (state.destroyed || avatarRequest || !token || !state.snapshot?.nodes.length || avatarsToken === token) return;
+  if (document.hidden || Date.now() < nextAvatarAttemptAt) return;
+  const request = new AbortController();
+  avatarRequest = request;
+  nextAvatarAttemptAt = Date.now() + 5_000;
+  try {
+    const response = await fetchAvatars(token, request.signal);
+    if (!response.avatars.size || avatarRequest !== request || token !== state.token) return;
+    state.avatarPlane = response;
+    avatarsToken = token;
+    state.avatarRevision += 1;
+    renderTopology();
+    renderBoard();
+    if (state.surface === "member") renderMemberView();
+    else renderDrawer();
+  } catch {
+    // Optional artwork must not interrupt polling. Existing fallbacks remain.
+  } finally {
+    if (avatarRequest === request) avatarRequest = null;
+  }
+}
+
+const TOKEN_EXPIRED_MESSAGE = "view_token_expired";
+
+let pollTimer: number | null = null;
+let pollStopped = false;
+let pollInFlight = false;
+let pollAbort: AbortController | null = null;
+let pollGeneration = 0;
+let pollFailures = 0;
+
+function startPolling(): void {
+  if (!pollStopped) return;
+  pollStopped = false;
+  schedulePoll(UI_REFRESH_MS);
+}
+
+function stopPolling(): void {
+  pollStopped = true;
+  pollGeneration += 1;
+  if (pollTimer !== null) {
+    window.clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+  if (pollAbort) {
+    pollAbort.abort();
+    pollAbort = null;
+  }
+}
+
+function schedulePoll(delay: number): void {
+  if (pollStopped || document.hidden || !state.token || pollTimer !== null) return;
+  pollTimer = window.setTimeout(() => {
+    pollTimer = null;
+    void runPoll();
+  }, Math.max(UI_REFRESH_MS, delay));
+}
+
+async function runPoll(): Promise<void> {
+  if (pollStopped || document.hidden) return;
+  if (pollInFlight) {
+    // A previous request can still be unwinding after a visibility or token
+    // change. Never lose the only scheduled refresh for the current view.
+    schedulePoll(UI_REFRESH_MS);
+    return;
+  }
+  const token = state.token;
+  if (!token) return;
+  pollInFlight = true;
+  const generation = ++pollGeneration;
+  const controller = new AbortController();
+  pollAbort = controller;
+  try {
+    const snapshot = await fetchSnapshot(token, controller.signal);
+    if (generation !== pollGeneration || document.hidden || controller.signal.aborted) return;
+    if (token !== state.token) return;
+    const recovered = state.statusKind === "error";
+    const initial = state.snapshot === null;
+    pollFailures = 0;
+    applySnapshot(snapshot, initial);
+    if (recovered) showToast("连接已恢复，继续同步。", "ok");
+  } catch (error) {
+    if (generation !== pollGeneration || token !== state.token) return;
+    if (document.hidden || controller.signal.aborted) return;
+    if (error instanceof Error && error.message === TOKEN_EXPIRED_MESSAGE) {
+      stopPolling();
+      clearSessionState();
+      void recoverBoard();
+      return;
+    }
+    pollFailures += 1;
+    showSyncError("暂时无法获取快照；未重新同步前不能操作成员。");
+    if (state.surface === "member") renderMemberView(true);
+    else renderDrawer(true);
+  } finally {
+    pollInFlight = false;
+    if (pollAbort === controller) pollAbort = null;
+    const delay = pollFailures === 0 ? UI_REFRESH_MS : Math.min(POLL_BACKOFF_MAX_MS, POLL_BACKOFF_MIN_MS * Math.pow(2, pollFailures - 1));
+    schedulePoll(delay);
+  }
+}
+
+const topology = createTopology({
+  shell: elements.graphShell,
+  canvas: elements.graphCanvas,
+  leadTier: elements.graphLead,
+  teammateTier: elements.graphTeammates,
+  empty: elements.graphEmpty,
+  edges: elements.graphEdges,
+  flow: elements.flowLayer,
+  onSelect: selectNode,
+  onDoubleClick: (id) => focusMember(id),
+  avatarFor: (node) => avatarFor(node)?.asset,
+});
+
+const taskBoardView = createTaskBoardView({
+  board: elements.board,
+  filters: elements.boardFilters,
+  layoutToggle: elements.boardLayoutToggle,
+  focusRow: elements.boardFocus,
+  focusLabel: elements.boardFocusLabel,
+  clearFocus: elements.clearBoardFocus,
+  onTask: selectTask,
+  onMember: focusMemberInBoard,
+  onClearFocus: clearFocus,
+  onViewDiff: (task) => openTaskDiff(task),
+  onIntervene: (task, member) => {
+    if (member) focusMember(member.id);
+    else openDrawer("task", task.id);
+  },
+  avatarFor: (node) => avatarFor(node)?.asset,
+});
+
+function renderTopology(): void {
+  const { nodes, edges, tasks } = state.snapshot ?? { nodes: [], edges: [], tasks: [] };
+  const task = findTask(state.focusTaskId);
+  const owner = task ? findTaskOwner(task, nodes) : undefined;
+  const compact = state.viewMode === "tasks" || (state.viewMode === "split" && state.crewCompact);
+  elements.topologyPanel.dataset.compact = String(compact);
+  elements.topologyCompactBtn.setAttribute("aria-pressed", String(compact));
+  const toggleLabel = compact ? "展开成员拓扑" : "收起为紧凑成员条";
+  elements.topologyCompactBtn.setAttribute("aria-label", toggleLabel);
+  elements.topologyCompactBtn.title = toggleLabel;
+  elements.splitter.hidden = state.viewMode !== "split" || compact;
+  topology.render({ nodes, edges, tasks, selectedNodeId: state.focusedMemberId, ownerNodeId: owner?.id ?? null, compact });
+}
+
+function renderBoard(): void {
+  const { tasks, nodes } = state.snapshot ?? { tasks: [], nodes: [] };
+  taskBoardView.render({
+    tasks,
+    nodes,
+    focusedMemberId: state.focusedMemberId,
+    focusedTaskId: state.focusTaskId,
+    ...(state.snapshot === null ? {} : { taskCount: state.snapshot.task_count }),
+  });
+}
+
+async function ensureModelAliases(): Promise<void> {
+  const token = state.token;
+  if (!token || state.destroyed) return;
+  try {
+    const result = await callServerTool("team_ui_avatar_settings_get", { view_token: token }, { timeout: 10_000 });
+    const payload = payloadOf(result);
+    if (!state.destroyed && token === state.token && !result.isError && Array.isArray(payload?.models)) {
+      const rows: Array<{ alias: string; label: string }> = [];
+      for (const item of payload.models) {
+        const rec = readRecord(item);
+        const alias = readString(rec?.alias);
+        if (alias) rows.push({ alias, label: readString(rec?.label) || alias });
+      }
+      state.availableModelAliases = rows;
+      if (state.surface === "member") renderMemberView();
+      else if (state.drawerOpen) renderDrawer();
+    }
+  } catch { /* Optional list for model switcher. */ }
+}
+
+function cancelBootstrap(): void {
+  if (bootTimer !== undefined) window.clearTimeout(bootTimer);
+  bootTimer = undefined;
+}
+
+function installBoardResult(result: unknown): boolean {
+  const record = readRecord(result);
+  if (!record || record.isError === true) return false;
+  const payload = payloadOf(result);
+  const open = readOpenResult(payload);
+  const rawToken = readToken(readRecord(record._meta)?.view_token);
+  const workspaceRoot = readString(payload?.workspace_root);
+  const token = rawToken ?? (state.sidecarBridge !== null && open?.board_id ? "sidecar:" + open.board_id + "@" + workspaceRoot : null);
+  if (Array.isArray(payload?.boards)) state.boards = readBoards(payload.boards);
+  if (Array.isArray(payload?.workspaces)) state.workspaces = readWorkspaces(payload.workspaces);
+  if (token && open?.board_id) {
+    if (token !== state.token || open.board_id !== state.boardId || (workspaceRoot && workspaceRoot !== state.workspaceRoot)) {
+      clearSessionState();
+      state.token = token;
+      state.boardId = open.board_id;
+      state.workspaceRoot = workspaceRoot;
+      draftStash.restore(boardDraftKey(state.workspaceRoot, state.boardId), state);
+      state.statusKind = "loading";
+      renderStatus();
+      updateHeader();
+      startLiveSync();
+      void runPoll();
+      void ensureModelAliases();
+      updateSettingsPanels();
+      if (state.surface === "settings" && state.settingsTab === "orchestration") {
+        void loadApproval();
+        void loadRuntimePolicy();
+      }
+      // Bootstrap may report a surface style saved elsewhere; adopt it once per board.
+      void calibrateSurfaceStyle();
+    } else {
+      state.workspaceRoot = workspaceRoot || state.workspaceRoot;
+    }
+    updateHeader();
+    return true;
+  }
+  if (open?.needs_selection) {
+    const switchedWorkspace = payload?.workspace_changed === true;
+    const activeRoot = readString(payload?.active_workspace_root);
+    if (state.sidecarBridge !== null || switchedWorkspace) clearSessionState();
+    if (switchedWorkspace && activeRoot) state.workspaceRoot = activeRoot;
+    if (!state.token || switchedWorkspace) {
+      showNeedsSelection(switchedWorkspace
+        ? "已切换到当前项目，暂无进行中看板。可点「显示归档」查看历史看板，或在对话中创建新任务。"
+        : "当前工作区没有可恢复的看板。打开或创建看板后再试。");
+    }
+    return true;
+  }
+  return false;
+}
+
+function bootstrapArgs(boundToken?: string): Record<string, unknown> {
+  const args: Record<string, unknown> = {};
+  if (boundToken && state.sidecarBridge === null) args.view_token = boundToken;
+  const convId = state.conversationId ?? state.sidecarBridge?.getConversationId();
+  if (convId) args.conversation_id = convId;
+  if (state.includeArchived) args.include_archived = true;
+  return args;
+}
+
+function stopLiveSync(): void {
+  stopPolling();
+  if (stopSidecarEvents !== null) {
+    stopSidecarEvents();
+    stopSidecarEvents = null;
+  }
+}
+
+function startLiveSync(): void {
+  stopLiveSync();
+  if (state.sidecarBridge !== null && state.workspaceRoot && state.boardId) {
+    stopSidecarEvents = state.sidecarBridge.subscribeEvents(
+      {
+        workspaceRoot: state.workspaceRoot,
+        boardId: state.boardId,
+        conversationId: state.conversationId ?? state.sidecarBridge.getConversationId(),
+      },
+      {
+        onSnapshotChanged: () => { void runPoll(); },
+        onBoardsChanged: () => { void refreshBoardsForAutoFollow(); },
+        onNativeActivity: (data) => {
+          const rec = readRecord(data);
+          const groups = readNativeActivity(rec?.activity);
+          if (groups && state.snapshot) {
+            state.snapshot = { ...state.snapshot, native_activity: groups };
+            renderActivity();
+          }
+        },
+        onError: () => {
+          // Keep periodic poll fallback alive if SSE reconnects.
+          startPolling();
+        },
+      },
+    );
+  }
+  startPolling();
+}
+
+function hasCurrentRunningMembers(): boolean {
+  const nodes = state.snapshot?.nodes ?? [];
+  return nodes.some((node) => isRunningNode(node));
+}
+
+// Settings drafts are not the only unsent text: member and relay composers keep
+// their own maps, so an automatic board switch has to respect both.
+function hasUnsavedDraft(): boolean {
+  return hasUnsavedSettingsDraft() || hasUnsentDraft(state);
+}
+
+function pickAutoFollowCandidate(boards: readonly BoardSummary[]): BoardSummary | null {
+  const visible = boards.filter((board) => board.archived !== true);
+  if (visible.length === 0) return null;
+  const byUpdated = (a: BoardSummary, b: BoardSummary) => (b.updated_at ?? "").localeCompare(a.updated_at ?? "");
+  const conv = (state.conversationId ?? state.sidecarBridge?.getConversationId())?.toLowerCase();
+  if (conv) {
+    const matched = visible.filter((board) => board.lead_conversation_id?.toLowerCase() === conv).sort(byUpdated)[0];
+    if (matched) return matched;
+  }
+  const withRunning = visible.filter((board) => (board.running_member_count ?? 0) > 0).sort(byUpdated)[0];
+  if (withRunning) return withRunning;
+  const withActive = visible.filter((board) => (board.active_task_count ?? 0) > 0).sort(byUpdated)[0];
+  if (withActive) return withActive;
+  const nonEmpty = visible.filter((board) => board.task_count > 0).sort(byUpdated)[0];
+  return nonEmpty ?? null;
+}
+
+let workspaceGeneration = 0;
+
+async function refreshBoardsForAutoFollow(allowSelection = true): Promise<void> {
+  if (state.destroyed || state.standaloneMember !== null || state.selectingBoardVersion !== undefined) return;
+  const gen = workspaceGeneration;
+  const version = navigationVersion;
+  const { token, boardId } = state;
+  try {
+    const args = bootstrapArgs(token ?? undefined);
+    const result = await callServerTool("team_ui_bootstrap", args, { timeout: 10_000 });
+    if (state.destroyed || gen !== workspaceGeneration || version !== navigationVersion) return;
+    const payload = payloadOf(result);
+    if (result.isError || !Array.isArray(payload?.boards)) return;
+    // Only a bound reply can identify this draft; recommendations and active roots cannot.
+    if (token && args.view_token === token && token === state.token && boardId && boardId === state.boardId
+      && !state.workspaceRoot && payload.board_id === boardId && typeof payload.workspace_root === "string"
+      && readToken(readRecord(result._meta)?.view_token) === token) {
+      promoteConfirmedWorkspaceDraft(payload.workspace_root);
+    }
+    const nextBoards = readBoards(payload.boards);
+    state.boards = nextBoards;
+    if (Array.isArray(payload.workspaces)) {
+      const nextWorkspaces: Array<{ workspace_root: string; label: string }> = [];
+      for (const item of payload.workspaces) {
+        if (item && typeof item === "object" && typeof (item as { workspace_root?: unknown }).workspace_root === "string") {
+          const root = ((item as { workspace_root: string }).workspace_root).trim();
+          const rawLabel = (item as { label?: unknown }).label;
+          const label = typeof rawLabel === "string" && rawLabel.trim().length > 0
+            ? rawLabel.trim()
+            : root.replace(/[\\/]+$/u, "").split(/[\\/]/u).pop() || root;
+          if (root) nextWorkspaces.push({ workspace_root: root, label });
+        }
+      }
+      state.workspaces = nextWorkspaces;
+    }
+    const rawActiveRoot = payload.active_workspace_root;
+    const activeRoot = typeof rawActiveRoot === "string" && rawActiveRoot.trim().length > 0 ? rawActiveRoot.trim() : undefined;
+    const workspaceChanged = payload.workspace_changed === true
+      || (activeRoot !== undefined && typeof state.workspaceRoot === "string" && state.workspaceRoot.length > 0
+        && activeRoot.toLowerCase() !== state.workspaceRoot.toLowerCase());
+    if (!allowSelection || (!state.autoFollowLatestBoard && !workspaceChanged) || hasUnsavedDraft()) {
+      updateHeader();
+      return;
+    }
+    const rawRecId = payload.recommended_board_id ?? payload.board_id;
+    const rawRecRoot = payload.recommended_workspace_root ?? payload.workspace_root;
+    const preferredId = typeof rawRecId === "string" && rawRecId.trim().length > 0 ? rawRecId.trim() : undefined;
+    const preferredRoot = typeof rawRecRoot === "string" && rawRecRoot.trim().length > 0 ? rawRecRoot.trim() : undefined;
+    const serverPreferred = preferredId && preferredRoot
+      ? nextBoards.find((b) => b.board_id === preferredId && b.workspace_root === preferredRoot && b.archived !== true) ?? null
+      : null;
+    const candidate = serverPreferred ?? pickAutoFollowCandidate(nextBoards);
+    if (!candidate) {
+      if (workspaceChanged) {
+        installBoardResult({
+          structuredContent: {
+            boards: nextBoards,
+            needs_selection: true,
+            workspace_changed: true,
+            ...(activeRoot ? { active_workspace_root: activeRoot } : {}),
+          },
+        });
+        return;
+      }
+      updateHeader();
+      return;
+    }
+    const same = candidate.board_id === state.boardId && candidate.workspace_root === state.workspaceRoot;
+    if (same) {
+      updateHeader();
+      return;
+    }
+    const conv = (state.conversationId ?? state.sidecarBridge?.getConversationId())?.toLowerCase();
+    const matchedConv = conv !== undefined && candidate.lead_conversation_id?.toLowerCase() === conv;
+    if (!matchedConv && !workspaceChanged && hasCurrentRunningMembers()) {
+      updateHeader();
+      return;
+    }
+    const isFreshActivity = matchedConv
+      || workspaceChanged
+      || serverPreferred !== null
+      || (candidate.running_member_count ?? 0) > 0
+      || (candidate.active_task_count ?? 0) > 0
+      || ((candidate.updated_at ?? "") > (state.snapshot?.updatedAt ?? ""));
+    if (!isFreshActivity) {
+      updateHeader();
+      return;
+    }
+    await selectBoard(candidate, { manual: false });
+    if (state.boardId === candidate.board_id && state.workspaceRoot === candidate.workspace_root) {
+      showToast("已切换至最新看板 " + candidate.board_id, "info");
+    }
+  } catch { /* Best-effort background board check. */ }
+}
+
+async function recoverBoard(boundToken?: string): Promise<void> {
+  if (state.destroyed) return;
+  const version = ++navigationVersion;
+  finishBoardSelection();
+  try {
+    const result = await callServerTool("team_ui_bootstrap", bootstrapArgs(boundToken));
+    if (state.destroyed || version !== navigationVersion) return;
+    if (installBoardResult(result)) return;
+  } catch { /* The host can reject a background call; allow manual recovery. */ }
+  if (!state.destroyed && version === navigationVersion && !state.token) showNeedsSelection("无法自动恢复，请重试或在对话中打开看板。");
+}
+
+function requestBoardSelection(option: BoardSummary): void {
+  elements.boardTrigger.focus();
+  setBoardMenu(false);
+  if (connectionShown() && option.board_id === state.boardId && option.workspace_root === state.workspaceRoot) return;
+  acceptConnectionNavigation(() => void selectBoard(option, { manual: true }), elements.boardTrigger);
+}
+
+function requestWorkspaceSelection(workspaceRoot: string): void {
+  elements.workspaceTrigger.focus();
+  setWorkspaceMenu(false);
+  if (workspaceRoot.toLowerCase() === state.workspaceRoot.toLowerCase()) return;
+  acceptConnectionNavigation(() => void switchWorkspace(workspaceRoot), elements.workspaceTrigger);
+}
+
+async function switchWorkspace(workspaceRoot: string): Promise<void> {
+  const version = ++navigationVersion;
+  const token = state.token;
+  state.selectingBoardVersion = version;
+  state.autoFollowLatestBoard = true;
+  if (connectionShown()) updateSettingsPanels();
+  else if (state.surface === "settings" && state.settingsTab === "appearance") updateAvatarSettings();
+  try {
+    const args: Record<string, unknown> = {
+      ...bootstrapArgs(token ?? undefined),
+      switch_workspace_root: workspaceRoot,
+    };
+    const result = await callServerTool("team_ui_bootstrap", args);
+    if (state.destroyed || version !== navigationVersion) return;
+    if (installBoardResult(result)) return;
+  } catch { /* Retain the current view if workspace switch fails. */ }
+  finally {
+    finishBoardSelection(version);
+  }
+  if (!state.destroyed && version === navigationVersion) showToast("无法切换到该项目。", "error");
+}
+
+async function selectBoard(option: BoardSummary, opts: { manual?: boolean } = {}): Promise<void> {
+  const version = ++navigationVersion;
+  const token = state.token;
+  state.selectingBoardVersion = version;
+  if (opts.manual) {
+    const latest = pickAutoFollowCandidate(state.boards);
+    const pickedLatest = latest !== null && latest.board_id === option.board_id && latest.workspace_root === option.workspace_root;
+    state.autoFollowLatestBoard = pickedLatest;
+  }
+  if (connectionShown()) updateSettingsPanels();
+  else if (state.surface === "settings" && state.settingsTab === "appearance") updateAvatarSettings();
+  try {
+    const result = await callServerTool("team_ui_select_board", {
+      workspace_root: option.workspace_root, board_id: option.board_id, ...(token && state.sidecarBridge === null ? { view_token: token } : {}),
+    });
+    if (state.destroyed || version !== navigationVersion) return;
+    // An edit may have started while the automatic selection was in flight.
+    if (opts.manual === false && hasUnsavedDraft()) return;
+    if (installBoardResult(result)) return;
+  } catch { /* Retain the current view if selection fails. */ }
+  finally {
+    finishBoardSelection(version);
+  }
+  if (!state.destroyed && version === navigationVersion) showToast("无法切换到该看板。", "error");
+}
+
+function handleToolResult(result: unknown): void {
+  const token = readToken(readRecord(readRecord(result)?._meta)?.view_token);
+  if (!token || !installBoardResult(result)) return;
+  cancelBootstrap();
+  void recoverBoard(token);
+}
+
+function finishBoardSelection(version = state.selectingBoardVersion): void {
+  if (version === undefined || version !== state.selectingBoardVersion) return;
+  state.selectingBoardVersion = undefined;
+  if (connectionShown()) updateSettingsPanels();
+  else if (state.surface === "settings" && state.settingsTab === "appearance") updateAvatarSettings();
+}
+
+function clearSessionState(): void {
+  // Stash before the reset below empties the draft maps; clearSessionState also
+  // runs when switching boards, and installBoardResult restores the new board's text.
+  draftStash.stow(boardDraftKey(state.workspaceRoot, state.boardId), state);
+  resetSharedTransition();
+  if (state.surface === "member" && state.standaloneMember === null) setSurface("main", true);
+  stopLiveSync();
+  state.token = null;
+  // Invalidate armed confirmations, cached panels and in-flight replies from the old session.
+  state.sessionGeneration = (state.sessionGeneration ?? 0) + 1;
+  finishConnectionNavigation(false);
+  updateSettingsPanels();
+  state.dismissedAttentionKeys?.clear();
+  state.attentionExpanded = false;
+  state.snapshot = null;
+  state.boardId = "";
+  state.workspaceRoot = "";
+  state.drafts = Object.create(null) as Record<string, string>;
+  state.draftVersions = Object.create(null) as Record<string, number>;
+  invalidateRuntimePolicy();
+  closeMember();
+  state.availableModelAliases = [];
+  state.relayDraftVersions = Object.create(null) as Record<string, number>;
+  state.relayDrafts = Object.create(null) as Record<string, string>;
+  state.avatarPlane = null;
+  state.sending = state.relaySending = false;
+  state.approval = freshApproval();
+  setActivityOpen(false);
+  invalidateAvatarRequest();
+  pollFailures = 0;
+  clearFocus(false);
+  renderTopology();
+  renderBoard();
+  renderActivity();
+}
+
+function showNeedsSelection(message: string): void {
+  stopPolling();
+  state.statusKind = "needs_selection";
+  state.statusMessage = message;
+  renderStatus();
+  updateHeader();
+}
+
+function showSyncError(message: string): void {
+  state.statusKind = "error";
+  state.statusMessage = message;
+  renderStatus();
+  updateHeader();
+}
+
+let autoFollowPollTick = 0;
+
+function applySnapshot(snapshot: UiSnapshotView, initial: boolean): void {
+  const prevSnapshot = state.snapshot;
+  const prior = prevSnapshot?.plan;
+  state.snapshot = snapshot;
+  state.boardId = snapshot.board_id || state.boardId;
+  state.statusKind = "none";
+  state.statusMessage = "";
+  if (!prevSnapshot || prevSnapshot.board_id !== snapshot.board_id) {
+    // A board switch can reuse the workspace, board-scoped IDs and Sidecar view token;
+    // advance the generation so the newly installed board never inherits old state.
+    state.sessionGeneration = (state.sessionGeneration ?? 0) + 1;
+    state.dismissedAttentionKeys?.clear();
+    state.attentionExpanded = false;
+  }
+  const plan = snapshot.plan;
+  if (prior && plan?.status === "approved" && (prior.status !== "approved" || prior.revision < plan.revision)) {
+    showToast("计划已批准 · v" + plan.revision + " · " + plan.task_count + " 项", "ok");
+    announce("计划已批准。");
+  }
+  // 4 Key-Event Lightweight Toasts (only on transitions, zero noise on routine logs)
+  if (prevSnapshot && prevSnapshot.board_id === snapshot.board_id) {
+    if ((snapshot.blocked_budget_count ?? 0) > (prevSnapshot.blocked_budget_count ?? 0)) {
+      showToast(budgetNotice(snapshot, prevSnapshot), "error");
+    } else if ((snapshot.blocked_verify_count ?? 0) > (prevSnapshot.blocked_verify_count ?? 0)) {
+      showToast(verifyNotice(snapshot, prevSnapshot), "error");
+    } else if ((snapshot.interrupted_count ?? 0) > (prevSnapshot.interrupted_count ?? 0)) {
+      showToast("有任务中断，请核对负责人、工作目录和上次输出后再恢复或改派。", "info");
+    } else if (snapshot.all_completed === true && prevSnapshot.all_completed !== true) {
+      showToast("当前看板全部任务已完成。", "ok");
+    }
+  }
+  if (state.standaloneMember !== null && state.surface !== "member") {
+    state.selectedNodeId = state.standaloneMember.memberId;
+    setSurface("member");
+  }
+  if (state.focusedMemberId && !findNode(state.focusedMemberId)) state.focusedMemberId = null;
+  if (state.focusTaskId && !findTask(state.focusTaskId)) state.focusTaskId = null;
+  if (state.surface === "main" && ((state.selectedTaskId && !findTask(state.selectedTaskId)) || (state.selectedPlan && !plan))) {
+    closeDrawer(false);
+  }
+  renderTopology();
+  renderBoard();
+  renderAttentionBanner();
+  if (state.surface === "member") renderMemberView();
+  else renderDrawer();
+  renderActivity();
+  renderStatus();
+  updateHeader();
+  if (initial) announce("看板已连接。");
+  updateAvatarSettings();
+  void ensureAvatars();
+  autoFollowPollTick += 1;
+  if (snapshot.workspace_changed === true && state.surface !== "settings") {
+    void refreshBoardsForAutoFollow();
+  } else if (state.autoFollowLatestBoard && !hasCurrentRunningMembers() && state.surface !== "settings" && autoFollowPollTick % 3 === 0) {
+    void refreshBoardsForAutoFollow();
+  }
+}
+
+function renderLayout(): void {
+  elements.viewMain.dataset.mode = state.viewMode;
+  elements.boardPanel.hidden = state.viewMode === "topology";
+  const compact = state.viewMode === "tasks" || (state.viewMode === "split" && state.crewCompact);
+  elements.splitter.hidden = state.viewMode !== "split" || compact;
+  for (const button of elements.viewModeButtons) {
+    button.setAttribute("aria-pressed", String(button.dataset.viewMode === state.viewMode));
+  }
+  state.liquidGlass?.syncPill(elements.viewModeGroup);
+  resizeTopology(state.topSize, false);
+  taskBoardView.resize();
+}
+
+function setViewMode(mode: ViewMode): void {
+  if (state.viewMode === mode) return;
+  state.viewMode = mode;
+  store(VIEW_MODE_KEY, mode);
+  // The SVG edge renderer reads .node bounds on resize. Move the artwork, never its anchor.
+  flipLayout(elements.viewMain, ".node-avatar, .task-card", () => { renderLayout(); renderTopology(); });
+}
+
+function resizeTopology(percent: number, save: boolean): void {
+  state.topSize = clamp(percent, MIN_TOP_SIZE, MAX_TOP_SIZE);
+  elements.splitter.setAttribute("aria-valuenow", String(Math.round(state.topSize)));
+  elements.viewMain.style.setProperty("--top-size", String(state.topSize / 100));
+  if (save) store(TOP_SIZE_KEY, String(state.topSize));
+}
+
+function bindSplitter(): () => void {
+  const splitter = elements.splitter;
+  const listeners = new AbortController();
+  const { signal } = listeners;
+  let pointer: number | undefined;
+  let dragOffset = 0;
+
+  function finishDrag(event?: PointerEvent): void {
+    if (pointer === undefined || (event && event.pointerId !== pointer)) return;
+    const id = pointer;
+    pointer = undefined;
+    if (splitter.hasPointerCapture(id)) splitter.releasePointerCapture(id);
+    elements.app.classList.remove("is-dragging");
+    store(TOP_SIZE_KEY, String(state.topSize));
+  }
+
+  splitter.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0 || pointer !== undefined) return;
+    pointer = event.pointerId;
+    dragOffset = event.clientY - splitter.getBoundingClientRect().top;
+    try { splitter.setPointerCapture(pointer); } catch { /* The document also tracks this pointer. */ }
+    elements.app.classList.add("is-dragging");
+    event.preventDefault();
+  }, { signal });
+  // Embedded browsers can deliver subsequent events to other elements in the frame.
+  const documentEvents = { capture: true, signal };
+  document.addEventListener("pointermove", (event) => {
+    if (event.pointerId !== pointer) return;
+    if (event.pointerType === "mouse" && event.buttons === 0) { finishDrag(event); return; }
+    const { top } = elements.viewMain.getBoundingClientRect();
+    // The floating chrome leaves the view free to grow with its content. Size the
+    // split against the viewport room rather than the full scrolling view.
+    const stageStyle = getComputedStyle(elements.stage);
+    const height = elements.stage.clientHeight
+      - parseFloat(stageStyle.paddingBlockStart) - parseFloat(stageStyle.paddingBlockEnd);
+    if (height > 0) resizeTopology((event.clientY - top - dragOffset) / height * 100, false);
+  }, documentEvents);
+  document.addEventListener("pointerup", finishDrag, documentEvents);
+  document.addEventListener("pointercancel", finishDrag, documentEvents);
+  splitter.addEventListener("lostpointercapture", finishDrag, { signal });
+  window.addEventListener("blur", () => finishDrag(), { signal });
+  splitter.addEventListener("keydown", (event) => {
+    const delta = event.key === "ArrowUp" ? -4 : event.key === "ArrowDown" ? 4 : 0;
+    const percent = event.key === "Home" ? MIN_TOP_SIZE : event.key === "End" ? MAX_TOP_SIZE : delta ? state.topSize + delta : undefined;
+    if (percent === undefined) return;
+    event.preventDefault();
+    resizeTopology(percent, true);
+  }, { signal });
+  return () => { listeners.abort(); finishDrag(); };
+}
+
+function setReadingExpanded(expanded: boolean): void {
+  const member = state.surface === "member";
+  const shell = member ? elements.memberShell : elements.drawer;
+  resizeReadingPanel(ctx, expanded, () => {
+    if (member) renderMemberView();
+    else renderDrawer();
+    const focused = document.activeElement;
+    if (!(focused instanceof HTMLElement) || !shell.contains(focused) || !focused.getClientRects().length) {
+      shell.querySelector<HTMLElement>(".reading-toggle")?.focus({ preventScroll: true });
+    }
+  });
+}
+
+function setSurface(surface: "main" | "member" | "settings", immediate = false): void {
+  const settingsChange = (state.surface === "settings") !== (surface === "settings");
+  const returning = state.surface === "settings";
+  const origin = settingsChange ? (returning ? elements.settingsBack : elements.settings) : null;
+  const before = origin?.getBoundingClientRect();
+  const leavingMember = state.surface === "member" && surface !== "member";
+  if (leavingMember && state.standaloneMember === null) {
+    if (!immediate && surface === "main") {
+      closeSharedTransition(() => setSurface(surface, true), drawer.undock);
+      return;
+    }
+    resetSharedTransition();
+    state.readingExpanded = false;
+    alignSidebar(ctx, elements.memberShell, false);
+    state.selectedNodeId = null;
+    state.selectionVersion += 1;
+  }
+  if (surface !== "main") {
+    if (surface === "settings") state.readingExpanded = false;
+    if (state.drawerOpen) {
+      resetSharedTransition();
+      state.selectedTaskId = state.focusTaskId = null;
+      state.selectedPlan = false;
+      state.drawerOpen = false;
+      renderDrawer(true);
+    }
+    setActivityOpen(false);
+    setStatsPopoverOpen(false);
+  }
+  if (leavingMember) closeMember();
+  state.surface = surface;
+  const showBoard = surface === "main" || (surface === "member" && state.standaloneMember === null);
+  elements.viewMode.hidden = !showBoard;
+  elements.viewMain.hidden = !showBoard;
+  elements.viewMember.hidden = surface !== "member";
+  elements.viewSettings.hidden = surface !== "settings";
+  elements.activity.hidden = !showBoard;
+  renderAttentionBanner();
+  renderStatus();
+  if (surface === "settings") {
+    elements.connectionScope.value = state.connectionScope;
+    showSettings(state.settingsTab);
+    elements.settingsBack.focus();
+  } else if (surface === "member") {
+    renderMemberView(true);
+    if (!elements.memberBack.hidden) elements.memberBack.focus({ preventScroll: true });
+  } else {
+    updateSettingsPanels();
+    renderLayout();
+    renderTopology();
+    renderBoard();
+    if (leavingMember) restoreFocus();
+    else elements.settings.focus();
+  }
+  if (before && origin) {
+    swapSurface(origin, before, returning ? elements.settings : elements.settingsBack,
+      returning ? elements.viewMain : elements.viewSettings, returning);
+  }
+  window.requestAnimationFrame(() => state.liquidGlass?.syncAllPills(true));
+}
+
+function updateWidth(): void {
+  const width = elements.app.clientWidth;
+  const prevWidth = elements.app.dataset.width;
+  const nextWidth = width < 480 ? "tight" : width < 760 ? "narrow" : "wide";
+  elements.app.dataset.width = nextWidth;
+  if (nextWidth !== prevWidth) updateHeader();
+  const nextCompact = resolveCrewCompact(width, state.crewCompactOverride);
+  if (nextCompact !== state.crewCompact) {
+    state.crewCompact = nextCompact;
+    renderTopology();
+  }
+  if (state.surface === "member" && state.standaloneMember === null) {
+    if (!elements.memberShell.classList.contains("is-closing")) alignSidebar(ctx, elements.memberShell, true);
+  } else renderDrawer();
+  if (!elements.scrim.hidden && elements.app.contains(document.activeElement)) {
+    (state.surface === "member" ? elements.memberBack : elements.drawerPanel.querySelector<HTMLElement>(".detail-head .detail-close"))?.focus({ preventScroll: true });
+  }
+}
+
+function onDocumentKeydown(event: KeyboardEvent): void {
+  // A base-select picker dispatches Escape from an option before its native close action.
+  if (event.defaultPrevented || document.querySelector("dialog:modal")) return;
+  if (CSS.supports("selector(select:open)") && document.querySelector("select:open")) return;
+  if (event.key === "Escape") {
+    if (state.readingExpanded) {
+      // Restoring also disarms confirmation; the next Escape can close safely.
+      if (state.killArmedNodeId) resetKillArm();
+      setReadingExpanded(false);
+    } else if (elements.boardSwitcher.dataset.open === "true") { setBoardMenu(false); elements.boardTrigger.focus(); }
+    else if (elements.workspaceSwitcher.dataset.open === "true") { setWorkspaceMenu(false); elements.workspaceTrigger.focus(); }
+    else if (state.statsPopoverOpen) { setStatsPopoverOpen(false); elements.statsTrigger.focus(); }
+    else if (state.activityOpen) { setActivityOpen(false); elements.activityToggle.focus(); }
+    else if (state.killArmedNodeId) { resetKillArm(); renderMemberView(true); }
+    else if (state.drawerOpen) clearFocus();
+    else if (state.surface === "member" && state.standaloneMember === null) setSurface("main");
+    else if (state.surface === "settings") acceptConnectionNavigation(() => setSurface("main"));
+    else if (state.focusedMemberId || state.focusTaskId) clearFocus();
+    else return;
+    event.preventDefault();
+  } else if (event.key === "Tab" && !elements.scrim.hidden) {
+    const panel = state.surface === "member" ? elements.viewMember : elements.drawerPanel;
+    const controls = [...panel.querySelectorAll<HTMLElement>("button, textarea, select, input, a[href], [tabindex]")]
+      .filter(el => el.tabIndex >= 0 && !el.matches(":disabled") && el.getClientRects().length > 0);
+    const first = controls[0];
+    const last = controls.at(-1);
+    if (event.shiftKey && document.activeElement === first && last) { event.preventDefault(); last.focus(); }
+    else if (!event.shiftKey && document.activeElement === last && first) { event.preventDefault(); first.focus(); }
+  }
+}
+
+async function boot(): Promise<void> {
+  if (state.standaloneMember === null) {
+    // Only the board goes inert. Keep the standalone read-only window in the stage.
+    elements.viewMember.classList.add("morph-inner");
+    elements.memberShell.append(elements.viewMember);
+  }
+  const disposeSplitter = bindSplitter();
+  renderLayout();
+  renderTopology();
+  renderBoard();
+  renderActivity();
+  renderStatus();
+  updateHeader();
+  setHostContext(undefined);
+  for (const button of elements.viewModeButtons) {
+    button.addEventListener("click", () => setViewMode(button.dataset.viewMode as ViewMode));
+  }
+  document.addEventListener("pointerdown", (event) => {
+    document.documentElement.dataset.navigation = "pointer";
+    if (!(event.target instanceof Node)) return;
+    if (elements.boardSwitcher.dataset.open === "true"
+      && !elements.boardSwitcher.contains(event.target)
+      && !elements.boardMenu.contains(event.target)) setBoardMenu(false);
+    if (elements.workspaceSwitcher.dataset.open === "true"
+      && !elements.workspaceSwitcher.contains(event.target)
+      && !elements.workspaceMenu.contains(event.target)) setWorkspaceMenu(false);
+    if (state.statsPopoverOpen
+      && !elements.statsTrigger.contains(event.target)
+      && !elements.statsPopover.contains(event.target)) setStatsPopoverOpen(false);
+    if (state.activityOpen && !elements.activity.contains(event.target)) setActivityOpen(false);
+  });
+  elements.topologyCompactBtn.addEventListener("click", () => {
+    const next = !state.crewCompact;
+    state.crewCompact = next;
+    state.crewCompactOverride = next;
+    store(CREW_COMPACT_KEY, String(next));
+    flipLayout(elements.viewMain, ".node-avatar, .task-card", renderTopology);
+  });
+  const syncManualControls = () => {
+    if (state.surface === "member") syncMemberWorktree();
+    else if (state.drawerOpen && state.selectedTaskId) drawer.syncTaskWorktree();
+  };
+  document.addEventListener(MANUAL_WORKTREE_EVENT, syncManualControls);
+  document.addEventListener("keydown", () => { document.documentElement.dataset.navigation = "keyboard"; }, true);
+  document.addEventListener("keydown", onDocumentKeydown);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) stopLiveSync();
+    else if (state.token && !state.destroyed) { startLiveSync(); void runPoll(); }
+  });
+  const observer = new ResizeObserver(updateWidth);
+  observer.observe(elements.app);
+  updateWidth();
+  void calibrateSurfaceStyle();
+
+  const teardownAll = () => {
+    if (state.destroyed) return;
+    state.destroyed = true;
+    drawer.dispose();
+    document.removeEventListener(MANUAL_WORKTREE_EVENT, syncManualControls);
+    resetSharedTransition();
+    disposeSettings();
+    cancelBootstrap();
+    stopLiveSync();
+    if (stopSidecarHostEvents !== null) {
+      stopSidecarHostEvents();
+      stopSidecarHostEvents = null;
+    }
+    closeMember();
+    taskBoardView.dispose();
+    topology.dispose();
+    disposeSplitter();
+    invalidateAvatarRequest();
+    observer.disconnect();
+  };
+
+  if (state.sidecarMode) {
+    state.sidecarBridge = createSidecarHttpTransport();
+    stopSidecarHostEvents = state.sidecarBridge.onHostEvent({
+      onThemeChange,
+      onConversationChange: (conversationId) => {
+        state.conversationId = conversationId;
+        if (state.autoFollowLatestBoard) void refreshBoardsForAutoFollow();
+      },
+      onWorkspaceChange: (roots) => {
+        // Bump generation so any in-flight auto-follow reply from the old workspace is discarded.
+        workspaceGeneration += 1;
+        clearSessionState();
+        state.boards = [];
+        state.autoFollowLatestBoard = true;
+        state.sidecarBridge?.setWorkspaceRoots(roots);
+        void recoverBoard();
+      },
+    });
+    window.addEventListener("pagehide", teardownAll, { once: true });
+    if (state.standaloneMember !== null) {
+      state.selectedNodeId = state.standaloneMember.memberId;
+      state.autoFollowLatestBoard = false;
+      if (state.standaloneMember.workspaceRoot) {
+        state.sidecarBridge.setWorkspaceRoots([state.standaloneMember.workspaceRoot]);
+        await selectBoard({
+          workspace_root: state.standaloneMember.workspaceRoot,
+          board_id: state.standaloneMember.boardId,
+          task_count: 0,
+        });
+      } else {
+        await recoverBoard();
+        const routeBoard = state.boards.find((b) => b.board_id === state.standaloneMember?.boardId);
+        if (routeBoard && (routeBoard.board_id !== state.boardId || routeBoard.workspace_root !== state.workspaceRoot)) {
+          await selectBoard(routeBoard);
+        }
+      }
+      setSurface("member");
+    } else {
+      await recoverBoard();
+    }
+    return;
+  }
+
+  app.onhostcontextchanged = (context) => setHostContext(app.getHostContext() ?? context);
+  app.ontoolresult = handleToolResult;
+  app.onteardown = async () => {
+    teardownAll();
+    return {};
+  };
+  const started = performance.now();
+  try {
+    await app.connect(new HostPostMessageTransport(window.parent, window.parent));
+    setHostContext(app.getHostContext());
+    if (!state.token && !state.destroyed) bootTimer = window.setTimeout(() => void recoverBoard(), Math.max(0, BOOTSTRAP_FALLBACK_MS - (performance.now() - started)));
+  } catch {
+    showNeedsSelection("无法连接宿主，请重新打开 Agent Team 面板。");
+  }
+}
+
+void boot();

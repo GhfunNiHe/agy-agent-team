@@ -1,0 +1,63 @@
+/* Keep the artwork square: sprite-strip advances by one full frame, as in the graph. */
+.member-head .member-mini.avatar, .detail-member-avatar .avatar {
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+}
+.member-head .member-mini.avatar {
+  --node-avatar-size: 36px;
+  --avatar-art-size: var(--node-avatar-size);
+  --avatar-sprite-size: var(--node-avatar-size);
+}
+.member-head .member-mini .state-bubble, .detail-member-avatar .state-bubble {
+  display: inline-flex; top: 0; right: 0;
+}
+.member-head .member-mini .state-bubble { min-width: 14px; height: 11px; padding: 0 1px; font-size: 8px; }
+.member-overview .detail-member-avatar .avatar { --node-avatar-size: 96px; --avatar-art-size: var(--node-avatar-size); }
+.member-head { flex-wrap: wrap; }
+#member-shell .member-head .member-id { min-width: 4em; }
+.member-head .member-tabs { order: 1; }
+.member-head .member-open { order: 2; }
+.member-head .reading-toggle, .member-head .member-back { flex: none; }
+
+.member-metrics { display: flex; flex-direction: column; gap: 9px; min-width: 0; overflow-wrap: anywhere; }
+.member-overview > * { flex: none; }
+.member-turns, .member-quick-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.member-turn-progress { flex: 1 1 72px; height: 8px; min-width: 0; accent-color: var(--gold); }
+.member-preview-content, .member-optimistic-banner { overflow-wrap: anywhere; min-width: 0; }
+.member-preview-open { align-self: flex-start; }
+.member-preview .tr-preview-body { max-height: 8em; overflow: hidden; }
+.member-preview .tr-preview-item { min-width: 0; }
+
+.view-member .member-actions { padding: 12px; min-width: 0; overflow-wrap: anywhere; }
+.member-actions .action-section { gap: 10px; }
+.member-actions .member-bar-row { align-items: flex-end; flex-wrap: wrap; gap: 8px; }
+.member-actions .member-bar-input {
+  box-sizing: border-box; flex: 1 1 130px; min-height: 54px; max-height: 124px;
+  line-height: 1.45; padding: 8px 10px; overflow-y: auto; overflow-wrap: anywhere;
+}
+.member-actions .member-bar-row > button { flex: none; }
+.member-actions .danger-zone { padding-top: 4px; }
+
+/* One persistent control bar: changing modes never moves a focused input in the DOM. */
+.member-reading .member-body > .member-overview { flex: 0 1 auto; max-height: 36%; }
+.member-reading .member-body > .tr { flex: 1 1 0; min-height: 0; }
+.member-reading .tr-pane { flex: 1 1 0; }
+#member-shell .member-reading { max-width: none; }
+@media (min-width: 900px) and (min-height: 451px) {
+  .view-member.member-reading {
+    display: grid; grid-template-columns: clamp(288px, 28%, 360px) minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr) auto;
+  }
+  .view-member.member-reading .member-head { grid-column: 1 / -1; }
+  .view-member.member-reading .member-body { display: contents; }
+  .member-reading .member-body > .member-overview {
+    grid-column: 1; grid-row: 2; padding: 8px 12px; max-height: none;
+  }
+  .member-reading .member-body > .tr {
+    grid-column: 2; grid-row: 2 / 4; padding: 8px 12px; border-inline-start: 1px solid var(--line-soft);
+  }
+  .member-reading .member-actions { grid-column: 1; grid-row: 3; max-height: 45dvh; }
+  .member-reading .member-optimistic-banner { grid-column: 2; grid-row: 3; align-self: end; z-index: 1; }
+}
+@media (max-height: 450px) {
+  #member-shell .member-reading .member-body { height: 75dvh; min-height: 300px; }
+}

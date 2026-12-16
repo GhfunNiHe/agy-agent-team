@@ -1,0 +1,281 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="color-scheme" content="dark light" />
+<title>Agent Team · 任务看板</title>
+<script>(function(){var q=[];window.__agentTeamEarlyHostMessages=q;window.addEventListener("message",function(e){if(!e||e.data==null)return;if(e.source!==window.parent)return;if(q.length<32)q.push(e.data);});})();</script>
+<!-- INLINE_STYLES -->
+</head>
+<body>
+<svg id="lg-svg-defs" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false"><defs id="lg-filter-defs"></defs></svg>
+<div class="app" id="app" data-view="loading" data-width="wide" data-theme-source="host">
+  <header class="topbar floating-header">
+    <div class="header-board">
+      <div class="header-board-pill lg-glass lg-refract">
+        <svg class="header-brand" viewBox="0 0 20 20" aria-hidden="true" focusable="false"><path d="M10 5.5v3m-5.5 4v-2a2 2 0 0 1 2-2h7a2 2 0 0 1 2 2v2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><rect x="7.5" y="1.5" width="5" height="4.5" rx="1.4" fill="currentColor"/><rect x="2" y="12.5" width="5" height="5" rx="1.4" fill="currentColor"/><rect x="13" y="12.5" width="5" height="5" rx="1.4" fill="currentColor"/></svg>
+        <div class="board-switcher" id="board-switcher" data-open="false">
+          <button class="board-trigger" id="board-trigger" type="button" aria-expanded="false" aria-controls="board-menu">
+            <span class="board-trigger-label" id="board-trigger-label">尚未连接</span>
+            <span class="chevron"><svg viewBox="0 0 12 12" aria-hidden="true" focusable="false"><path d="M3 4.5 6 7.5l3-3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          </button>
+        </div>
+        <div class="workspace-switcher" id="workspace-switcher" data-open="false" hidden>
+          <button class="board-trigger workspace-trigger" id="workspace-trigger" type="button" aria-expanded="false" aria-controls="workspace-menu" title="切换项目">
+            <span class="workspace-trigger-label" id="workspace-trigger-label"></span>
+            <span class="chevron"><svg viewBox="0 0 12 12" aria-hidden="true" focusable="false"><path d="M3 4.5 6 7.5l3-3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          </button>
+        </div>
+        <button class="follow-latest" id="follow-latest" type="button" title="自动跟随最新活跃看板已暂停，点击恢复" hidden>跟随最新</button>
+        <button class="header-status header-status-btn" id="stats-trigger" type="button" aria-expanded="false" aria-controls="stats-popover" title="查看看板成本、耗时与模型占比详情">
+          <span class="cost-stats" id="cost-stats" hidden></span>
+          <span class="sync" id="sync" data-tone="busy"><span class="sync-dot" aria-hidden="true"></span><span class="sync-label" id="sync-label">等待数据</span></span>
+        </button>
+      </div>
+      <ul class="board-menu lg-glass lg-glass-regular lg-refract" id="board-menu" role="list" aria-label="选择看板" hidden></ul>
+      <ul class="board-menu workspace-menu lg-glass lg-glass-regular lg-refract" id="workspace-menu" role="list" aria-label="切换项目" hidden></ul>
+      <div class="stats-popover" id="stats-popover" role="region" aria-label="看板成本与耗时详情" hidden></div>
+    </div>
+    <div class="view-mode lg-glass lg-refract" id="view-mode" role="group" aria-label="主视图布局">
+      <button type="button" data-view-mode="split" aria-pressed="true" aria-controls="view-main">合屏</button>
+      <button type="button" data-view-mode="topology" aria-pressed="false" aria-controls="view-main">仅拓扑</button>
+      <button type="button" data-view-mode="tasks" aria-pressed="false" aria-controls="view-main">仅任务</button>
+    </div>
+    <div class="header-tools lg-glass lg-refract">
+      <button class="icon-btn theme-btn" id="theme-btn" type="button" data-theme-mode="host"><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle cx="8" cy="8" r="5.6" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M8 2.4a5.6 5.6 0 0 0 0 11.2z" fill="currentColor"/></svg></button>
+      <button class="icon-btn settings-btn" id="settings-btn" type="button" aria-label="打开设置" title="设置"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.8"/></svg></button>
+    </div>
+  </header>
+  <main class="stage" id="stage">
+    <div class="attention-slot">
+      <aside class="attention-banner" id="attention-banner" role="region" aria-label="待你处理" hidden></aside>
+    </div>
+    <section class="view view-main" id="view-main" data-mode="split" aria-label="团队与任务">
+      <section class="panel panel-top" id="panel-top" data-compact="false" aria-label="成员拓扑">
+        <div class="panel-head topology-head">
+          <h2 class="panel-title">成员拓扑</h2>
+          <span class="panel-count" id="topology-count" hidden></span>
+          <button class="topology-compact-btn" id="topology-compact-btn" type="button" aria-pressed="false" aria-label="收起为紧凑成员条" title="收起为紧凑成员条"><svg viewBox="0 0 14 14" aria-hidden="true" focusable="false"><path d="M3 5.5 7 9.5l4-4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+        </div>
+        <div class="graph-shell" id="graph-shell">
+          <div class="graph-canvas" id="graph-canvas">
+            <svg class="graph-edges" id="graph-edges" aria-hidden="true" focusable="false"></svg>
+            <div class="graph-layers" id="graph-layers">
+              <div class="stage-tier" id="stage-lead" data-tier="lead" aria-label="Team Lead" role="group" hidden></div>
+              <div class="stage-tier" id="stage-teammates" data-tier="teammates" aria-label="队友" role="group" hidden></div>
+              <p class="graph-empty" id="graph-empty" hidden>等待 Lead 派发子代理或外部队友…</p>
+            </div>
+            <div class="flow-layer" id="flow-layer" aria-hidden="true"></div>
+          </div>
+        </div>
+      </section>
+      <div class="splitter" id="splitter" role="separator" aria-orientation="horizontal" aria-label="调整拓扑与任务板高度" aria-controls="panel-top" aria-valuemin="24" aria-valuemax="68" aria-valuenow="38" tabindex="0"><span class="splitter-grip" aria-hidden="true"></span></div>
+      <section class="panel panel-bottom" id="panel-bottom" aria-label="共享任务板">
+        <div class="board-toolbar" id="board-toolbar">
+          <div class="board-filters filter-row" id="board-filters" role="group" aria-label="筛选任务状态"></div>
+          <button class="board-layout-toggle" id="board-layout-toggle" type="button" aria-label="切换看板或列表视图" aria-pressed="false" aria-controls="board" hidden>看板视图</button>
+          <button class="board-plan" id="plan-pill" type="button" data-status="none" hidden></button>
+        </div>
+        <div class="board-focus" id="board-focus" hidden>
+          <span class="board-focus-label" id="board-focus-label"></span>
+          <button class="board-focus-clear" id="board-focus-clear" type="button" aria-label="清除成员聚焦">清除</button>
+        </div>
+        <div class="board" id="board" data-layout="list"></div>
+      </section>
+    </section>
+    <section class="view view-member" id="view-member" aria-label="成员聚焦" hidden>
+      <header class="member-head" id="member-head">
+        <button class="icon-btn member-back" id="member-back" type="button" aria-label="返回拓扑" title="返回拓扑"><svg viewBox="0 0 14 14" aria-hidden="true" focusable="false"><path d="M12 7H2m4-4L2 7l4 4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+        <span class="avatar member-mini" id="member-mini" aria-hidden="true"></span>
+        <span class="member-id">
+          <span class="member-name" id="member-name"></span>
+          <span class="member-model" id="member-model"></span>
+        </span>
+        <span class="member-status" id="member-status" data-state="idle"><span class="member-status-dot" aria-hidden="true"></span><span class="member-status-label" id="member-status-label"></span></span>
+        <div class="member-tabs" id="member-tabs" role="tablist" aria-label="成员分区">
+          <button class="member-tab" id="member-tab-conversation" type="button" role="tab" aria-selected="true" aria-controls="member-body" data-member-tab="conversation">对话</button>
+          <button class="member-tab" id="member-tab-overview" type="button" role="tab" aria-selected="false" aria-controls="member-body" data-member-tab="overview">概览与任务</button>
+        </div>
+        <button class="member-open" id="member-open" type="button" hidden>↗ 独立窗口打开</button>
+      </header>
+      <div class="member-body" id="member-body"></div>
+      <div class="member-actions" id="member-actions" hidden></div>
+    </section>
+    <section class="view view-settings" id="view-settings" aria-labelledby="settings-heading" hidden>
+      <header class="settings-top">
+        <button class="icon-btn back-btn" id="settings-back" type="button" aria-label="返回主视图"><svg viewBox="0 0 14 14" aria-hidden="true" focusable="false"><path d="M12 7H2m4-4L2 7l4 4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+        <h2 class="settings-heading" id="settings-heading">设置</h2>
+        <span class="settings-board" id="settings-board"></span>
+      </header>
+      <div class="settings-tabs" role="tablist" aria-label="设置分区">
+        <button class="settings-tab" id="settings-tab-appearance" type="button" role="tab" aria-selected="true" aria-controls="settings-appearance" data-tab="appearance">外观与头像</button>
+        <button class="settings-tab" id="settings-tab-models" type="button" role="tab" aria-selected="false" aria-controls="settings-models" data-tab="models" tabindex="-1">模型与联网</button>
+        <button class="settings-tab" id="settings-tab-orchestration" type="button" role="tab" aria-selected="false" aria-controls="settings-orchestration" data-tab="orchestration" tabindex="-1">编排与策略</button>
+        <button class="settings-tab" id="settings-tab-diagnostics" type="button" role="tab" aria-selected="false" aria-controls="settings-diagnostics" data-tab="diagnostics" tabindex="-1">诊断与维护</button>
+      </div>
+      <div class="settings-body">
+        <section class="settings-panel" id="settings-appearance" role="tabpanel" aria-labelledby="settings-tab-appearance">
+          <div class="settings-block appearance-block" id="appearance-block">
+            <div class="appearance-row">
+              <span class="settings-label">外观材质（全局持久化）</span>
+              <div class="appearance-switch" id="appearance-switch" role="group" aria-label="外观材质">
+                <button type="button" id="appearance-liquid-glass" data-surface-style="liquid_glass" aria-pressed="true">液态玻璃（默认）</button>
+                <button type="button" id="appearance-solid-minimal" data-surface-style="solid_minimal" aria-pressed="false">极简实色</button>
+              </div>
+            </div>
+            <p class="appearance-meta" id="appearance-status" role="status">当前主题：液态玻璃（自动响应深浅色与无障碍降级）。</p>
+            <div class="appearance-row">
+              <span class="settings-label">主题模式</span>
+              <div class="appearance-switch" id="theme-mode-switch" role="group" aria-label="主题模式">
+                <button type="button" id="theme-mode-light" data-theme-choice="light" aria-pressed="false">浅色</button>
+                <button type="button" id="theme-mode-dark" data-theme-choice="dark" aria-pressed="false">深色</button>
+                <button type="button" id="theme-mode-host" data-theme-choice="host" aria-pressed="true">跟随宿主（实验性）</button>
+              </div>
+            </div>
+            <p class="appearance-meta" id="theme-detect-status" role="status">当前探测：跟随系统/宿主</p>
+            <div class="appearance-row">
+              <label class="settings-label" for="crew-compact-mode">成员条显示</label>
+              <div class="settings-row">
+                <select class="settings-input" id="crew-compact-mode" aria-label="成员条显示">
+                  <option value="auto">自动（&lt; 680px 紧凑）</option>
+                  <option value="true">始终紧凑</option>
+                  <option value="false">始终展开</option>
+                </select>
+                <button type="button" class="btn btn-ghost" id="crew-compact-reset" hidden>恢复自动</button>
+              </div>
+            </div>
+            <div class="appearance-row">
+              <label class="board-maintenance-check" for="show-manual-worktree-merge">
+                <input type="checkbox" id="show-manual-worktree-merge" aria-describedby="show-manual-worktree-merge-description">
+                <span>显示手动 Worktree 合入控件</span>
+              </label>
+            </div>
+            <p class="appearance-meta" id="show-manual-worktree-merge-description">默认隐藏，合入需要明确确认；开启后仅在详情页显示「冲突预检」与「合入主工作区」操作栏，开关本身不执行 Git 操作。</p>
+          </div>
+          <div id="settings-avatars"></div>
+        </section>
+        <section class="settings-panel" id="settings-models" role="tabpanel" aria-labelledby="settings-tab-models" hidden>
+          <div class="connection-controls">
+            <label class="connection-scope" for="connection-scope">
+              <span>配置范围</span>
+              <select id="connection-scope" disabled><option value="workspace">当前项目</option><option value="global">全局</option></select>
+            </label>
+            <div class="connection-tabs" role="tablist" aria-label="模型与联网分区">
+              <button id="connection-tab-model" type="button" role="tab" aria-selected="true" aria-controls="settings-model-providers" data-connection-tab="model">模型供应商</button>
+              <button id="connection-tab-web" type="button" role="tab" aria-selected="false" aria-controls="settings-web-providers" data-connection-tab="web" tabindex="-1">搜索与抓取</button>
+            </div>
+          </div>
+          <p class="settings-note" id="connection-note" role="status" hidden>打开或恢复看板后可编辑模型与联网设置。</p>
+          <div id="settings-model-providers" role="tabpanel" aria-labelledby="connection-tab-model" tabindex="0" hidden></div>
+          <div id="settings-web-providers" role="tabpanel" aria-labelledby="connection-tab-web" tabindex="0" hidden></div>
+        </section>
+        <section class="settings-panel" id="settings-orchestration" role="tabpanel" aria-labelledby="settings-tab-orchestration" hidden>
+          <div class="settings-note" id="approval-note" role="status">读取审批设置…</div>
+          <div class="settings-block" id="approval-block" hidden></div>
+          <p class="settings-note" id="sidecar-note" hidden></p>
+          <div class="settings-block sidecar-enable" id="sidecar-enable" hidden>
+            <p class="settings-note">Sidecar 未启用：绑定 Lead 的唤醒请求无法送达宿主的 Antigravity 会话。</p>
+            <div class="settings-row">
+              <button class="btn btn-gold" id="sidecar-enable-btn" type="button">一键写入配置启用</button>
+              <button class="btn btn-ghost" id="sidecar-copy-btn" type="button">复制 JSON 配置</button>
+            </div>
+            <p class="settings-note" id="sidecar-enable-status" role="status" hidden></p>
+          </div>
+          <div class="settings-block runtime-policy" id="runtime-policy-block">
+            <div class="settings-row">
+              <span class="settings-label">运行策略</span>
+              <select class="settings-input" id="policy-scope" aria-label="运行策略作用域">
+                <option value="global">全局</option>
+                <option value="workspace">当前项目</option>
+              </select>
+            </div>
+            <div class="settings-row">
+              <label class="board-maintenance-check">
+                <input type="checkbox" id="policy-allow-auto-continue" checked />
+                <span id="policy-allow-auto-continue-label">允许 Leader 自动续跑（默认参考护栏：最多 2 次 / 累计 120 轮）</span>
+              </label>
+            </div>
+            <details class="runtime-policy-advanced" id="runtime-policy-advanced">
+              <summary>高级运行策略（Advanced）</summary>
+              <p class="settings-note">仅保存当前作用域中修改过的字段。项目设置优先于全局设置。</p>
+              <div class="runtime-policy-grid" id="runtime-policy-grid">
+                <label class="runtime-policy-field"><span>编程默认轮数</span><input class="settings-input" type="number" min="1" max="1000" data-policy-key="defaultMaxTurns" /></label>
+                <label class="runtime-policy-field"><span>只读默认轮数</span><input class="settings-input" type="number" min="1" max="1000" data-policy-key="readOnlyMaxTurns" /></label>
+                <label class="runtime-policy-field"><span>单次续跑增量</span><input class="settings-input" type="number" min="1" max="500" data-policy-key="continueTurnIncrement" /></label>
+                <label class="runtime-policy-field"><span>Leader 自动续跑上限</span><input class="settings-input" type="number" min="0" max="10" data-policy-key="maxAutoContinues" /></label>
+                <label class="runtime-policy-field"><span>自动续跑累计轮数上限</span><input class="settings-input" type="number" min="1" max="2000" data-policy-key="autoContinueMaxTotalTurns" /></label>
+                <label class="runtime-policy-field"><span>压缩有效窗口封顶</span><input class="settings-input" type="number" min="16384" max="2000000" step="1024" data-policy-key="compactionEffectiveWindowCap" /></label>
+                <label class="runtime-policy-field"><span>压缩触发比例 (0.4–0.95)</span><input class="settings-input" type="number" min="0.4" max="0.95" step="0.05" data-policy-key="compactionThresholdRatio" /></label>
+                <label class="runtime-policy-field"><span>压缩保留缓冲 Tokens</span><input class="settings-input" type="number" min="1024" max="200000" step="1024" data-policy-key="compactionReserveTokens" /></label>
+                <label class="runtime-policy-field"><span>保留最近原文 Tokens</span><input class="settings-input" type="number" min="1024" max="200000" step="1024" data-policy-key="compactionKeepRecentTokens" /></label>
+                <label class="runtime-policy-field"><span>verify 连续失败熔断</span><input class="settings-input" type="number" min="1" max="20" data-policy-key="verifyMaxConsecutiveFailures" /></label>
+                <label class="runtime-policy-field"><span>最大 Review 轮数</span><input class="settings-input" type="number" min="0" max="3" data-policy-key="maxReviewRounds" /></label>
+                <label class="runtime-policy-field"><span>P2P 单任务消息上限</span><input class="settings-input" type="number" min="1" max="50" data-policy-key="p2pMaxMessagesPerTask" /></label>
+                <label class="runtime-policy-field"><span>Spill 落盘阈值 (Bytes)</span><input class="settings-input" type="number" min="1024" max="262144" step="1024" data-policy-key="spillThresholdBytes" /></label>
+              </div>
+            </details>
+            <div class="runtime-policy-preview" id="runtime-policy-preview" role="status" aria-live="polite"></div>
+            <div class="settings-row">
+              <button class="btn btn-gold" id="policy-save-btn" type="button">保存策略</button>
+              <button class="btn btn-ghost" id="policy-reset-btn" type="button">恢复默认</button>
+            </div>
+            <p class="settings-note" id="policy-status" role="status"></p>
+            <p class="settings-note" id="policy-effective"></p>
+          </div>
+        </section>
+        <section class="settings-panel" id="settings-diagnostics" role="tabpanel" aria-labelledby="settings-tab-diagnostics" hidden>
+          <div class="settings-block doctor-block" id="doctor-block">
+            <div class="settings-row">
+              <span class="settings-label">环境体检</span>
+              <button class="btn btn-gold" id="doctor-run-btn" type="button">一键体检</button>
+            </div>
+            <p class="settings-note" id="doctor-summary" role="status">检查插件版本、Sidecar 与运行时控制通道、代理与配置健康度。</p>
+            <div class="doctor-list" id="doctor-list"></div>
+          </div>
+          <div class="settings-block board-maintenance" id="board-maintenance">
+            <div class="settings-row"><span class="settings-label">看板维护</span></div>
+            <div class="settings-row">
+              <button class="btn" id="board-archive-btn" type="button">归档当前看板</button>
+              <button class="btn" id="board-cleanup-btn" type="button">清理已完成看板</button>
+              <button class="btn btn-ghost" id="worktree-gc-btn" type="button">清理残留 Worktree</button>
+            </div>
+            <div class="settings-row">
+              <label class="board-maintenance-check"><input type="checkbox" id="include-archived" /> 显示已归档看板</label>
+            </div>
+            <p class="settings-note" id="board-maintenance-note" role="status"></p>
+          </div>
+        </section>
+      </div>
+    </section>
+    <div class="status-layer" id="status-layer" hidden></div>
+  </main>
+  <footer class="activity activity-shell" id="activity" aria-label="团队实时动态" data-open="false">
+    <button class="activity-toggle lg-glass lg-refract" id="activity-toggle" type="button" aria-label="实时动态" aria-describedby="activity-summary" aria-expanded="false" aria-controls="activity-list">
+      <span class="activity-title">实时动态</span>
+      <span class="activity-dot" id="activity-dot" aria-hidden="true"></span>
+      <span class="activity-summary" id="activity-summary">暂无团队事件</span>
+      <span class="activity-count" id="activity-count">0</span>
+      <span class="panel-chevron"><svg viewBox="0 0 12 12" aria-hidden="true" focusable="false"><path d="M3 4.5 6 7.5l3-3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+    </button>
+    <div class="activity-list lg-glass lg-glass-regular lg-refract" id="activity-list" role="region" aria-label="团队实时动态" hidden></div>
+  </footer>
+</div>
+<div class="scrim" id="scrim" hidden></div>
+<aside class="morph-shell member-shell lg-glass lg-glass-regular lg-refract" id="member-shell" role="dialog" aria-modal="true" aria-labelledby="member-name" hidden></aside>
+<aside class="drawer lg-glass lg-glass-regular lg-refract" id="drawer" aria-label="详情面板" hidden>
+  <div class="drawer-panel" id="drawer-panel"></div>
+</aside>
+<dialog class="connection-discard lg-glass lg-glass-regular lg-refract" id="connection-discard" aria-labelledby="connection-discard-title" aria-describedby="connection-discard-note">
+  <h2 id="connection-discard-title">有未保存的更改</h2>
+  <p id="connection-discard-note">继续会丢弃当前更改，并清空尚未保存的密钥。</p>
+  <div class="connection-discard-actions">
+    <button class="btn" id="connection-stay" type="button" autofocus>留在此处</button>
+    <button class="btn btn-danger" id="connection-leave" type="button">放弃未保存更改</button>
+  </div>
+</dialog>
+<div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+<div class="sr-only" id="live" aria-live="polite"></div>
+<!-- INLINE_SCRIPT -->
+</body>
+</html>

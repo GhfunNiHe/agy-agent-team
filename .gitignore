@@ -1,0 +1,10 @@
+node_modules/
+dist/
+.agent-team/
+coverage/
+.probe*/
+artifacts/
+.tmp/
+.tmp-*
+# Electron/Chromium 在 cwd 留下的空壳目录
+%SystemDrive%/

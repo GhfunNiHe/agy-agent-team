@@ -1,0 +1,333 @@
+import { App } from "@modelcontextprotocol/ext-apps";
+import { isSidecarWebUi, parseStandaloneMemberRoute, type SidecarHostBridge } from "./host-transport.js";
+import { resolveAvatar, type LoadedAvatarPages, type ResolvedAvatar } from "./avatar-view.js";
+import { type TranscriptTab } from "./transcript.js";
+import { type LiquidGlassEngine, type UiSurfaceStyle } from "./liquid-glass.js";
+import { resolveCrewCompact, type ActivityFilterMode } from "./attention.js";
+import { type ApprovalState, type BoardSummary, type UiSnapshotView, type WorkspaceOption } from "./snapshot-reader.js";
+import type { UiNode, UiTask } from "../src/ui/contract.js";
+import { must, clamp, actionButton } from "./view-utils.js";
+import { readManualWorktreePreference } from "./worktree-preference.js";
+
+export const THEME_KEY = "agent-team.theme";
+export const SURFACE_STYLE_KEY = "agent-team.ui-theme-style";
+export const TOP_SIZE_KEY = "agent-team.top-size";
+export const VIEW_MODE_KEY = "agent-team.view-mode";
+export const CREW_COMPACT_KEY = "agent-team.crew-compact";
+
+export const MIN_TOP_SIZE = 24;
+export const MAX_TOP_SIZE = 68;
+const DEFAULT_TOP_SIZE = 38;
+
+export type ViewMode = "split" | "topology" | "tasks";
+
+export type ThemeMode = "host" | "dark" | "light";
+export type SettingsTab = "appearance" | "models" | "orchestration" | "diagnostics";
+export type ConnectionTab = "model" | "web";
+export type ConnectionScope = "workspace" | "global";
+
+function readStored(key: string): string | null {
+  try { return localStorage.getItem(key); } catch { return null; }
+}
+
+export function store(key: string, value: string): void {
+  try { localStorage.setItem(key, value); } catch { /* Optional preference. */ }
+}
+
+function savedViewMode(): ViewMode {
+  const value = readStored(VIEW_MODE_KEY);
+  return value === "topology" || value === "tasks" ? value : "split";
+}
+
+function savedTheme(): ThemeMode {
+  const value = readStored(THEME_KEY);
+  return value === "light" || value === "dark" ? value : "host";
+}
+
+function savedSurfaceStyle(): UiSurfaceStyle {
+  const value = readStored(SURFACE_STYLE_KEY);
+  return value === "solid_minimal" ? "solid_minimal" : "liquid_glass";
+}
+
+function savedCrewCompactOverride(): boolean | null {
+  const raw = readStored(CREW_COMPACT_KEY);
+  if (raw === "true") return true;
+  if (raw === "false") return false;
+  return null;
+}
+
+export const freshApproval = (): ApprovalState => ({ status: "unknown", settings: null, scope: "global", saving: false, message: "" });
+
+interface ToolCallReply {
+  isError?: boolean;
+  structuredContent?: Record<string, unknown>;
+  content?: Array<{ type: string; text?: string }>;
+  _meta?: Record<string, unknown>;
+}
+
+/** The coordinator creates one context per mounted board. Views receive their cross-view actions separately. */
+export function createViewContext() {
+  const state = {
+    surface: "main" as "main" | "member" | "settings",
+    destroyed: false,
+    selectingBoardVersion: undefined as number | undefined,
+    selectionVersion: 0,
+    avatarRevision: 0,
+    sidecarBridge: null as SidecarHostBridge | null,
+    liquidGlass: null as LiquidGlassEngine | null,
+    token: null as string | null,
+    boardId: "",
+    workspaceRoot: "",
+    // Bumped whenever the mounted session or board is torn down so stale in-flight
+    // confirmations, cached views and late replies cannot cross a board/session switch.
+    sessionGeneration: 0,
+    boards: [] as BoardSummary[],
+    workspaces: [] as WorkspaceOption[],
+    snapshot: null as UiSnapshotView | null,
+    avatarPlane: null as LoadedAvatarPages | null,
+    themeMode: savedTheme(),
+    surfaceStyle: savedSurfaceStyle(),
+    // Advanced manual Worktree merge controls stay hidden unless the user opts in locally.
+    showManualWorktreeMerge: readManualWorktreePreference(),
+    dismissedAttentionKeys: new Set<string>(),
+    settingsTab: "appearance" as SettingsTab,
+    connectionScope: "global" as ConnectionScope,
+    connectionTab: "model" as ConnectionTab,
+    approval: freshApproval(),
+    drawerOpen: false,
+    readingExpanded: false,
+    selectedNodeId: null as string | null,
+    selectedTaskId: null as string | null,
+    selectedPlan: false,
+    focusedMemberId: null as string | null,
+    focusTaskId: null as string | null,
+    memberTab: "conversation" as TranscriptTab,
+    deliveryMode: "follow_up" as "follow_up" | "steering",
+    autoFollowLatestBoard: true,
+    includeArchived: false,
+    statsPopoverOpen: false,
+    activityMemberFilter: "all" as ActivityFilterMode,
+    attentionExpanded: false,
+    crewCompactOverride: savedCrewCompactOverride(),
+    crewCompact: resolveCrewCompact(typeof window !== "undefined" ? window.innerWidth : 1024, savedCrewCompactOverride()),
+    conversationId: undefined as string | undefined,
+    sidecarMode: isSidecarWebUi(),
+    standaloneMember: parseStandaloneMemberRoute(),
+    availableModelAliases: [] as Array<{ alias: string; label: string }>,
+    sidecarEnableArmed: false,
+    sidecarEnabling: false,
+    drafts: Object.create(null) as Record<string, string>,
+    draftVersions: Object.create(null) as Record<string, number>,
+    relayDraftVersions: Object.create(null) as Record<string, number>,
+    relayDrafts: Object.create(null) as Record<string, string>,
+    killArmedNodeId: null as string | null,
+    killArmedUntil: 0,
+    sending: false,
+    relaySending: false,
+    statusKind: "loading" as "none" | "loading" | "needs_selection" | "error",
+    statusMessage: "",
+    viewMode: savedViewMode(),
+    activityOpen: false,
+    topSize: clamp(Number(readStored(TOP_SIZE_KEY)) || DEFAULT_TOP_SIZE, MIN_TOP_SIZE, MAX_TOP_SIZE),
+  };
+
+  const app = new App({ name: "agent-team-task-board", version: "1.0.0" });
+
+  const elements = {
+    app: must(document, "#app"),
+    boardSwitcher: must(document, "#board-switcher"),
+    boardTrigger: must<HTMLButtonElement>(document, "#board-trigger"),
+    boardLabel: must(document, "#board-trigger-label"),
+    boardMenu: must(document, "#board-menu"),
+    workspaceSwitcher: must(document, "#workspace-switcher"),
+    workspaceTrigger: must<HTMLButtonElement>(document, "#workspace-trigger"),
+    workspaceLabel: must(document, "#workspace-trigger-label"),
+    workspaceMenu: must(document, "#workspace-menu"),
+    followLatest: must<HTMLButtonElement>(document, "#follow-latest"),
+    statsTrigger: must<HTMLButtonElement>(document, "#stats-trigger"),
+    statsPopover: must(document, "#stats-popover"),
+    costStats: must(document, "#cost-stats"),
+    attentionBanner: must(document, "#attention-banner"),
+    planPill: must<HTMLButtonElement>(document, "#plan-pill"),
+    sync: must(document, "#sync"),
+    syncLabel: must(document, "#sync-label"),
+    theme: must<HTMLButtonElement>(document, "#theme-btn"),
+    settings: must<HTMLButtonElement>(document, "#settings-btn"),
+    settingsBack: must<HTMLButtonElement>(document, "#settings-back"),
+    settingsBoard: must(document, "#settings-board"),
+    connectionScope: must<HTMLSelectElement>(document, "#connection-scope"),
+    connectionNote: must(document, "#connection-note"),
+    connectionTabs: [...document.querySelectorAll<HTMLButtonElement>("[data-connection-tab]")],
+    connectionDiscard: must<HTMLDialogElement>(document, "#connection-discard"),
+    connectionStay: must<HTMLButtonElement>(document, "#connection-stay"),
+    connectionLeave: must<HTMLButtonElement>(document, "#connection-leave"),
+    modelSettings: must(document, "#settings-model-providers"),
+    webSettings: must(document, "#settings-web-providers"),
+    avatarSettings: must(document, "#settings-avatars"),
+    tabs: [...document.querySelectorAll<HTMLButtonElement>(".settings-tab")],
+    approvalNote: must(document, "#approval-note"),
+    approvalBlock: must(document, "#approval-block"),
+    sidecarNote: must(document, "#sidecar-note"),
+    sidecarEnable: must(document, "#sidecar-enable"),
+    sidecarEnableBtn: must<HTMLButtonElement>(document, "#sidecar-enable-btn"),
+    sidecarCopyBtn: must<HTMLButtonElement>(document, "#sidecar-copy-btn"),
+    sidecarEnableStatus: must(document, "#sidecar-enable-status"),
+    boardArchiveBtn: must<HTMLButtonElement>(document, "#board-archive-btn"),
+    boardCleanupBtn: must<HTMLButtonElement>(document, "#board-cleanup-btn"),
+    worktreeGcBtn: must<HTMLButtonElement>(document, "#worktree-gc-btn"),
+    includeArchived: must<HTMLInputElement>(document, "#include-archived"),
+    boardMaintenanceNote: must(document, "#board-maintenance-note"),
+    policyScope: must<HTMLSelectElement>(document, "#policy-scope"),
+    policyAllowAutoContinue: must<HTMLInputElement>(document, "#policy-allow-auto-continue"),
+    policyAllowAutoContinueLabel: must(document, "#policy-allow-auto-continue-label"),
+    policyGrid: must(document, "#runtime-policy-grid"),
+    policySaveBtn: must<HTMLButtonElement>(document, "#policy-save-btn"),
+    policyResetBtn: must<HTMLButtonElement>(document, "#policy-reset-btn"),
+    policyEffective: must(document, "#policy-effective"),
+    policyStatus: must(document, "#policy-status"),
+    appearanceSwitch: must(document, "#appearance-switch"),
+    appearanceButtons: [...document.querySelectorAll<HTMLButtonElement>("[data-surface-style]")],
+    appearanceStatus: must(document, "#appearance-status"),
+    themeModeSwitch: must(document, "#theme-mode-switch"),
+    themeModeButtons: [...document.querySelectorAll<HTMLButtonElement>("[data-theme-choice]")],
+    themeDetectStatus: must(document, "#theme-detect-status"),
+    crewCompactMode: must<HTMLSelectElement>(document, "#crew-compact-mode"),
+    crewCompactReset: must<HTMLButtonElement>(document, "#crew-compact-reset"),
+    manualWorktreeToggle: must<HTMLInputElement>(document, "#show-manual-worktree-merge"),
+    viewModeGroup: must(document, "#view-mode"),
+    memberTabsGroup: must(document, "#member-tabs"),
+    doctorRunBtn: must<HTMLButtonElement>(document, "#doctor-run-btn"),
+    doctorSummary: must(document, "#doctor-summary"),
+    doctorList: must(document, "#doctor-list"),
+    stage: must(document, "#stage"),
+    viewMain: must(document, "#view-main"),
+    viewMember: must(document, "#view-member"),
+    memberShell: must(document, "#member-shell"),
+    memberBack: must<HTMLButtonElement>(document, "#member-back"),
+    memberMini: must(document, "#member-mini"),
+    memberName: must(document, "#member-name"),
+    memberModel: must(document, "#member-model"),
+    memberStatus: must(document, "#member-status"),
+    memberStatusLabel: must(document, "#member-status-label"),
+    memberTabs: [...document.querySelectorAll<HTMLButtonElement>("[data-member-tab]")],
+    memberOpen: must<HTMLButtonElement>(document, "#member-open"),
+    memberBody: must(document, "#member-body"),
+    memberActions: must(document, "#member-actions"),
+    viewSettings: must(document, "#view-settings"),
+    viewMode: must(document, "#view-mode"),
+    viewModeButtons: [...document.querySelectorAll<HTMLButtonElement>("#view-mode [data-view-mode]")],
+    topologyPanel: must(document, "#panel-top"),
+    topologyCompactBtn: must<HTMLButtonElement>(document, "#topology-compact-btn"),
+    topologyCount: must(document, "#topology-count"),
+    boardPanel: must(document, "#panel-bottom"),
+    boardToolbar: must(document, "#board-toolbar"),
+    splitter: must(document, "#splitter"),
+    graphShell: must(document, "#graph-shell"),
+    graphCanvas: must(document, "#graph-canvas"),
+    graphLead: must(document, "#stage-lead"),
+    graphTeammates: must(document, "#stage-teammates"),
+    graphEdges: must<SVGSVGElement>(document, "#graph-edges"),
+    flowLayer: must(document, "#flow-layer"),
+    graphEmpty: must(document, "#graph-empty"),
+    board: must(document, "#board"),
+    boardFilters: must(document, "#board-filters"),
+    boardLayoutToggle: must<HTMLButtonElement>(document, "#board-layout-toggle"),
+    boardFocus: must(document, "#board-focus"),
+    boardFocusLabel: must(document, "#board-focus-label"),
+    clearBoardFocus: must<HTMLButtonElement>(document, "#board-focus-clear"),
+    activity: must(document, "#activity"),
+    activityToggle: must<HTMLButtonElement>(document, "#activity-toggle"),
+    activityCount: must(document, "#activity-count"),
+    activityDot: must(document, "#activity-dot"),
+    activitySummary: must(document, "#activity-summary"),
+    activityList: must(document, "#activity-list"),
+    statusLayer: must(document, "#status-layer"),
+    scrim: must(document, "#scrim"),
+    drawer: must(document, "#drawer"),
+    drawerPanel: must(document, "#drawer-panel"),
+    toast: must(document, "#toast"),
+    live: must(document, "#live"),
+  };
+
+  async function callServerTool(
+    name: string,
+    args: Record<string, unknown>,
+    options?: { signal?: AbortSignal; timeout?: number },
+  ): Promise<ToolCallReply> {
+    if (state.sidecarBridge !== null) {
+      const cleanArgs: Record<string, unknown> = { ...args };
+      delete cleanArgs.view_token;
+      if (cleanArgs.workspace_root === undefined && state.workspaceRoot) cleanArgs.workspace_root = state.workspaceRoot;
+      if (cleanArgs.board_id === undefined && state.boardId) cleanArgs.board_id = state.boardId;
+      return state.sidecarBridge.callTool(name, cleanArgs, options);
+    }
+    return app.callServerTool({ name, arguments: args }, options) as Promise<ToolCallReply>;
+  }
+
+  let toastTimer: number | null = null;
+
+  function announce(message: string): void {
+    elements.live.textContent = message;
+  }
+
+  function showToast(message: string, tone: "info" | "ok" | "error", undo?: { label?: string; onUndo: () => void }): void {
+    elements.toast.replaceChildren();
+    const text = document.createElement("span");
+    text.textContent = message;
+    elements.toast.append(text);
+    if (undo) {
+      const undoBtn = actionButton(undo.label ?? "撤销", () => {
+        elements.toast.hidden = true;
+        if (toastTimer !== null) { window.clearTimeout(toastTimer); toastTimer = null; }
+        undo.onUndo();
+      }, "toast-undo");
+      elements.toast.append(undoBtn);
+    }
+    elements.toast.dataset.tone = tone;
+    elements.toast.hidden = false;
+    if (toastTimer !== null) window.clearTimeout(toastTimer);
+    toastTimer = window.setTimeout(() => {
+      elements.toast.hidden = true;
+      toastTimer = null;
+    }, undo ? 5500 : 3200);
+  }
+
+  async function sendHostMessage(text: string): Promise<void> {
+    try {
+      if (state.sidecarBridge !== null) {
+        const ok = await state.sidecarBridge.sendHostPrompt(text);
+        if (!ok) showToast("宿主连接不可用，无法联系 lead。", "error");
+        return;
+      }
+      const result = await app.sendMessage({ role: "user", content: [{ type: "text", text }] });
+      if (result?.isError === true) throw new Error("unavailable");
+    } catch {
+      showToast("宿主连接不可用，无法联系 lead。", "error");
+    }
+  }
+
+  function avatarFor(node: UiNode): ResolvedAvatar | undefined {
+    const plane = state.avatarPlane;
+    return plane ? resolveAvatar(node, plane.avatars, plane.bindings, plane.packBindings) : undefined;
+  }
+
+  function findNode(id: string | null): UiNode | null {
+    if (!id) return null;
+    const snapshot = state.snapshot;
+    if (!snapshot) return null;
+    for (const node of snapshot.nodes) if (node.id === id) return node;
+    return null;
+  }
+
+  function findTask(id: string | null): UiTask | null {
+    if (!id) return null;
+    const snapshot = state.snapshot;
+    if (!snapshot) return null;
+    for (const task of snapshot.tasks) if (task.id === id) return task;
+    return null;
+  }
+
+  return { state, elements, app, callServerTool, sendHostMessage, announce, showToast, avatarFor, findNode, findTask };
+}
+
+export type ViewContext = ReturnType<typeof createViewContext>;

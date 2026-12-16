@@ -1,0 +1,33 @@
+{
+  "name": "antigravity-agent-team",
+  "version": "0.7.4",
+  "private": true,
+  "description": "Google Antigravity plugin with a shared task board, native teammates, and multi-provider external model members.",
+  "type": "commonjs",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit && tsc --project tsconfig.ui.json --noEmit",
+    "build": "npm run typecheck && node scripts/build.mjs",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@earendil-works/pi-agent-core": "1.8.0",
+    "@earendil-works/pi-ai": "1.8.0",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "proper-lockfile": "^4.1.2",
+    "zod": "^4.0.0"
+  },
+  "optionalDependencies": {
+    "sharp": "0.35.6"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/ext-apps": "1.7.5",
+    "@types/node": "^22.19.0",
+    "@types/proper-lockfile": "^4.1.4",
+    "esbuild": "^0.28.2",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.12"
+  }
+}

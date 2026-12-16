@@ -1,0 +1,40 @@
+/* A single drawer owns both modes; toggling it must not replace the retry form. */
+.task-detail:not(.task-expanded) .task-full,
+.task-expanded :is(.task-compact, .task-preview),
+.task-worktree:empty, .task-evidence:empty, .task-artifacts:empty, .plan-intro:empty, .plan-task-text:empty { display: none; }
+.task-detail .detail-head .icon-btn { flex: none; margin-left: 0; }
+.task-detail .meta-chip { white-space: normal; overflow-wrap: anywhere; align-self: flex-start; }
+.task-documents, .task-evidence, .task-history, .task-diff-body {
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; min-width: 0;
+}
+.task-detail .detail-section, .plan-draft-tasks > li { min-width: 0; overflow-wrap: anywhere; }
+.plan-draft-tasks { grid-template-columns: minmax(0, 1fr); }
+.task-preview { overflow: hidden; max-height: 7lh; }
+.task-preview.task-output { mask-image: linear-gradient(black calc(7lh - 1.35lh), transparent 7lh); }
+.task-read-all { align-self: flex-start; }
+.task-verify-status { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.task-tabs { display: flex; flex-wrap: wrap; gap: 6px; padding-block: 4px; }
+.task-tab[aria-selected="true"] { background: var(--gold-soft); border-color: var(--gold); }
+.task-expanded .section-title { color: var(--ink); }
+.task-expanded .task-documents, .task-expanded .task-evidence { gap: 16px; }
+.task-history { gap: 6px; }
+.task-history .empty-note, .task-verify-status { color: var(--muted); }
+@media (min-width: 900px) {
+  .task-expanded { padding: 18px 24px 28px; }
+  .task-expanded .task-documents { width: min(100%, 92ch); align-self: center; }
+}
+
+.retry-model-box {
+  display: grid; width: 100%; min-width: 0; grid-template-columns: minmax(0, 1fr); gap: 8px;
+  padding: 10px; background: var(--panel); border: 1px solid var(--line-soft); border-radius: var(--radius);
+}
+.retry-model-box .empty-note { padding: 0; color: var(--muted); white-space: normal; overflow-wrap: anywhere; }
+.retry-model-selects {
+  display: grid; min-width: 0; grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr)); gap: 8px;
+}
+.retry-model-box :is(select, input, button) { box-sizing: border-box; min-width: 0; width: 100%; min-height: 32px; }
+.retry-model-box .btn { white-space: normal; overflow-wrap: anywhere; }
+@media (prefers-contrast: more), (forced-colors: active) {
+  .task-preview.task-output { mask-image: none; }
+  .task-tab[aria-selected="true"] { text-decoration: underline; text-underline-offset: 3px; }
+}

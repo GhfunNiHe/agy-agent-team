@@ -1,0 +1,155 @@
+{
+  "schemaVersion": 2,
+  "id": "community-vendor-logos",
+  "name": "原厂商 Logo（社区测试包）",
+  "version": "1.0.0",
+  "author": "community",
+  "description": "10 家主流 AI 模型厂商原版徽标，统一圆角卡片风格，兼容深浅双主题（用于测试社区皮肤包加载与切换）。",
+  "defaultSize": 48,
+  "displayMode": "portrait",
+  "rendering": "smooth",
+  "avatars": {
+    "claude": {
+      "label": "Claude",
+      "accent": "#D97757",
+      "mode": "single",
+      "displayMode": "portrait",
+      "rendering": "smooth",
+      "src": "claude.png"
+    },
+    "gemini": {
+      "label": "Gemini",
+      "accent": "#4285F4",
+      "mode": "single",
+      "displayMode": "portrait",
+      "rendering": "smooth",
+      "src": "gemini.png"
+    },
+    "openai": {
+      "label": "OpenAI",
+      "accent": "#10A37F",
+      "mode": "single",
+      "displayMode": "portrait",
+      "rendering": "smooth",
+      "src": "openai.png"
+    },
+    "grok": {
+      "label": "Grok",
+      "accent": "#E11D48",
+      "mode": "single",
+      "displayMode": "portrait",
+      "rendering": "smooth",
+      "src": "grok.png"
+    },
+    "llama": {
+      "label": "Meta",
+      "accent": "#0668E1",
+      "mode": "single",
+      "displayMode": "portrait",
+      "rendering": "smooth",
+      "src": "llama.png"
+    },
+    "zai": {
+      "label": "Z.AI",
+      "accent": "#3B82F6",
+      "mode": "single",
+      "displayMode": "portrait",
+      "rendering": "smooth",
+      "src": "zai.png"
+    },
+    "qwen": {
+      "label": "Qwen",
+      "accent": "#6366F1",
+      "mode": "single",
+      "displayMode": "portrait",
+      "rendering": "smooth",
+      "src": "qwen.png"
+    },
+    "minimax": {
+      "label": "MiniMax",
+      "accent": "#F43F5E",
+      "mode": "single",
+      "displayMode": "portrait",
+      "rendering": "smooth",
+      "src": "minimax.png"
+    },
+    "deepseek": {
+      "label": "DeepSeek",
+      "accent": "#4D6BFE",
+      "mode": "single",
+      "displayMode": "portrait",
+      "rendering": "smooth",
+      "src": "deepseek.png"
+    },
+    "kimi": {
+      "label": "Kimi",
+      "accent": "#7C8CF8",
+      "mode": "single",
+      "displayMode": "portrait",
+      "rendering": "smooth",
+      "src": "kimi.png"
+    }
+  },
+  "modelBindings": {
+    "aliases": {
+      "claude": "claude",
+      "anthropic": "claude",
+      "gemini": "gemini",
+      "google": "gemini",
+      "antigravity": "gemini",
+      "openai": "openai",
+      "gpt": "openai",
+      "chatgpt": "openai",
+      "codex": "openai",
+      "grok": "grok",
+      "xai": "grok",
+      "llama": "llama",
+      "meta": "llama",
+      "zai": "zai",
+      "z-ai": "zai",
+      "zhipu": "zai",
+      "glm": "zai",
+      "chatglm": "zai",
+      "qwen": "qwen",
+      "qwq": "qwen",
+      "tongyi": "qwen",
+      "dashscope": "qwen",
+      "alibaba": "qwen",
+      "minimax": "minimax",
+      "abab": "minimax",
+      "hailuo": "minimax",
+      "deepseek": "deepseek",
+      "ds": "deepseek",
+      "kimi": "kimi",
+      "moonshot": "kimi"
+    },
+    "patterns": {
+      "*claude*": "claude",
+      "*anthropic*": "claude",
+      "*gemini*": "gemini",
+      "*gpt*": "openai",
+      "*openai*": "openai",
+      "*codex*": "openai",
+      "*o1*": "openai",
+      "*o3*": "openai",
+      "*o4*": "openai",
+      "*grok*": "grok",
+      "*llama*": "llama",
+      "*glm*": "zai",
+      "*zhipu*": "zai",
+      "*z-ai*": "zai",
+      "*qwen*": "qwen",
+      "*qwq*": "qwen",
+      "*minimax*": "minimax",
+      "*abab*": "minimax",
+      "*deepseek*": "deepseek",
+      "*kimi*": "kimi",
+      "*moonshot*": "kimi"
+    },
+    "roles": {
+      "lead": "gemini",
+      "native": "gemini",
+      "default": "deepseek"
+    }
+  }
+}

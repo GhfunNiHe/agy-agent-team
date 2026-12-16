@@ -1,0 +1,11 @@
+Vendor Logo Skin Pack (Community Test Pack)
+==========================================
+
+Icon vector/PNG sources: LobeHub Icons (https://github.com/lobehub/lobe-icons), MIT License.
+
+Trademark Notice:
+All vendor names, logos, and brand marks (Anthropic/Claude, Google/Gemini, OpenAI,
+xAI/Grok, Meta/Llama, Zhipu AI/Z.AI, Alibaba/Qwen, MiniMax, DeepSeek, Moonshot/Kimi)
+are the property of their respective trademark owners and are used strictly for
+nominative identification of the corresponding model providers. This skin pack is
+not affiliated with, endorsed by, or sponsored by any of the listed companies.

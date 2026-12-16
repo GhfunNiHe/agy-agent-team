@@ -1,0 +1,405 @@
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+const recoveryProbe = vi.hoisted(() => ({ review: 0, interrupted: 0 }));
+
+vi.mock('../src/external/runtime.js', () => ({
+  ExternalRuntime: class {
+    async recoverReviewTasks(): Promise<void> {
+      recoveryProbe.review += 1;
+    }
+    async recoverInterruptedTasks(): Promise<void> {
+      recoveryProbe.interrupted += 1;
+    }
+  },
+}));
+
+import { completeTaskWithGate } from '../src/external/completion-gate.js';
+import { TaskBoard, type CreateTaskInput, type ListTasksInput } from '../src/task-board.js';
+import { createToolContext } from '../src/tools/context.js';
+import { TeamError, type CompactTaskView, type DeletedTaskReceipt } from '../src/types.js';
+
+const worker = 'ext:worker';
+const COUNTER_CMD = `node -e "require('fs').appendFileSync('verify-counter.txt','x')"`;
+const redact = (value: string): string => value;
+
+const cleanups: Array<() => void | Promise<void>> = [];
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const cleanup = cleanups.pop();
+    if (cleanup === undefined) continue;
+    try {
+      await cleanup();
+    } catch {
+      // Best-effort cleanup must not hide the assertion that failed.
+    }
+  }
+  vi.restoreAllMocks();
+  recoveryProbe.review = 0;
+  recoveryProbe.interrupted = 0;
+});
+
+function newWorkspace(prefix: string): string {
+  const root = mkdtempSync(join(tmpdir(), prefix));
+  cleanups.push(() => {
+    rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+  });
+  return root;
+}
+
+function trackBoard(board: TaskBoard): TaskBoard {
+  cleanups.push(async () => {
+    await board.close();
+  });
+  return board;
+}
+
+function boardFixture() {
+  const workspaceRoot = newWorkspace('agent-team-e3-board-');
+  const open = (): TaskBoard => trackBoard(new TaskBoard({ workspaceRoot }));
+  return { workspaceRoot, board: open(), open };
+}
+
+function journalPath(board: TaskBoard): string {
+  return join(board.stateDir, board.boardId, 'journal.jsonl');
+}
+
+function counterPath(workspaceRoot: string): string {
+  return join(workspaceRoot, 'verify-counter.txt');
+}
+
+function settled(value: CompactTaskView | DeletedTaskReceipt): CompactTaskView {
+  if ('deleted' in value) throw new Error('unexpected tombstone receipt');
+  return value;
+}
+
+async function rejectionOf(promise: Promise<unknown>): Promise<TeamError> {
+  try {
+    await promise;
+  } catch (error) {
+    expect(error).toBeInstanceOf(TeamError);
+    return error as TeamError;
+  }
+  throw new Error('expected the operation to reject');
+}
+
+async function makeTask(
+  board: TaskBoard,
+  subject: string,
+  extras: Partial<CreateTaskInput> = {},
+): Promise<CompactTaskView> {
+  return board.createTask({ subject, description: subject + ' description', ...extras });
+}
+
+async function claim(
+  board: TaskBoard,
+  task: Pick<CompactTaskView, 'id' | 'revision'>,
+  caller: string = worker,
+): Promise<CompactTaskView> {
+  return settled(await board.updateTask({
+    taskId: task.id, expectedRevision: task.revision, action: 'claim', caller,
+  }));
+}
+
+interface MutableTaskEvent {
+  type?: string;
+  task?: { id?: string; ownerId?: string | null; ownerName?: string | null };
+}
+
+/** Rewrite the last recorded task event to a legacy pair of distinct owner identities. */
+function rewriteLastTaskOwners(
+  board: TaskBoard,
+  taskId: string,
+  owners: { ownerId: string; ownerName: string },
+): void {
+  const file = journalPath(board);
+  const lines = readFileSync(file, 'utf8').trimEnd().split('\n');
+  let changed = false;
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const rawLine = lines[index];
+    if (rawLine === undefined) continue;
+    const event = JSON.parse(rawLine) as MutableTaskEvent;
+    const task = event.task;
+    if (event.type === 'task' && task !== undefined && task.id === taskId) {
+      task.ownerId = owners.ownerId;
+      task.ownerName = owners.ownerName;
+      lines[index] = JSON.stringify(event);
+      changed = true;
+      break;
+    }
+  }
+  if (!changed) throw new Error('task event was not found for legacy owner rewrite');
+  writeFileSync(file, lines.join('\n') + '\n', 'utf8');
+}
+
+describe('P2-1 completion gate preconditions', () => {
+  it.each([
+    { matched: 'ownerId', ownerId: worker, ownerName: 'Worker Display' },
+    { matched: 'ownerName', ownerId: 'legacy-worker-id', ownerName: worker },
+  ])('uses either raw legacy owner identity and runs verify_cmd for $matched', async ({ ownerId, ownerName }) => {
+    const { board, workspaceRoot, open } = boardFixture();
+    const created = await makeTask(board, 'Legacy owner identity', { verifyCmd: COUNTER_CMD });
+    const claimed = await claim(board, created);
+    await board.close();
+    rewriteLastTaskOwners(board, created.id, { ownerId, ownerName });
+    const reopened = open();
+    const completed = await completeTaskWithGate({
+      board: reopened, taskId: created.id, expectedRevision: claimed.revision,
+      caller: worker, verifyMaxFailures: 3, redact,
+    });
+    expect(completed.reviewRequired).toBe(false);
+    expect(completed.task).toMatchObject({ status: 'completed', verify_attempts: 1 });
+    expect(readFileSync(counterPath(workspaceRoot), 'utf8')).toBe('x');
+  });
+
+  it('keeps R03 closed for a legacy ownerId-only task that has verify_cmd', async () => {
+    const { board, workspaceRoot, open } = boardFixture();
+    const created = await makeTask(board, 'Reviewed legacy identity', {
+      verifyCmd: COUNTER_CMD, reviewModel: 'independent', maxReviewRounds: 2,
+    });
+    const claimed = await claim(board, created);
+    await board.close();
+    rewriteLastTaskOwners(board, created.id, { ownerId: worker, ownerName: 'Worker Display' });
+    const reopened = open();
+    const before = readFileSync(journalPath(reopened), 'utf8');
+    const error = await rejectionOf(completeTaskWithGate({
+      board: reopened, taskId: created.id, expectedRevision: claimed.revision,
+      caller: worker, verifyMaxFailures: 3, redact,
+    }));
+    expect(error.code).toBe('TEAM_REVIEW_EXECUTOR_UNAVAILABLE');
+    expect(error.details).toEqual({ task_id: created.id, current_revision: claimed.revision, retryable: false });
+    expect(existsSync(counterPath(workspaceRoot))).toBe(false);
+    expect(await reopened.getTask({ taskId: created.id })).toMatchObject({
+      status: 'in_progress', revision: claimed.revision,
+    });
+    expect(readFileSync(journalPath(reopened), 'utf8')).toBe(before);
+  });
+
+  it('rejects stale before verify, updateTask or permission with native details', async () => {
+    const { board, workspaceRoot } = boardFixture();
+    const created = await makeTask(board, 'Stale guarded', { verifyCmd: COUNTER_CMD });
+    const claimed = await claim(board, created);
+    const staleRevision = claimed.revision - 1;
+    expect(staleRevision).toBeGreaterThanOrEqual(1);
+    const updateSpy = vi.spyOn(board, 'updateTask');
+    const error = await rejectionOf(completeTaskWithGate({
+      board, taskId: created.id, expectedRevision: staleRevision,
+      caller: worker, verifyMaxFailures: 3, redact,
+    }));
+    expect(error.code).toBe('TEAM_TASK_STALE_REVISION');
+    expect(error.message).toBe(`task ${created.id} is at revision ${claimed.revision}`);
+    expect(error.details).toEqual({
+      task_id: created.id, expected_revision: staleRevision, current_revision: claimed.revision,
+    });
+    expect(updateSpy).not.toHaveBeenCalled();
+    expect(existsSync(counterPath(workspaceRoot))).toBe(false);
+    expect(await board.getTask({ taskId: created.id })).toMatchObject({
+      status: 'in_progress', revision: claimed.revision,
+    });
+    const precedence = await rejectionOf(completeTaskWithGate({
+      board, taskId: created.id, expectedRevision: staleRevision,
+      caller: 'intruder', verifyMaxFailures: 3, redact,
+    }));
+    expect(precedence.code).toBe('TEAM_TASK_STALE_REVISION');
+    expect(updateSpy).not.toHaveBeenCalled();
+  });
+
+  it('rejects a non-in-progress task before verify_cmd or updateTask', async () => {
+    const { board, workspaceRoot } = boardFixture();
+    const created = await makeTask(board, 'Already completed', { verifyCmd: COUNTER_CMD });
+    const claimed = await claim(board, created);
+    const completed = settled(await board.updateTask({
+      taskId: created.id, expectedRevision: claimed.revision, action: 'complete', caller: worker, output: 'done',
+    }));
+    expect(completed.status).toBe('completed');
+    const updateSpy = vi.spyOn(board, 'updateTask');
+    const error = await rejectionOf(completeTaskWithGate({
+      board, taskId: created.id, expectedRevision: completed.revision,
+      caller: worker, verifyMaxFailures: 3, redact,
+    }));
+    expect(error.code).toBe('TEAM_TASK_BLOCKED');
+    expect(error.message).toBe(`task ${created.id} cannot be updated: complete_requires_in_progress`);
+    expect(error.details).toEqual({
+      task_id: created.id, status: 'completed', reason: 'complete_requires_in_progress',
+    });
+    expect(updateSpy).not.toHaveBeenCalled();
+    expect(existsSync(counterPath(workspaceRoot))).toBe(false);
+  });
+
+  it('rejects an unauthorized caller with native details before verify_cmd or updateTask', async () => {
+    const { board, workspaceRoot } = boardFixture();
+    const created = await makeTask(board, 'Owned task', { verifyCmd: COUNTER_CMD });
+    const claimed = await claim(board, created);
+    const updateSpy = vi.spyOn(board, 'updateTask');
+    const error = await rejectionOf(completeTaskWithGate({
+      board, taskId: created.id, expectedRevision: claimed.revision,
+      caller: 'intruder', verifyMaxFailures: 3, redact,
+    }));
+    expect(error.code).toBe('TEAM_UNAUTHORIZED');
+    expect(error.message).toBe(`caller is not allowed to complete task ${created.id}`);
+    expect(error.details).toEqual({
+      task_id: created.id, action: 'complete', caller: 'intruder', required: 'owner_or_lead',
+    });
+    expect(updateSpy).not.toHaveBeenCalled();
+    expect(existsSync(counterPath(workspaceRoot))).toBe(false);
+    expect(await board.getTask({ taskId: created.id })).toMatchObject({
+      status: 'in_progress', revision: claimed.revision,
+    });
+  });
+});
+
+describe('P2-2 keyset listTasks', () => {
+  it('keeps legacy offset cursor and next_cursor behavior unchanged', async () => {
+    const { board } = boardFixture();
+    for (let index = 1; index <= 5; index += 1) {
+      await makeTask(board, 'Legacy offset task ' + index);
+    }
+    const first = await board.listTasks({ limit: 2 });
+    expect(first.tasks.map((task) => task.id)).toEqual(['task-1', 'task-2']);
+    expect(first.total).toBe(5);
+    expect(first.next_cursor).toBe(2);
+    expect(Object.keys(first).sort()).toEqual(['next_cursor', 'tasks', 'total']);
+    const second = await board.listTasks({ cursor: 2, limit: 2 });
+    expect(second.tasks.map((task) => task.id)).toEqual(['task-3', 'task-4']);
+    expect(second.total).toBe(5);
+    expect(second.next_cursor).toBe(4);
+    expect(Object.prototype.hasOwnProperty.call(second, 'next_after_task_number')).toBe(false);
+    const third = await board.listTasks({ cursor: 4, limit: 2 });
+    expect(third.tasks.map((task) => task.id)).toEqual(['task-5']);
+    expect(third.total).toBe(5);
+    expect(third.next_cursor).toBeNull();
+  });
+
+  it('filters before applying a strictly greater numeric taskIdNumber keyset', async () => {
+    const { board } = boardFixture();
+    const created: CompactTaskView[] = [];
+    for (let index = 1; index <= 5; index += 1) {
+      created.push(await makeTask(board, 'Filtered keyset task ' + index));
+    }
+    await claim(board, created[1]!);
+    await claim(board, created[3]!);
+    const first = await board.listTasks({ status: 'in_progress', afterTaskNumber: 0, limit: 1 });
+    expect(first.tasks.map((task) => task.id)).toEqual(['task-2']);
+    expect(first.total).toBe(2);
+    expect(first.next_cursor).toBeNull();
+    expect(first.next_after_task_number).toBe(2);
+    const fromGap = await board.listTasks({ status: 'in_progress', afterTaskNumber: 1, limit: 1 });
+    expect(fromGap.tasks.map((task) => task.id)).toEqual(['task-2']);
+    expect(fromGap.next_after_task_number).toBe(2);
+    const second = await board.listTasks({ status: 'in_progress', afterTaskNumber: 2, limit: 1 });
+    expect(second.tasks.map((task) => task.id)).toEqual(['task-4']);
+    expect(second.total).toBe(2);
+    expect(second.next_cursor).toBeNull();
+    expect(second.next_after_task_number).toBeNull();
+    const exhausted = await board.listTasks({ status: 'in_progress', afterTaskNumber: 4, limit: 5 });
+    expect(exhausted.tasks).toEqual([]);
+    expect(exhausted.total).toBe(2);
+    expect(exhausted.next_cursor).toBeNull();
+    expect(exhausted.next_after_task_number).toBeNull();
+    const beyond = await board.listTasks({ status: 'in_progress', afterTaskNumber: Number.MAX_SAFE_INTEGER, limit: 5 });
+    expect(beyond.tasks).toEqual([]);
+    expect(beyond.next_after_task_number).toBeNull();
+  });
+
+  it('matches exact pages and returns null at the last page or empty result', async () => {
+    const { board } = boardFixture();
+    const empty = await board.listTasks({ afterTaskNumber: 0, limit: 10 });
+    expect(empty).toEqual({ tasks: [], total: 0, next_cursor: null, next_after_task_number: null });
+    for (let index = 1; index <= 4; index += 1) {
+      await makeTask(board, 'Exact page task ' + index);
+    }
+    const first = await board.listTasks({ afterTaskNumber: 0, limit: 2 });
+    expect(first.tasks.map((task) => task.id)).toEqual(['task-1', 'task-2']);
+    expect(first.total).toBe(4);
+    expect(first.next_cursor).toBeNull();
+    expect(first.next_after_task_number).toBe(2);
+    const second = await board.listTasks({ afterTaskNumber: 2, limit: 2 });
+    expect(second.tasks.map((task) => task.id)).toEqual(['task-3', 'task-4']);
+    expect(second.total).toBe(4);
+    expect(second.next_cursor).toBeNull();
+    expect(second.next_after_task_number).toBeNull();
+    const single = await board.listTasks({ afterTaskNumber: 1, limit: 1 });
+    expect(single.tasks.map((task) => task.id)).toEqual(['task-2']);
+    expect(single.next_after_task_number).toBe(2);
+    const filteredEmpty = await board.listTasks({ status: 'completed', afterTaskNumber: 0, limit: 10 });
+    expect(filteredEmpty).toEqual({ tasks: [], total: 0, next_cursor: null, next_after_task_number: null });
+  });
+
+  it('rejects invalid or conflicting keyset cursors without changing legacy cursor calls', async () => {
+    const { board } = boardFixture();
+    await makeTask(board, 'Cursor validation task');
+    const invalidInputs: unknown[] = [-1, 1.5, Number.MAX_SAFE_INTEGER + 1, '1', null];
+    for (const invalid of invalidInputs) {
+      const error = await rejectionOf(board.listTasks({ afterTaskNumber: invalid as number }));
+      expect(error.code).toBe('TEAM_INVALID_ARGUMENT');
+      expect(error.message).toBe('after_task_number must be a non-negative integer');
+      expect(error.details).toEqual({ field: 'after_task_number' });
+    }
+    const conflict = await rejectionOf(board.listTasks({ cursor: 0, afterTaskNumber: 0 }));
+    expect(conflict.code).toBe('TEAM_INVALID_ARGUMENT');
+    expect(conflict.message).toBe('cursor and after_task_number are mutually exclusive');
+    expect(conflict.details).toEqual({ fields: ['cursor', 'after_task_number'] });
+    const legacy = await board.listTasks({ cursor: 0, limit: 1 });
+    expect(legacy.tasks.map((task) => task.id)).toEqual(['task-1']);
+    expect(legacy.next_cursor).toBeNull();
+  });
+});
+
+describe('P2-2 ensureBoardRecovered scan', () => {
+  it('finds an ext: owner on a later page after an earlier task completes during the scan', async () => {
+    const workspaceRoot = newWorkspace('agent-team-e3-recovery-');
+    const server = { getClientCapabilities: () => ({}) } as unknown as Parameters<typeof createToolContext>[0];
+    const context = createToolContext(server, true);
+    cleanups.push(async () => {
+      await context.closeBoards();
+    });
+    const seed = trackBoard(new TaskBoard({
+      workspaceRoot, stateDir: context.stateDir, maxTasks: context.maxTasks,
+    }));
+    const created: CompactTaskView[] = [];
+    for (let index = 1; index <= 5; index += 1) {
+      created.push(await makeTask(seed, 'Recovery task ' + index));
+    }
+    for (let index = 0; index < created.length; index += 1) {
+      await claim(seed, created[index]!, index === 2 ? 'ext:orphan' : 'worker');
+    }
+    await seed.close();
+
+    const listCalls: ListTasksInput[] = [];
+    const originalListTasks = TaskBoard.prototype.listTasks;
+    let completedFirstPageTask = false;
+    vi.spyOn(TaskBoard.prototype, 'listTasks').mockImplementation(async function (
+      this: TaskBoard,
+      input?: ListTasksInput,
+    ) {
+      const options = input ?? {};
+      listCalls.push({ ...options });
+      if (options.status !== 'in_progress') return originalListTasks.call(this, options);
+      const page = await originalListTasks.call(this, { ...options, limit: 2 });
+      if (!completedFirstPageTask) {
+        const first = page.tasks[0];
+        if (first === undefined) throw new Error('expected an in-progress task on the first page');
+        completedFirstPageTask = true;
+        const receipt = await this.updateTask({
+          taskId: first.id, expectedRevision: first.revision, action: 'complete',
+          caller: 'worker', output: 'concurrently completed during recovery scan',
+        });
+        if ('deleted' in receipt) throw new Error('unexpected tombstone receipt');
+      }
+      return page;
+    });
+
+    const recovered = await context.boardFor({ workspace_root: workspaceRoot }, new AbortController().signal);
+    expect(recovered).toBeInstanceOf(TaskBoard);
+    expect(completedFirstPageTask).toBe(true);
+    expect(recoveryProbe.interrupted).toBe(1);
+    expect(recoveryProbe.review).toBe(0);
+    expect(listCalls.some((call) => call.status === 'in_progress' && call.afterTaskNumber === 2)).toBe(true);
+    expect(listCalls.filter((call) => call.status === 'in_progress').every((call) => call.cursor === undefined)).toBe(true);
+    expect(await recovered.getTask({ taskId: 'task-1' })).toMatchObject({ status: 'completed' });
+    expect(await recovered.getTask({ taskId: 'task-3' })).toMatchObject({ status: 'in_progress', owner: 'ext:orphan' });
+  });
+});

@@ -1,0 +1,716 @@
+/* Phase 3.4 transcript view: the conversation pane that lives above the
+   composer inside the detail drawer. It reuses the host palette tokens from
+   styles.css (--panel, --line, --ink, --gold, ...) and falls back to local
+   values, so the pane follows the host theme on its own.
+
+   Layout note: the pane can be as narrow as a 360px Aux Pane, so messages are a
+   flat full-width stream. There are no left/right chat bubbles and no side
+   indent: every message takes the whole width with a subtle left accent, and
+   only the 8px/10px rhythm separates it from its neighbours. */
+
+:root {
+  --tr-ink: var(--ink, #e9effb);
+  --tr-muted: var(--muted, #93a5c3);
+  --tr-faint: var(--faint, #62759a);
+  --tr-panel: var(--panel, #0d1729);
+  --tr-raised: var(--panel-raised, #142138);
+  --tr-line: var(--line, #23334d);
+  --tr-soft: var(--line-soft, #1a2740);
+  --tr-gold: var(--gold, #f2c14e);
+  --tr-cyan: var(--cyan, #5eead4);
+  --tr-violet: var(--violet, #a78bfa);
+  --tr-amber: var(--amber, #fbbf24);
+  --tr-green: var(--green, #4ade80);
+  --tr-red: var(--red, #f87171);
+  --tr-radius: var(--radius, 6px);
+  --tr-mono: var(--font-mono);
+  --tr-sans: var(--font-sans);
+}
+
+.tr {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  color: var(--tr-ink);
+  font-family: var(--tr-sans);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.tr-visually-hidden {
+  position: fixed;
+  top: 0;
+  left: -9999px;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* ── Tabs: 对话记录 / 概览与任务. The host can hide this strip and drive the
+   switch with view.setTab(); `.tr[data-tabbar="hidden"]` is set in that case. */
+.tr-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 0 0 6px;
+  flex: none;
+}
+
+.tr-tab {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--tr-muted);
+  border-radius: 999px;
+  padding: 3px 12px;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  transition: color 140ms var(--ease-out, ease-out), background 140ms var(--ease-out, ease-out),
+    border-color 140ms var(--ease-out, ease-out);
+}
+.tr-tab:hover:not(:disabled) { color: var(--tr-ink); }
+.tr-tab[data-active="true"] {
+  color: var(--tr-ink);
+  background: color-mix(in srgb, var(--tr-ink) 8%, transparent);
+  border-color: var(--tr-soft);
+}
+.tr-tab:disabled { opacity: .45; cursor: default; }
+
+.tr-pane { display: none; min-height: 0; min-width: 0; flex-direction: column; }
+.tr[data-tab="conversation"] .tr-pane[data-pane="conversation"],
+.tr[data-tab="overview"] .tr-pane[data-pane="overview"] { display: flex; }
+
+/* ── Log: one scroll container; a flat stream with a compact vertical rhythm. */
+.tr-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 2px 4px 8px;
+  outline: none;
+}
+.tr-list:focus-visible { outline: 2px solid var(--tr-gold); outline-offset: -2px; border-radius: var(--tr-radius); }
+
+.tr-empty {
+  padding: 16px 10px;
+  color: var(--tr-faint);
+  text-align: center;
+  font-size: 12px;
+}
+
+.tr-foot {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 6px 0 0;
+}
+
+.tr-more, .tr-latest {
+  appearance: none;
+  border: 1px solid var(--tr-soft);
+  background: var(--tr-panel);
+  color: var(--tr-muted);
+  border-radius: 999px;
+  padding: 3px 12px;
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: color 140ms var(--ease-out, ease-out), border-color 140ms var(--ease-out, ease-out);
+}
+.tr-more:hover:not(:disabled), .tr-latest:hover { color: var(--tr-ink); border-color: var(--tr-line); }
+.tr-more:disabled { opacity: .5; cursor: progress; }
+/* Paging backwards sits above the log and spans it, so reaching for older
+   history never competes with the jump-to-bottom control in the foot. */
+.tr-older {
+  flex: none;
+  width: 100%;
+  margin: 0 0 6px;
+  border-radius: var(--tr-radius);
+  padding: 4px 12px;
+}
+
+/* ── Messages: full width, no bubble and no side indent. A 2px left accent says
+   who spoke while the body keeps every pixel for code, paths and diffs. */
+.tr-msg {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+  padding: 8px 10px;
+  border-left: 2px solid transparent;
+  border-radius: 3px;
+  animation: tr-in 180ms var(--ease-out, ease-out) both;
+}
+.tr-msg[data-role="user"] {
+  border-left-color: color-mix(in srgb, var(--tr-gold) 65%, transparent);
+  background: color-mix(in srgb, var(--tr-gold) 8%, transparent);
+}
+.tr-msg[data-role="assistant"] { border-left-color: color-mix(in srgb, var(--tr-ink) 14%, transparent); }
+.tr-msg[data-role="tool"],
+.tr-msg[data-role="system"],
+.tr-msg[data-role="other"] { border-left-color: color-mix(in srgb, var(--tr-ink) 7%, transparent); }
+
+.tr-msg-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-height: 14px;
+  color: var(--tr-faint);
+  font-size: 10.5px;
+  line-height: 1.3;
+}
+.tr-msg-role { letter-spacing: .04em; }
+.tr-msg-time { font-variant-numeric: tabular-nums; }
+.tr-msg[data-live="true"] .tr-msg-head::after {
+  content: "";
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--tr-cyan);
+  box-shadow: 0 0 0 0 color-mix(in srgb, var(--tr-cyan) 60%, transparent);
+  animation: tr-pulse 1.6s var(--ease-out, ease-out) infinite;
+}
+
+.tr-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 6px;
+  height: 16px;
+  border-radius: 999px;
+  border: 1px solid var(--tr-soft);
+  color: var(--tr-muted);
+  background: color-mix(in srgb, var(--tr-ink) 4%, transparent);
+  font-family: var(--tr-mono);
+  font-size: 10px;
+  white-space: nowrap;
+  max-width: 16ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tr-chip-warn { color: var(--tr-amber); border-color: color-mix(in srgb, var(--tr-amber) 40%, transparent); }
+
+.tr-msg-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* ── Long instructions: three-line preview plus an inline toggle. The full body
+   replaces the preview when the reader expands it. */
+.tr-instr {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+.tr-instr-preview {
+  position: relative;
+  min-width: 0;
+  overflow: hidden;
+}
+.tr-instr[data-expanded="false"] .tr-instr-preview {
+  -webkit-mask-image: linear-gradient(180deg, #000 74%, transparent 100%);
+  mask-image: linear-gradient(180deg, #000 74%, transparent 100%);
+}
+.tr-instr-full {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.tr-instr[data-expanded="false"] .tr-instr-full { display: none; }
+.tr-instr[data-expanded="true"] .tr-instr-preview { display: none; }
+.tr-instr-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.tr-instr-toggle {
+  appearance: none;
+  border: 1px solid color-mix(in srgb, var(--tr-gold) 34%, var(--tr-soft));
+  background: transparent;
+  color: var(--tr-muted);
+  border-radius: 999px;
+  padding: 1px 9px;
+  font: inherit;
+  font-size: 10.5px;
+  cursor: pointer;
+  transition: color 140ms var(--ease-out, ease-out), border-color 140ms var(--ease-out, ease-out);
+}
+.tr-instr-toggle:hover { color: var(--tr-ink); border-color: color-mix(in srgb, var(--tr-gold) 60%, transparent); }
+.tr-instr-toggle:focus-visible { outline: 2px solid var(--tr-gold); outline-offset: 1px; }
+.tr-instr-meta {
+  margin-left: auto;
+  color: var(--tr-faint);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ── Folds: Thinking and single tool calls stay closed until opened; the summary
+   keeps the title, a truncation flag and the size of the body. */
+.tr-fold {
+  border: 1px solid var(--tr-soft);
+  border-radius: var(--tr-radius);
+  background: color-mix(in srgb, var(--tr-ink) 3%, transparent);
+  min-width: 0;
+}
+.tr-fold[open] { background: color-mix(in srgb, var(--tr-ink) 5%, transparent); }
+
+.tr-fold-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  cursor: pointer;
+  list-style: none;
+  color: var(--tr-muted);
+  font-size: 11.5px;
+  border-radius: var(--tr-radius);
+  min-height: 22px;
+}
+.tr-fold-head::-webkit-details-marker { display: none; }
+.tr-fold-head:hover { color: var(--tr-ink); }
+.tr-fold-head:focus-visible { outline: 2px solid var(--tr-gold); outline-offset: -2px; }
+
+.tr-fold[data-kind="thinking"] .tr-fold-chevron { color: var(--tr-violet); }
+.tr-fold[data-kind="tool_call"] .tr-fold-chevron { color: var(--tr-cyan); }
+.tr-fold[data-kind="tool_result"] .tr-fold-chevron { color: var(--tr-green); }
+
+.tr-fold-chevron {
+  display: inline-flex;
+  flex: none;
+  width: 12px;
+  height: 12px;
+  transition: transform 160ms var(--ease-out, ease-out);
+}
+.tr-fold-chevron svg { width: 12px; height: 12px; }
+.tr-fold[open] > .tr-fold-head > .tr-fold-chevron { transform: rotate(180deg); }
+
+.tr-fold-title {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--tr-mono);
+  font-size: 11.5px;
+}
+.tr-fold[data-kind="thinking"] .tr-fold-title { font-family: var(--tr-sans); letter-spacing: .04em; }
+
+.tr-fold-meta {
+  margin-left: auto;
+  flex: none;
+  color: var(--tr-faint);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.tr-fold-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 8px 8px;
+  border-top: 1px solid var(--tr-soft);
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+/* ── Grouped tool steps: consecutive tool calls and results collapse into one
+   Antigravity-style summary row that opens into the individual steps. */
+.tr-step {
+  border: 1px solid var(--tr-soft);
+  border-radius: var(--tr-radius);
+  background: color-mix(in srgb, var(--tr-ink) 3%, transparent);
+  min-width: 0;
+}
+.tr-step[open] { background: color-mix(in srgb, var(--tr-ink) 5%, transparent); }
+.tr-step-group { border-color: color-mix(in srgb, var(--tr-ink) 9%, var(--tr-soft)); }
+
+.tr-step-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  cursor: pointer;
+  list-style: none;
+  color: var(--tr-muted);
+  font-size: 11.5px;
+  line-height: 1.4;
+  border-radius: var(--tr-radius);
+  min-height: 23px;
+  min-width: 0;
+}
+.tr-step-head::-webkit-details-marker { display: none; }
+.tr-step-head:hover { color: var(--tr-ink); }
+.tr-step-head:focus-visible { outline: 2px solid var(--tr-gold); outline-offset: -2px; }
+.tr-step > .tr-step-head > .tr-fold-chevron { color: var(--tr-cyan); }
+.tr-step[open] > .tr-step-head > .tr-fold-chevron { transform: rotate(180deg); }
+
+.tr-step-title {
+  flex: none;
+  color: var(--tr-ink);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+.tr-step-names {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--tr-faint);
+  font-family: var(--tr-mono);
+  font-size: 10.5px;
+}
+.tr-step-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--tr-cyan);
+  box-shadow: 0 0 0 0 color-mix(in srgb, var(--tr-cyan) 55%, transparent);
+  animation: tr-pulse 1.6s var(--ease-out, ease-out) infinite;
+}
+
+.tr-step-body {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px;
+  border-top: 1px solid var(--tr-soft);
+  min-width: 0;
+}
+/* Inside a step the individual folds drop their own frame: one clean card. */
+.tr-step-body > .tr-fold {
+  border-color: color-mix(in srgb, var(--tr-ink) 7%, transparent);
+  background: transparent;
+}
+.tr-step-body > .tr-fold[open] { background: color-mix(in srgb, var(--tr-ink) 3%, transparent); }
+
+/* ── Buttons: code copy and tool payload copy. */
+.tr-mini-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  align-self: flex-start;
+  border: 1px solid var(--tr-soft);
+  background: var(--tr-panel);
+  color: var(--tr-muted);
+  border-radius: 999px;
+  padding: 1px 8px;
+  font: inherit;
+  font-size: 10.5px;
+  cursor: pointer;
+  transition: color 140ms var(--ease-out, ease-out), border-color 140ms var(--ease-out, ease-out);
+}
+.tr-mini-btn svg { width: 11px; height: 11px; }
+.tr-mini-btn:hover { color: var(--tr-ink); border-color: var(--tr-line); }
+.tr-mini-btn[data-tone="ok"] { color: var(--tr-green); border-color: color-mix(in srgb, var(--tr-green) 40%, transparent); }
+.tr-mini-btn[data-tone="error"] { color: var(--tr-red); border-color: color-mix(in srgb, var(--tr-red) 40%, transparent); }
+
+/* ── Code: a bordered block with a language label and one copy button. It keeps
+   its own horizontal scroll so long lines never widen the pane. */
+ .tr-code,
+ .md-code {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  border: 1px solid var(--tr-soft);
+  border-radius: var(--tr-radius);
+  background: color-mix(in srgb, #000 22%, var(--tr-panel));
+  overflow: hidden;
+  min-width: 0;
+  max-width: 100%;
+}
+ .tr-code-head,
+ .md-code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 3px 8px;
+  border-bottom: 1px solid var(--tr-soft);
+  color: var(--tr-faint);
+}
+ .tr-code-lang,
+ .md-code-lang {
+  font-family: var(--tr-mono);
+  font-size: 10px;
+  text-transform: lowercase;
+  letter-spacing: .03em;
+}
+
+ .tr-pre,
+ .md-code-pre {
+  margin: 0;
+  padding: 7px 9px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  max-width: 100%;
+  font-family: var(--tr-mono);
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--tr-ink);
+  tab-size: 2;
+  white-space: pre;
+}
+ .tr-pre code,
+ .md-code-pre code { font: inherit; }
+
+ .tr-truncated,
+ .md-truncated {
+  padding: 3px 8px;
+  color: var(--tr-amber);
+  font-size: 10.5px;
+  border-top: 1px dashed color-mix(in srgb, var(--tr-amber) 35%, transparent);
+}
+
+/* ── Shared Markdown: task documents, plans, author output, verdicts and
+   transcript entries. Every node keeps both tr-* and md-* names; typography
+   (family, weight, tracking, line-height) comes from the host reading rules,
+   while this block owns structure, spacing and the compact/preview variants. */
+.markdown {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+:where(.markdown) {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+:where(.markdown.markdown-compact) { gap: 4px; }
+
+:where(.markdown) :is(h1, h2, h3, h4, h5, h6) {
+  margin: 0.35em 0 0;
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+}
+:where(.markdown) :is(h1, h2, h3, h4, h5, h6):first-child { margin-top: 0; }
+:where(.markdown) h1 { font-size: 1.5em; }
+:where(.markdown) h2 { font-size: 1.28em; }
+:where(.markdown) h3 { font-size: 1.12em; }
+:where(.markdown) h4 { font-size: 1.02em; }
+:where(.markdown) h5 { font-size: 0.94em; }
+:where(.markdown) h6 { font-size: 0.88em; }
+:where(.markdown-compact) h1 { font-size: 1.26em; }
+:where(.markdown-compact) h2 { font-size: 1.16em; }
+:where(.markdown-compact) h3 { font-size: 1.08em; }
+:where(.markdown-compact) h4 { font-size: 1em; }
+
+.tr-md {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+.tr-paragraph,
+.md-paragraph {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.58;
+}
+.tr-list-block,
+.md-list {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+:is(.tr-list-block, .md-list) > li > :is(.tr-paragraph, .md-paragraph) { white-space: pre-wrap; }
+:is(.tr-list-block, .md-list) > li { min-width: 0; }
+.tr-quote,
+.md-quote {
+  margin: 0;
+  padding: 3px 0 3px 9px;
+  border-left: 2px solid color-mix(in srgb, var(--tr-violet) 50%, var(--tr-soft));
+  color: var(--tr-muted);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.tr-rule,
+.md-rule {
+  border: 0;
+  border-top: 1px solid var(--tr-soft);
+  margin: 2px 0;
+  width: 100%;
+}
+.tr-inline-code,
+.md-inline-code {
+  padding: 0 4px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--tr-ink) 8%, transparent);
+  font-family: var(--tr-mono);
+  font-size: 11.5px;
+}
+
+/* ── Latest-activity preview: compact cards used by member overviews and any
+   panel that previews a transcript before opening the full conversation. */
+.tr-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.tr-preview:empty { display: none; }
+.tr-preview-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--tr-soft);
+  border-radius: var(--tr-radius);
+  background: color-mix(in srgb, var(--tr-ink) 3%, transparent);
+}
+.tr-preview-item[data-kind="tool_call"],
+.tr-preview-item[data-kind="tool_result"] {
+  background: color-mix(in srgb, #000 14%, var(--tr-panel));
+}
+.tr-preview-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  color: var(--tr-muted);
+  font-size: 10.5px;
+  line-height: 1.4;
+}
+.tr-preview-role {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tr-preview-time {
+  flex: none;
+  color: var(--tr-faint);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+.tr-preview-body {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.tr-preview-open {
+  align-self: flex-start;
+  appearance: none;
+  padding: 3px 10px;
+  border: 1px solid var(--tr-soft);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--tr-muted);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.tr-preview-open:hover { color: var(--tr-ink); border-color: var(--tr-line); }
+.tr-preview-open:focus-visible { outline: 2px solid var(--tr-cyan); outline-offset: 2px; }
+
+/* ── Overview tab: the drawer's existing overview plus a compact snapshot. */
+.tr-pane[data-pane="overview"] {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  gap: 10px;
+  padding: 2px 2px 8px;
+}
+.tr-overview-snapshot { flex: none; }
+
+.tr-overview {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.tr-overview-meta {
+  color: var(--tr-faint);
+  font-size: 11px;
+}
+.tr-overview-group {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px 8px;
+  border: 1px solid var(--tr-soft);
+  border-radius: var(--tr-radius);
+  background: color-mix(in srgb, var(--tr-ink) 3%, transparent);
+}
+.tr-overview-group-title {
+  color: var(--tr-muted);
+  font-size: 10px;
+  letter-spacing: .06em;
+}
+.tr-overview-row {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+.tr-overview-time {
+  flex: none;
+  color: var(--tr-faint);
+  font-variant-numeric: tabular-nums;
+  font-size: 10px;
+}
+.tr-overview-text {
+  flex: 1 1 12ch;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tr-overview-quiet { color: var(--tr-faint); font-style: italic; }
+
+@keyframes tr-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes tr-pulse {
+  0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--tr-cyan) 55%, transparent); }
+  70% { box-shadow: 0 0 0 5px color-mix(in srgb, var(--tr-cyan) 0%, transparent); }
+  100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--tr-cyan) 0%, transparent); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tr-msg, .tr-fold-chevron, .tr-tab, .tr-more, .tr-older, .tr-latest, .tr-mini-btn, .tr-instr-toggle {
+    animation: none;
+    transition: none;
+  }
+  .tr-msg[data-live="true"] .tr-msg-head::after,
+  .tr-step-dot { animation: none; }
+}
+
+@media (forced-colors: active) {
+  .tr-fold, .tr-code, .tr-step, .tr-instr-toggle, .tr-overview-group, .tr-mini-btn, .tr-more, .tr-older, .tr-latest {
+    border: 1px solid CanvasText;
+  }
+  .tr-fold[open] > .tr-fold-head > .tr-fold-chevron,
+  .tr-step[open] > .tr-step-head > .tr-fold-chevron { transform: rotate(180deg); }
+  .tr-msg[data-role="user"] { border-left-color: CanvasText; }
+  .tr-msg[data-live="true"] .tr-msg-head::after { background: Highlight; box-shadow: none; }
+  .tr-step-dot { background: Highlight; box-shadow: none; }
+  .tr-instr-preview { -webkit-mask-image: none; mask-image: none; }
+}

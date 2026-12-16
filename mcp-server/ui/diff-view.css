@@ -1,0 +1,110 @@
+/* The compact overview and the full reader follow the host's semantic palette. */
+.diff-view {
+  --diff-add: color-mix(in srgb, var(--green) 40%, var(--ink));
+  --diff-delete: color-mix(in srgb, var(--red) 40%, var(--ink));
+  --diff-hunk: color-mix(in srgb, var(--blue) 35%, var(--ink));
+  display: grid; gap: 10px; min-width: 0; color: var(--ink);
+}
+.diff-overview { display: grid; gap: 5px; min-width: 0; }
+.diff-overview-title, .diff-file-path { margin: 0; }
+.diff-overview-stats, .diff-toolbar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.diff-stat-item { display: inline-flex; align-items: baseline; gap: 5px; padding: 3px 7px;
+  border: 1px solid var(--line-soft); border-radius: var(--radius); background: var(--panel); }
+.diff-stat-label { color: var(--muted); }
+.diff-stat-value, .diff-file-counts, .diff-old-line-number, .diff-new-line-number {
+  font-variant-numeric: tabular-nums; user-select: none;
+}
+.diff-stat-additions, .diff-file-additions { color: var(--diff-add); }
+.diff-stat-deletions, .diff-file-deletions { color: var(--diff-delete); }
+.diff-truncated-note, .diff-file-load-message, .diff-legacy-header {
+  margin: 0; color: var(--muted); overflow-wrap: anywhere;
+}
+.diff-file-load-message:empty { display: none; }
+.diff-view button {
+  min-height: 26px; padding: 3px 7px; border: 1px solid var(--line); border-radius: var(--radius);
+  color: var(--ink); background: var(--panel); font-family: inherit; cursor: pointer;
+}
+.diff-view button:enabled:hover, .diff-view button[aria-pressed="true"] {
+  border-color: var(--muted); background: var(--panel-raised);
+}
+.diff-view button:disabled { cursor: default; color: var(--muted); }
+.diff-view button[aria-disabled="true"] { cursor: progress; color: var(--muted); }
+.diff-view :is(button, a, [tabindex]):focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+.diff-file-lines:focus-visible { outline-offset: -2px; }
+.diff-file-nav-list { display: flex; flex-wrap: wrap; gap: 4px 9px; padding: 0; margin: 0; list-style: none; }
+.diff-file-nav-item { min-width: 0; }
+.diff-file-nav-link { color: var(--ink); overflow-wrap: anywhere; text-decoration: underline; text-underline-offset: 2px; }
+.diff-view .diff-files { display: grid; gap: 7px; min-width: 0; }
+.diff-view[data-diff-mode="compact"] .diff-files { grid-template-columns: auto minmax(0, 1fr); gap: 4px; }
+.diff-file-select {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px 7px; min-width: 0; text-align: start;
+}
+.diff-file-select .diff-file-path { flex: 1 1 7ch; }
+.diff-file-path { min-width: 0; overflow-wrap: anywhere; }
+.diff-file-status { min-width: 2.5ch; color: var(--muted); }
+.diff-file-status[data-diff-status="A"] { color: var(--diff-add); }
+.diff-file-status[data-diff-status="D"] { color: var(--diff-delete); }
+.diff-file-counts { display: inline-flex; gap: 7px; white-space: nowrap; }
+.diff-view .diff-file-card {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 6px;
+  width: 100%; min-width: 0; padding: 7px; border: 1px solid var(--line-soft);
+  border-radius: var(--radius); background: var(--bg-panel); cursor: auto;
+  scroll-margin-block-start: 8px;
+}
+.diff-view .diff-file-card:hover { border-color: var(--line); background: var(--bg-panel); }
+.diff-file-card > .diff-file-editor { grid-column: 2; grid-row: 1; }
+.diff-file-header {
+  grid-column: 1; grid-row: 1; display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; min-width: 0;
+}
+.diff-file-header .diff-file-path { flex: 1 1 8ch; }
+.diff-file-body { grid-column: 1 / -1; min-width: 0; }
+.diff-file-load { margin-block-start: 4px; }
+.diff-file-load-message:not(:empty) { padding-block: 3px; }
+.diff-file-lines {
+  max-width: 100%; overflow-x: auto; padding: 2px 0; border: 1px solid var(--line-soft);
+  border-radius: var(--radius); color: var(--ink); background: var(--bg); tab-size: 4;
+}
+.diff-file-lines, .diff-legacy-header {
+  font-family: var(--font-mono); font-variant-ligatures: none; font-feature-settings: "liga" 0, "calt" 0;
+}
+.diff-file-lines { font-size: 12.5px; line-height: 1.55; }
+.diff-legacy-header { font-size: 0.92em; line-height: 1.4; padding: 1px 5px; border-radius: 5px; background: var(--panel); }
+.diff-line {
+  display: grid; grid-template-columns: 6ch 6ch 2ch minmax(0, 1fr); min-width: 100%;
+  min-block-size: 1lh; border-inline-start: 3px solid transparent;
+}
+.diff-scroll .diff-line { grid-template-columns: 6ch 6ch 2ch max-content; width: max-content; }
+.diff-old-line-number, .diff-new-line-number { text-align: end; padding-inline-end: .5ch; color: var(--muted); }
+.diff-line-sign { text-align: center; user-select: none; }
+.diff-line-code { white-space: pre; min-width: 0; padding-inline-end: 1ch; font: inherit; }
+.diff-wrap .diff-line-code { white-space: pre-wrap; overflow-wrap: anywhere; }
+.diff-line-add { border-inline-start-color: var(--diff-add); background: color-mix(in srgb, var(--green) 14%, var(--diff-row-base, transparent)); }
+.diff-line-delete { border-inline-start-color: var(--diff-delete); background: color-mix(in srgb, var(--red) 14%, var(--diff-row-base, transparent)); }
+.diff-line-hunk { border-inline-start-color: var(--diff-hunk); background: color-mix(in srgb, var(--blue) 11%, var(--diff-row-base, transparent)); }
+.diff-line-add :is(.diff-line-sign, .diff-line-code) { color: var(--diff-add); }
+.diff-line-delete :is(.diff-line-sign, .diff-line-code) { color: var(--diff-delete); }
+.diff-line-hunk .diff-line-code { color: var(--diff-hunk); }
+.diff-line-meta, .diff-line-binary { color: var(--muted); }
+
+/* The reader uses no blur or animation; signs remain meaningful without color. */
+:root[data-surface="solid-minimal"] .diff-view { --diff-row-base: var(--bg); }
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  .diff-view { --diff-row-base: var(--bg); }
+}
+@media (max-width: 680px) {
+  .diff-line { grid-template-columns: 5ch 5ch 2ch minmax(0, 1fr); }
+  .diff-scroll .diff-line { grid-template-columns: 5ch 5ch 2ch max-content; }
+}
+@media (prefers-contrast: more) {
+  .diff-view :is(.diff-file-card, .diff-file-lines, button) { border-color: var(--ink); }
+  .diff-view :is(.diff-old-line-number, .diff-new-line-number, .diff-truncated-note, .diff-file-load-message) { color: var(--ink); }
+}
+@media (forced-colors: active) {
+  .diff-view :is(.diff-file-card, .diff-file-lines, button) { border-color: ButtonText; }
+  .diff-view :is(button, a, [tabindex]):focus-visible { outline-color: Highlight; }
+  .diff-view button[aria-pressed="true"] { border-color: Highlight; color: Highlight; }
+  .diff-view .diff-line :is(.diff-line-sign, .diff-line-code) { color: CanvasText; }
+  .diff-line-add, .diff-line-delete { border-inline-start-color: ButtonText; }
+  .diff-line-delete { border-inline-start-style: dashed; }
+  .diff-line-hunk { border-inline-start-color: Highlight; }
+}

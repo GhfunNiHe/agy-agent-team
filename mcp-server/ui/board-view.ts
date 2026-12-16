@@ -1,0 +1,477 @@
+import type { AvatarAsset, UiNode, UiTask } from "../src/ui/contract";
+import { extractTurnBadge } from "./attention.js";
+import { renderAvatar, STATE_LABEL } from "./avatar-view.js";
+import { animateKanbanFlip, syncFilterPill } from "./shared-transition.js";
+import { flipLayout } from "./interaction-motion.js";
+
+// Blocked and interrupted tasks stay in the active bucket: they still hold an
+// owner and still need attention, so hiding them under "pending" would lie.
+const COLUMN_ORDER = ["pending", "in_progress", "completed"] as const;
+const FILTER_ORDER = ["all", "in_progress", "pending", "completed"] as const;
+const LABELS = {
+  all: "全部",
+  in_progress: "进行中",
+  pending: "待办",
+  completed: "已完成",
+  blocked: "已阻塞",
+  interrupted: "已中断",
+};
+type Filter = typeof FILTER_ORDER[number];
+type TaskStatus = UiTask["status"];
+type BucketStatus = typeof COLUMN_ORDER[number];
+
+function bucketOf(status: TaskStatus): BucketStatus {
+  if (status === "completed") return "completed";
+  if (status === "pending") return "pending";
+  return "in_progress";
+}
+
+interface BoardOptions {
+  board: HTMLElement;
+  filters: HTMLElement;
+  layoutToggle: HTMLButtonElement;
+  focusRow: HTMLElement;
+  focusLabel: HTMLElement;
+  clearFocus: HTMLButtonElement;
+  onTask(task: UiTask): void;
+  onMember(id: string): void;
+  onClearFocus(): void;
+  onViewDiff?(task: UiTask): void;
+  onIntervene?(task: UiTask, member: UiNode | undefined): void;
+  avatarFor(node: UiNode): AvatarAsset | undefined;
+}
+
+interface BoardState {
+  tasks: readonly UiTask[];
+  nodes: readonly UiNode[];
+  focusedMemberId: string | null;
+  focusedTaskId: string | null;
+  /**
+   * Total tasks the snapshot reports. Above `tasks.length` the rendered list is a
+   * capped subset, and the board says so instead of silently showing a short list.
+   */
+  taskCount?: number;
+}
+
+function resolveOwner(task: UiTask, nodes: readonly UiNode[], linked: readonly UiNode[]): UiNode | undefined {
+  if (linked.length === 1) return linked[0];
+  const owner = task.owner?.trim();
+  if (!owner) return undefined;
+  const candidates = linked.length > 1 ? linked : nodes;
+  const exactId = candidates.find((node) => node.id === owner);
+  if (exactId) return exactId;
+  const key = owner.toLowerCase();
+  const byId = candidates.filter((node) => node.id.toLowerCase() === key);
+  if (byId.length === 1) return byId[0];
+  const kind = key.startsWith("ext:") ? "external" : key.startsWith("native:") ? "native" : null;
+  const name = kind ? key.replace(/^(ext|native):/u, "") : key;
+  const byLabel = candidates.filter((node) => {
+    const label = node.label.trim().toLowerCase();
+    return (!kind || node.kind === kind) && (label === name || label === key || (kind && node.id.toLowerCase() === name));
+  });
+  // A legacy label is not a reliable identity if multiple members share it.
+  return byLabel.length === 1 ? byLabel[0] : undefined;
+}
+
+export function findTaskOwner(task: UiTask, nodes: readonly UiNode[]): UiNode | undefined {
+  return resolveOwner(task, nodes, nodes.filter((node) => node.task_ids.includes(task.id)));
+}
+
+/** Live states that count as "this member is currently running". */
+const RUNNING_STATES: ReadonlySet<UiNode["state"]> = new Set(["thinking", "reading", "coding", "running_cmd", "messaging"]);
+
+/** True while the member is actively working, i.e. a board with it is worth following. */
+export function isRunningNode(node: Pick<UiNode, "state">): boolean {
+  return RUNNING_STATES.has(node.state);
+}
+
+/** True when the member is an external teammate (`ext:*`) that this page can manage. */
+export function isExternalOwnerNode(node: Pick<UiNode, "id" | "kind"> | undefined, owner: string | null): boolean {
+  if (node !== undefined) return node.kind === "external";
+  return typeof owner === "string" && owner.startsWith("ext:");
+}
+
+function priority(task: UiTask): number {
+  if (task.status === "in_progress") return 0;
+  if (task.status === "blocked") return 1;
+  if (task.status === "interrupted") return 2;
+  if (task.status === "pending") return task.ready ? 3 : 4;
+  return 5;
+}
+
+function idLabel(id: string): string {
+  const display = id.replace(/^task-(?=[0-9]+$)/u, "");
+  return "#" + (display.length > 12 ? display.slice(0, 10) + "…" : display);
+}
+
+function setText(target: HTMLElement, text: string): void {
+  if (target.textContent !== text) target.textContent = text;
+}
+
+function syncChildren(parent: HTMLElement, children: readonly HTMLElement[]): void {
+  // Keep rows and their controls attached when unchanged across snapshot polls.
+  let next = parent.firstElementChild;
+  for (const child of children) {
+    if (child === next) next = child.nextElementSibling;
+    else parent.insertBefore(child, next);
+  }
+  while (next) {
+    const old = next;
+    next = old.nextElementSibling;
+    old.remove();
+  }
+}
+
+export function createTaskBoardView(options: BoardOptions) {
+  const { board, filters, layoutToggle, focusRow, focusLabel, clearFocus } = options;
+  const document = board.ownerDocument;
+  function el<K extends keyof HTMLElementTagNameMap>(tag: K, className: string): HTMLElementTagNameMap[K] {
+    const node = document.createElement(tag);
+    node.className = className;
+    return node;
+  }
+  function button(className: string): HTMLButtonElement {
+    const value = el("button", className);
+    value.type = "button";
+    return value;
+  }
+  function list(className: string): HTMLUListElement {
+    const value = el("ul", className);
+    value.setAttribute("role", "list");
+    return value;
+  }
+  function createRow(task: UiTask) {
+    const item = el("li", "task-row task-card");
+    item.dataset.taskId = task.id;
+    const main = button("task-main");
+    const dot = el("span", "task-dot");
+    dot.setAttribute("aria-hidden", "true");
+    const id = el("span", "task-id");
+    id.textContent = idLabel(task.id);
+    id.title = task.id;
+    const subject = el("span", "task-subject");
+    main.append(dot, id, subject);
+
+    const meta = el("div", "task-meta");
+    const owner = button("task-owner");
+    const avatar = el("span", "task-owner-avatar avatar");
+    avatar.setAttribute("aria-hidden", "true");
+    const name = el("span", "task-owner-name");
+    owner.append(avatar, name);
+    const fallbackOwner = el("span", "task-owner task-owner-name");
+    const blocked = el("span", "task-blocked");
+    const overlap = el("span", "task-overlap");
+    const review = el("span", "task-review");
+    const ctxBadge = el("span", "task-ctx-badge");
+    ctxBadge.hidden = true;
+    const ctxAction = button("task-ctx-action");
+    ctxAction.hidden = true;
+    meta.append(blocked, overlap, review, ctxBadge, ctxAction);
+    item.append(main, meta);
+
+    const row = {
+      task, member: undefined as UiNode | undefined, memberId: null as string | null, avatarKey: "", avatarAsset: undefined as AvatarAsset | undefined,
+      item, main, subject, meta, owner, avatar, name, fallbackOwner, blocked, overlap, review, ctxBadge, ctxAction,
+    };
+    main.addEventListener("click", () => options.onTask(row.task));
+    owner.addEventListener("click", () => { if (row.memberId) options.onMember(row.memberId); });
+    ctxAction.addEventListener("click", (event) => {
+      event.stopPropagation();
+      if (ctxAction.dataset.kind === "diff") options.onViewDiff?.(row.task);
+      else if (ctxAction.dataset.kind === "intervene") options.onIntervene?.(row.task, row.member);
+    });
+    item.addEventListener("click", ({ target }) => {
+      if (!(target instanceof Node) || main.contains(target) || owner.contains(target) || ctxAction.contains(target)) return;
+      main.focus({ preventScroll: true });
+      main.click();
+    });
+    return row;
+  }
+
+  const rows = new Map<string, ReturnType<typeof createRow>>();
+  const flow = list("board-list board-flow");
+  const empty = el("p", "board-empty");
+  // Read-only notice shown only while the snapshot reports more tasks than the UI
+  // list holds; textContent only, so a task subject can never become markup.
+  const truncated = el("p", "board-truncated");
+  truncated.id = "board-truncated";
+  truncated.setAttribute("role", "status");
+  truncated.hidden = true;
+  const columns = new Map(COLUMN_ORDER.map((status) => {
+    const root = el("section", "board-column kanban-col");
+    root.dataset.colKey = status;
+    root.dataset.status = status;
+    const title = el("h3", "board-title");
+    const count = el("span", "board-count");
+    title.append(LABELS[status] + " ", count);
+    const items = list("board-list");
+    const empty = el("p", "board-empty");
+    empty.textContent = "暂无任务";
+    root.append(title, items, empty);
+    return [status, { root, count, items, empty }] as const;
+  }));
+  let state: BoardState = { tasks: [], nodes: [], focusedMemberId: null, focusedTaskId: null };
+  let filter: Filter = "all";
+  let preferKanban = true;
+  let disposed = false;
+  const controls = new AbortController();
+  const onClick = (target: HTMLButtonElement, callback: () => void) => {
+    target.addEventListener("click", callback, { signal: controls.signal });
+  };
+  const filterViews = new Map(FILTER_ORDER.map((status) => {
+    const control = button("board-filter");
+    control.dataset.filter = status;
+    control.setAttribute("aria-controls", board.id);
+    const label = el("span", "board-filter-label");
+    label.textContent = LABELS[status];
+    const count = el("span", "board-filter-count");
+    control.append(label, " ", count);
+    onClick(control, () => {
+      if (filter === status) return;
+      filter = status;
+      if (board.dataset.layout === "kanban") animateKanbanFlip(board, () => paint(true));
+      else flipLayout(board, ".task-card", () => paint(true));
+      board.scrollTop = 0;
+    });
+    return [status, { control, count }] as const;
+  }));
+  const pill = el("span", "filter-pill-bg");
+  pill.setAttribute("aria-hidden", "true");
+  filters.replaceChildren(pill, ...[...filterViews.values()].map(({ control }) => control));
+  const alignPill = (immediate = true) => syncFilterPill(pill, filterViews.get(filter)!.control, immediate);
+  layoutToggle.type = "button";
+  layoutToggle.textContent = "看板视图";
+  layoutToggle.setAttribute("aria-controls", board.id);
+  clearFocus.type = "button";
+  onClick(layoutToggle, () => {
+    if (layoutToggle.hidden) return;
+    preferKanban = !preferKanban;
+    flipLayout(board, ".task-card", resize);
+  });
+  onClick(clearFocus, () => options.onClearFocus());
+
+  function updateRow(
+    row: ReturnType<typeof createRow>, task: UiTask, member: UiNode | undefined, focus: UiNode | undefined,
+    taskStatus: ReadonlyMap<string, TaskStatus>,
+  ): void {
+    row.task = task;
+    row.member = member;
+    row.memberId = member?.id ?? null;
+    const { item, main, subject, meta, owner, avatar, name, fallbackOwner, blocked, overlap, review, ctxBadge, ctxAction } = row;
+    const blockers = task.status === "completed" || (task.status === "pending" && task.ready)
+      ? [] : task.blocked_by.filter((id) => taskStatus.get(id) !== "completed");
+    const statusBadge = task.status === "blocked" || task.status === "interrupted";
+    const memberMatch = !!focus && member?.id === focus.id;
+    const selected = state.focusedTaskId === task.id;
+    item.dataset.status = task.status;
+    item.dataset.blocked = String(blockers.length > 0);
+    item.classList.toggle("is-focus", selected);
+    item.classList.toggle("is-member-focus", memberMatch);
+    item.classList.toggle("is-dimmed", !!focus && !memberMatch);
+    main.setAttribute("aria-pressed", String(selected));
+    setText(subject, task.subject);
+    subject.title = task.subject;
+    const ownerControl = member ? owner : task.owner ? fallbackOwner : null;
+    const currentOwner = meta.firstElementChild;
+    if (currentOwner !== ownerControl) {
+      if (currentOwner === owner || currentOwner === fallbackOwner) currentOwner.remove();
+      if (ownerControl) meta.prepend(ownerControl);
+    }
+    if (member) {
+      const asset = options.avatarFor(member);
+      const avatarKey = JSON.stringify([member.id, member.label, member.state, member.accent]);
+      if (row.avatarKey !== avatarKey || row.avatarAsset !== asset) {
+        row.avatarKey = avatarKey;
+        row.avatarAsset = asset;
+        renderAvatar(avatar, { label: member.label, state: member.state, asset, accent: member.accent });
+      }
+      setText(name, member.label);
+      owner.title = "聚焦负责人：" + member.label;
+      owner.setAttribute("aria-label", owner.title);
+      owner.setAttribute("aria-pressed", String(memberMatch));
+    } else if (task.owner) {
+      setText(fallbackOwner, task.owner);
+      fallbackOwner.title = task.owner;
+    }
+    blocked.hidden = blockers.length === 0 && !statusBadge;
+    setText(blocked, statusBadge ? LABELS[task.status] : blockers.length ? "阻塞 " + blockers.length : "");
+    blocked.title = statusBadge
+      ? (task.status_reason ?? LABELS[task.status]) + (blockers.length ? " · 等待 " + blockers.length + " 个任务" : "")
+      : blockers.length ? "等待任务：" + blockers.map(idLabel).join("、") : "";
+    overlap.hidden = !task.has_overlap && !task.has_scope_conflict;
+    setText(overlap, overlap.hidden ? "" : "写域冲突");
+    overlap.title = [task.has_overlap ? "写域重叠" : "", task.has_scope_conflict ? "写入越界" : ""]
+      .filter(Boolean).join(" · ");
+    const reviewLabel = task.review_status === "passed" ? "审阅通过"
+      : task.review_status === "caught_and_fixed" ? "已拦截并修复"
+      : task.review_status === "in_review" ? "审阅中"
+      : task.review_status === "changes_requested" ? "待返工"
+      : "";
+    review.hidden = reviewLabel === "";
+    if (!review.hidden) {
+      review.dataset.review = task.review_status ?? "";
+      setText(review, reviewLabel);
+      const rounds = task.review_rounds ?? 0;
+      const maxRounds = task.max_review_rounds ?? 2;
+      review.title = [
+        reviewLabel,
+        task.review_model ? "审阅模型：" + task.review_model : "",
+        rounds > 0 ? `第 ${rounds}/${maxRounds} 轮` : "",
+      ].filter(Boolean).join(" · ");
+    } else {
+      delete review.dataset.review;
+      setText(review, "");
+      review.title = "";
+    }
+    if (task.status === "completed" && task.write_scopes.length > 0) {
+      ctxAction.hidden = false;
+      ctxAction.dataset.kind = "diff";
+      setText(ctxAction, "查看 Diff");
+      ctxAction.title = "直接打开抽屉并定位到该任务的 Git Diff";
+      ctxBadge.hidden = true;
+    } else if (task.status === "blocked" || task.status === "interrupted") {
+      ctxAction.hidden = false;
+      ctxAction.dataset.kind = "intervene";
+      setText(ctxAction, "继续 / 介入");
+      ctxAction.title = "直达成员聚焦页或任务详情进行介入";
+      ctxBadge.hidden = true;
+    } else if (task.status === "in_progress") {
+      ctxAction.hidden = true;
+      delete ctxAction.dataset.kind;
+      const turn = member ? extractTurnBadge(member) : "";
+      const phase = member ? STATE_LABEL[member.state] : "进行中";
+      const badgeText = turn ? `${turn} 轮 · ${phase}` : phase;
+      ctxBadge.hidden = !badgeText;
+      setText(ctxBadge, badgeText);
+    } else {
+      ctxAction.hidden = true;
+      delete ctxAction.dataset.kind;
+      ctxBadge.hidden = true;
+    }
+    meta.hidden = !ownerControl && blocked.hidden && overlap.hidden && review.hidden && ctxAction.hidden && ctxBadge.hidden;
+    main.setAttribute("aria-label", [idLabel(task.id), task.subject, LABELS[task.status], blocked.textContent, overlap.title, reviewLabel]
+      .filter(Boolean).join(" · "));
+  }
+
+  function paint(animate = false): void {
+    const active = document.activeElement;
+    const boardHadFocus = active instanceof HTMLElement &&
+      (board.contains(active) || layoutToggle === active || clearFocus === active);
+    const counts = { all: state.tasks.length, pending: 0, in_progress: 0, completed: 0 };
+    const taskStatus = new Map(state.tasks.map((task) => [task.id, task.status] as const));
+    const focus = state.nodes.find((node) => node.id === state.focusedMemberId);
+    const ownersByTask = new Map<string, UiNode[]>();
+    for (const node of state.nodes) {
+      for (const id of node.task_ids) {
+        const linked = ownersByTask.get(id);
+        if (linked) linked.push(node);
+        else ownersByTask.set(id, [node]);
+      }
+    }
+    const entries = [];
+    const kanban = board.dataset.layout === "kanban";
+    for (const task of state.tasks) {
+      const status = bucketOf(task.status);
+      counts[status] += 1;
+      if (filter !== "all" && status !== filter) continue;
+      const member = resolveOwner(task, state.nodes, ownersByTask.get(task.id) ?? []);
+      let row = rows.get(task.id);
+      if (!row) { row = createRow(task); rows.set(task.id, row); }
+      updateRow(row, task, member, focus, taskStatus);
+      entries.push({ task, item: row.item, rank: priority(task) + (focus && member?.id !== focus.id ? 4 : 0) });
+    }
+    entries.sort((left, right) => left.rank - right.rank);
+    for (const id of rows.keys()) {
+      if (!taskStatus.has(id)) { rows.get(id)?.item.remove(); rows.delete(id); }
+    }
+    focusRow.hidden = !focus;
+    setText(focusLabel, focus ? "已聚焦：" + focus.label : "");
+    board.dataset.filter = filter;
+    for (const [status, view] of filterViews) {
+      view.control.setAttribute("aria-pressed", String(filter === status));
+      setText(view.count, "(" + counts[status] + ")");
+    }
+    const total = state.taskCount ?? state.tasks.length;
+    const capped = total > state.tasks.length;
+    truncated.hidden = !capped;
+    setText(truncated, capped
+      ? "当前仅展示 " + state.tasks.length + " / 共 " + total + " 项任务（已达看板单次展示上限）"
+      : "");
+
+    if (kanban) {
+      const visibleColumns: HTMLElement[] = [];
+      for (const [status, column] of columns) {
+        if (filter !== "all" && filter !== status) continue;
+        setText(column.count, String(counts[status]));
+        column.empty.hidden = counts[status] > 0;
+        syncChildren(column.items, entries.filter((entry) => bucketOf(entry.task.status) === status).map(({ item }) => item));
+        visibleColumns.push(column.root);
+      }
+      syncChildren(board, [truncated, ...visibleColumns]);
+    } else {
+      syncChildren(flow, entries.map(({ item }) => item));
+      setText(empty, filter === "all" ? "暂无共享任务" : "暂无" + LABELS[filter] + "任务");
+      syncChildren(board, [truncated, ...(entries.length ? [flow] : [empty])]);
+    }
+    alignPill(!animate);
+    if (boardHadFocus) {
+      if (!active.isConnected || active.closest("[hidden]")) filterViews.get(filter)?.control.focus({ preventScroll: true });
+      else if (active !== document.activeElement) active.focus({ preventScroll: true });
+    }
+  }
+
+  function resize(): void {
+    if (disposed) return;
+    // Read the same fractional content-box breakpoint CSS uses. The stage reserves
+    // its scrollbar gutter so this decision never changes its own input width.
+    const wide = getComputedStyle(board).getPropertyValue("--kanban-ready").trim() === "1";
+    const layout = wide && preferKanban ? "kanban" : "list";
+    const focusedToggle = layoutToggle === document.activeElement && !wide;
+    layoutToggle.hidden = !wide;
+    const isKanban = layout === "kanban";
+    layoutToggle.setAttribute("aria-pressed", String(isKanban));
+    layoutToggle.textContent = isKanban ? "看板视图" : "列表视图";
+    const toggleHint = isKanban ? "当前为看板视图，点击切换为列表视图" : "当前为列表视图，点击切换为看板视图";
+    layoutToggle.setAttribute("aria-label", toggleHint);
+    layoutToggle.title = toggleHint;
+    if (board.dataset.layout !== layout) {
+      board.dataset.layout = layout;
+      paint();
+    }
+    if (focusedToggle) filterViews.get(filter)?.control.focus({ preventScroll: true });
+    alignPill();
+  }
+
+  const observer = typeof ResizeObserver === "function" ? new ResizeObserver(resize) : undefined;
+  observer?.observe(board, { box: "border-box" });
+  observer?.observe(filters);
+  resize();
+
+  return {
+    render(next: BoardState): void {
+      if (disposed) return;
+      state = next;
+      paint();
+    },
+    resize,
+    reveal(id: string): void {
+      if (disposed) return;
+      const task = state.tasks.find((task) => task.id === id);
+      if (!task) return;
+      if (filter !== "all" && bucketOf(task.status) !== filter) {
+        filter = "all";
+        paint();
+      }
+      resize();
+      rows.get(id)?.item.scrollIntoView({ block: "nearest", inline: "nearest" });
+    },
+    dispose(): void {
+      disposed = true;
+      observer?.disconnect();
+      controls.abort();
+      for (const row of rows.values()) row.item.remove();
+      rows.clear();
+      truncated.remove();
+    },
+  };
+}

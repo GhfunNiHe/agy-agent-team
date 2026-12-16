@@ -1,0 +1,603 @@
+import { resolve } from "node:path";
+import { setImmediate } from "node:timers/promises";
+import { Script } from "node:vm";
+import { readFileSync } from "node:fs";
+import { build, transformSync } from "esbuild";
+import ts from "typescript";
+import { beforeAll, describe, expect, it, vi } from "vitest";
+import type { UiSnapshot } from "../src/ui/contract.js";
+
+// Exercise the browser factories in isolation, without mounting the MCP host or requiring a DOM dependency.
+type FocusDocument = { activeElement: Control | null; body?: Control };
+
+class Control {
+  readonly dataset: Record<string, string> = {};
+  readonly handlers = new Map<string, (event?: unknown) => void>();
+  readonly attributes = new Map<string, string>();
+  readonly classList = { add() {}, toggle() {} };
+  readonly style = { setProperty() {} };
+  parent?: Control;
+  id = "";
+  children: Control[] = [];
+  textContent = "";
+  value = "";
+  className = "";
+  disabled = false;
+  checked = false;
+  constructor(readonly tag = "div", readonly ownerDocument?: FocusDocument) {}
+  get tagName(): string { return this.tag.toUpperCase(); }
+  get isConnected(): boolean { return this === this.ownerDocument?.body || this.parent?.isConnected === true; }
+  get childElementCount(): number { return this.children.length; }
+  get text(): string { return [this.textContent, ...this.children.map(child => child.text)].join(" "); }
+  setAttribute(key: string, value: string) { this.attributes.set(key, value); }
+  getAttribute(key: string): string | null {
+    if (key.startsWith("data-")) {
+      const name = key.slice(5).replace(/-([a-z])/g, (_match, letter: string) => letter.toUpperCase());
+      return this.dataset[name] ?? this.attributes.get(key) ?? null;
+    }
+    return this.attributes.get(key) ?? null;
+  }
+  removeAttribute(key: string) { this.attributes.delete(key); }
+  toggleAttribute() {}
+  contains(node: Control): boolean { return this === node || this.children.some(child => child.contains(node)); }
+  focus() { if (this.ownerDocument && this.isConnected) this.ownerDocument.activeElement = this; }
+  remove() {
+    if (!this.parent) return;
+    this.parent.children = this.parent.children.filter(child => child !== this);
+    delete this.parent;
+    const doc = this.ownerDocument;
+    if (doc?.activeElement && this.contains(doc.activeElement)) doc.activeElement = doc.body ?? null;
+  }
+  append(...nodes: Control[]) { for (const child of nodes) child.parent = this; this.children.push(...nodes); }
+  replaceChildren(...nodes: Control[]) { for (const child of this.children) child.remove(); this.append(...nodes); }
+  addEventListener(name: string, fn: (event?: unknown) => void) { this.handlers.set(name, fn); }
+  dispatch(name: string, event: unknown) {
+    for (let target: Control | undefined = this; target; target = target.parent) target.handlers.get(name)?.(event);
+  }
+  fire(name: string) {
+    const listener = this.handlers.get(name);
+    if (!listener) throw new Error(`Missing ${name} handler`);
+    listener();
+  }
+  querySelectorAll(selector: string): Control[] {
+    return this.children.flatMap(child => {
+      const matched = selector.startsWith(".") ? child.className.split(" ").includes(selector.slice(1))
+        : selector.startsWith("#") ? child.id === selector.slice(1)
+        : selector.startsWith("[data-") ? child.getAttribute(selector.slice(1, -1)) !== null
+        : selector === "input[data-policy-key]" ? !!child.dataset.policyKey
+        : selector.startsWith("textarea") && child.tag === "textarea";
+      return [...(matched ? [child] : []), ...child.querySelectorAll(selector)];
+    });
+  }
+  querySelector(selector: string) { return this.querySelectorAll(selector)[0]; }
+}
+
+type ViewFactory<T> = (ctx: unknown, actions: unknown) => T;
+type Views = {
+  readSnapshot(data: unknown): UiSnapshot;
+  createRuntimePolicyView: ViewFactory<{ loadRuntimePolicy(): Promise<void>; invalidateRuntimePolicy(): void; hasPolicyDraft(): boolean }>;
+  createChromeView: ViewFactory<{ setStatsPopoverOpen(open: boolean): void }>;
+  createDrawerView: ViewFactory<{ renderDrawer(force?: boolean): void; syncTaskWorktree(): void }>;
+  createMemberView: ViewFactory<{
+    renderMemberView(): void; syncMemberWorktree(): void; continueBlockedNode(node: UiSnapshot["nodes"][number], increment: number): Promise<void>;
+  }>;
+};
+
+let script: Script;
+beforeAll(async () => {
+  const { outputFiles } = await build({
+    stdin: {
+      resolveDir: resolve(import.meta.dirname, "../ui"),
+      contents: ["snapshot-reader", "runtime-policy-view", "member-view", "chrome-view", "drawer-view"]
+        .map(name => `export * from "./${name}.ts";`).join("\n"),
+    },
+    platform: "browser", target: "es2022", bundle: true, globalName: "Views", format: "iife", write: false,
+  });
+  script = new Script(outputFiles[0]!.text + "\nViews;");
+});
+
+function mount() {
+  const copy = vi.fn(async (_path: string) => {});
+  const documentFocus: FocusDocument = { activeElement: null };
+  const body = new Control("body", documentFocus);
+  documentFocus.body = body;
+  const Input = class extends Control {};
+  const TextArea = class extends Control {};
+  const Select = class extends Control {};
+  const views = script.runInNewContext({
+    document: {
+      hidden: true, // skip background transcript fetches
+      body, get activeElement() { return documentFocus.activeElement; },
+      documentElement: new Control("html"),
+      addEventListener() {}, removeEventListener() {},
+      createElement: (tag: string) => {
+        const Element = tag === "input" ? Input : tag === "textarea" ? TextArea : tag === "select" ? Select : Control;
+        return new Element(tag, documentFocus);
+      },
+      createElementNS: (_ns: string, tag: string) => new Control(tag, documentFocus),
+      createDocumentFragment: () => new Control("fragment", documentFocus),
+    },
+    HTMLElement: Control,
+    HTMLInputElement: Input, HTMLTextAreaElement: TextArea, HTMLSelectElement: Select,
+    window: {
+      setTimeout() {}, clearTimeout() {}, addEventListener() {}, removeEventListener() {},
+      matchMedia: () => ({ addEventListener() {}, removeEventListener() {} }),
+    },
+    navigator: { clipboard: { writeText: copy } },
+  }) as Views;
+  const fields = new Map<string, Control>();
+  const control = (name: string) => {
+    if (!fields.has(name)) {
+      const field = new Control("div", documentFocus);
+      fields.set(name, field);
+      body.append(field);
+    }
+    return fields.get(name)!;
+  };
+  const elements = new Proxy({ memberTabs: [] }, {
+    get: (target, key: string) => key === "memberTabs" ? target.memberTabs : control(key),
+  });
+  const callServerTool = vi.fn<(...args: unknown[]) => Promise<unknown>>();
+  const state = {
+    token: "a", statusKind: "none", standaloneMember: null, sidecarBridge: null, availableModelAliases: [],
+    showManualWorktreeMerge: false, boardId: "b",
+    memberTab: "conversation", selectedNodeId: "n", surface: "member", selectedTaskId: "t", drawerOpen: true,
+    drafts: { n: "" }, draftVersions: { n: 0 }, relayDrafts: { n: "" }, relayDraftVersions: { n: 0 },
+    snapshot: views.readSnapshot({ board_id: "b" }),
+  };
+  const ctx = {
+    state, elements, callServerTool, avatarFor: () => undefined, showToast: vi.fn(),
+    findNode: () => state.snapshot.nodes[0], findTask: (id: string) => state.snapshot.tasks.find(task => task.id === id) ?? null,
+    app: { sendMessage: callServerTool },
+  };
+  return { ctx, state, views, control, copy, callServerTool, documentFocus };
+}
+
+function deferred() {
+  let resolve!: (value: unknown) => void;
+  const promise = new Promise<unknown>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+function policyFixture() {
+  const { ctx, views, control, state, callServerTool } = mount();
+  const turns = control("turns");
+  turns.dataset.policyKey = "defaultMaxTurns";
+  const increment = control("increment");
+  increment.dataset.policyKey = "continueTurnIncrement";
+  control("policyGrid").append(turns, increment);
+  const scope = control("policyScope");
+  scope.value = "global";
+  const policy = views.createRuntimePolicyView(ctx, { runPoll: vi.fn(), applySurfaceStyle: vi.fn() });
+  const response = { structuredContent: {
+    defaults: { defaultMaxTurns: 60, continueTurnIncrement: 30, allowLeaderAutoContinue: true },
+    globalPatch: { defaultMaxTurns: 80 },
+    workspacePatch: { defaultMaxTurns: 15, allowLeaderAutoContinue: false },
+    effective: { defaultMaxTurns: 15, continueTurnIncrement: 30, allowLeaderAutoContinue: false },
+  } };
+  return { policy, state, control, turns, increment, scope, response, callServerTool };
+}
+
+describe("runtime policy scope, pending changes and request sequencing", () => {
+  it("shows workspace-effective overrides separately and sends only edited global values", async () => {
+    const { policy, control, turns, increment, response, callServerTool } = policyFixture();
+    callServerTool.mockResolvedValue(response);
+    await policy.loadRuntimePolicy();
+    expect(turns.value).toBe("80");
+    expect(control("policyAllowAutoContinue").checked).toBe(true);
+    expect(control("policyEffective").textContent).toContain("15");
+    expect(control("policyEffective").textContent).toContain("关闭");
+    control("policySaveBtn").fire("click");
+    expect(callServerTool).toHaveBeenCalledTimes(1);
+    increment.value = "31";
+    expect(policy.hasPolicyDraft()).toBe(true);
+    increment.value = "30";
+    expect(policy.hasPolicyDraft()).toBe(false);
+    increment.value = "31";
+    control("policySaveBtn").fire("click");
+    expect(callServerTool).toHaveBeenNthCalledWith(2, "team_ui_runtime_policy_save", {
+      view_token: "a", scope: "global", patch: { continueTurnIncrement: 31 },
+    });
+  });
+
+  it("keeps toggle edits as drafts and rejects invalid numbers without submitting the form (v0.6.1 #6)", async () => {
+    const { policy, control, turns, response, callServerTool } = policyFixture();
+    callServerTool.mockResolvedValue(response);
+    await policy.loadRuntimePolicy();
+    expect(callServerTool).toHaveBeenCalledTimes(1);
+    const allow = control("policyAllowAutoContinue");
+    allow.checked = false;
+    allow.fire("change");
+    expect(callServerTool).toHaveBeenCalledTimes(1);
+    expect(control("policyStatus").textContent).toContain("未保存");
+    expect(policy.hasPolicyDraft()).toBe(true);
+    turns.value = "not-a-number";
+    control("policySaveBtn").fire("click");
+    expect(callServerTool).toHaveBeenCalledTimes(1);
+    expect(control("policyStatus").textContent).toContain("请填写有效的策略数值");
+    expect(allow.checked).toBe(false);
+    turns.value = "80";
+    control("policySaveBtn").fire("click");
+    await setImmediate();
+    expect(callServerTool).toHaveBeenNthCalledWith(2, "team_ui_runtime_policy_save", {
+      view_token: "a", scope: "global", patch: { allowLeaderAutoContinue: false },
+    });
+  });
+
+  it("defers automatic board switches while editing, even if editing starts during selection", async () => {
+    // Run the actual navigation functions without starting the unrelated host bootstrap.
+    const main = readFileSync(resolve(import.meta.dirname, "../ui/main.ts"), "utf8");
+    const source = ts.createSourceFile("main.ts", main, ts.ScriptTarget.Latest, true);
+    const names = ["refreshBoardsForAutoFollow", "selectBoard", "finishBoardSelection"];
+    const methods = source.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text ?? ""));
+    expect(methods).toHaveLength(names.length);
+    const code = methods.map(node => node.getText(source)).join("\n") + "\nrefreshBoardsForAutoFollow;";
+    const { policy, state, turns, response, callServerTool } = policyFixture();
+    callServerTool.mockResolvedValueOnce(response);
+    await policy.loadRuntimePolicy();
+    Object.assign(state, { surface: "settings", settingsTab: "orchestration", autoFollowLatestBoard: true });
+    const board = { board_id: "other", workspace_root: "b", active_task_count: 1 };
+    const selection = deferred();
+    const installBoardResult = vi.fn(() => true);
+    const tool = vi.fn(async (name: string) => name === "team_ui_bootstrap" ? { boards: [board] } : selection.promise);
+    const refresh = new Script(transformSync(code, { loader: "ts" }).code).runInNewContext({
+      state, workspaceGeneration: 0, navigationVersion: 0, callServerTool: tool, installBoardResult,
+      bootstrapArgs: () => ({}), payloadOf: (value: unknown) => value, readBoards: (value: unknown) => value,
+      pickAutoFollowCandidate: () => board, hasCurrentRunningMembers: () => false, connectionShown: () => false,
+      updateHeader: vi.fn(), hasUnsavedDraft: policy.hasPolicyDraft,
+    }) as () => Promise<void>;
+    turns.value = "88";
+    await refresh();
+    expect(tool).toHaveBeenCalledTimes(1);
+    turns.value = "80";
+    const pending = refresh();
+    await setImmediate();
+    expect(tool).toHaveBeenLastCalledWith("team_ui_select_board", expect.objectContaining({ board_id: "other" }));
+    turns.value = "89";
+    selection.resolve({});
+    await pending;
+    expect(installBoardResult).not.toHaveBeenCalled();
+    turns.value = "80";
+    await refresh();
+    expect(installBoardResult).toHaveBeenCalledTimes(1);
+  });
+
+  it("ignores superseded scope loads and even a save finally from a previous workspace", async () => {
+    const { policy, state, control, scope, turns, response, callServerTool } = policyFixture();
+    const slow = deferred();
+    callServerTool.mockReturnValueOnce(slow.promise).mockResolvedValueOnce(response);
+    const oldRequest = policy.loadRuntimePolicy();
+    scope.value = "workspace";
+    await policy.loadRuntimePolicy();
+    slow.resolve(response);
+    await oldRequest;
+    expect(turns.value).toBe("15");
+    expect(control("policyAllowAutoContinue").checked).toBe(false);
+    const save = deferred();
+    callServerTool.mockReturnValueOnce(save.promise);
+    turns.value = "25";
+    control("policySaveBtn").fire("click");
+    expect(callServerTool).toHaveBeenLastCalledWith("team_ui_runtime_policy_save", {
+      view_token: "a", scope: "workspace", patch: { defaultMaxTurns: 25 },
+    });
+    state.token = "b";
+    policy.invalidateRuntimePolicy();
+    const next = deferred();
+    callServerTool.mockReturnValueOnce(next.promise);
+    const load = policy.loadRuntimePolicy();
+    save.resolve({});
+    await setImmediate();
+    expect(control("policySaveBtn").disabled).toBe(true);
+    expect(control("policyEffective").textContent).toBe("");
+    expect(callServerTool).toHaveBeenCalledTimes(4);
+    next.resolve(response);
+    await load;
+    expect(control("policySaveBtn").disabled).toBe(false);
+  });
+});
+
+describe("live snapshot projection into the board panes", () => {
+  it.each(["member", "main"])("updates manual controls in the open %s detail, without an extra read or leftover divider", surface => {
+    const { views, state, ctx, control, callServerTool } = mount();
+    state.surface = surface;
+    state.selectedNodeId = "ext:alice";
+    state.snapshot = views.readSnapshot({
+      nodes: [{ id: "ext:alice", kind: "external", label: "Alice", task_ids: ["t", "t2", "other"], can_message: true }],
+      tasks: ["t", "t2", "other"].map(id => ({ id, subject: id, owner: id === "other" ? "ext:bob" : "ext:alice" })),
+    });
+    callServerTool.mockResolvedValue({ structuredContent: {} });
+    const member = views.createMemberView(ctx, {}), drawer = views.createDrawerView(ctx, {});
+    const isMember = surface === "member";
+    const host = control(isMember ? "memberActions" : "drawerPanel");
+    const sync = isMember ? member.syncMemberWorktree : drawer.syncTaskWorktree;
+    if (isMember) member.renderMemberView(); else drawer.renderDrawer();
+    const before = host.text;
+    expect(before).not.toMatch(/冲突预检|主工作区|不删除分支/);
+    expect(host.querySelector(".worktree-actions")).toBeUndefined();
+    const composer = host.querySelector("textarea");
+    if (isMember) {
+      expect(composer).toBeDefined();
+      composer!.value = "未发送的补充说明";
+    }
+    const calls = callServerTool.mock.calls.length;
+    state.showManualWorktreeMerge = true;
+    sync();
+    expect(host.text).toContain("并行 Worktree 冲突预检");
+    expect(host.querySelectorAll(".worktree-actions")).toHaveLength(1);
+    if (isMember) {
+      const chooser = host.querySelector(".member-model-select")!;
+      expect(chooser.children.map(option => option.value)).toEqual(["t", "t2"]);
+      chooser.value = "t2";
+      chooser.fire("change");
+      expect(host.querySelector("textarea")).toBe(composer);
+    }
+    const bar = host.querySelector(".worktree-actions")!;
+    expect(bar.text).toContain("合入主工作区");
+    expect(callServerTool).toHaveBeenCalledTimes(calls);
+    bar.querySelector(".btn-ghost")!.fire("click");
+    expect(callServerTool).toHaveBeenLastCalledWith("team_ui_worktree_check", {
+      view_token: "a", member_id: "ext:alice", task_id: isMember ? "t2" : "t", strategy: "squash",
+    }, { timeout: 10_000 });
+    state.showManualWorktreeMerge = false;
+    sync();
+    expect(host.text).toBe(before);
+    expect(host.querySelector(".worktree-actions")).toBeUndefined();
+    expect(host.querySelector(".member-worktree")).toBeUndefined();
+    if (isMember) expect(host.querySelector("textarea")?.value).toBe("未发送的补充说明");
+    expect(callServerTool).toHaveBeenCalledTimes(calls + 1);
+  });
+
+  it.each([0, 75])("shows cache reads and hit rate only for nonzero reads while showing reported writes (%i)", read => {
+    const { views, state, ctx, control } = mount();
+    const cache = { cache_read_tokens: read, cache_write_tokens: 20 };
+    state.snapshot = views.readSnapshot({
+      board_id: "b", totals: { ...cache, cache_hit_rate: 0.625 },
+      nodes: [{ id: "n", kind: "native", label: "队友", usage: { input_tokens: 25, output_tokens: 30, ...cache } }],
+    });
+    expect(state.snapshot.nodes[0]?.usage?.cache_write_tokens).toBe(20);
+    views.createChromeView(ctx, {}).setStatsPopoverOpen(true);
+    views.createMemberView(ctx, {}).renderMemberView();
+    expect(control("memberBody").text).toContain(`总计 ${25 + 30 + read + 20} tok`);
+    expect(control("memberBody").text).toContain("25 · 45%");
+    expect(control("memberBody").text).toContain("30 · 55%");
+    for (const [panel, percent] of [["statsPopover", "62.5%"], ["memberBody", "75.0%"]] as const) {
+      const { text } = control(panel);
+      if (read) {
+        expect(text).toContain("缓存命中率");
+        expect(text).toContain(percent);
+        expect(text).toContain("缓存读取量");
+        expect(text).toContain("75 tok");
+      } else {
+        expect(text).not.toContain("缓存命中率");
+        expect(text).not.toContain("缓存读取量");
+        expect(text).not.toContain(percent);
+      }
+      expect(text).toContain("缓存写入量");
+      expect(text).toContain("20 tok");
+    }
+  });
+
+  it("does not fabricate cache writes when they are missing or zero", () => {
+    const cases = [
+      { read: 0, write: undefined, readsShown: false },
+      { read: 0, write: 0, readsShown: false },
+      { read: 75, write: undefined, readsShown: true },
+    ];
+    for (const { read, write, readsShown } of cases) {
+      const { views, state, ctx, control } = mount();
+      const cache = { cache_read_tokens: read, ...(write === undefined ? {} : { cache_write_tokens: write }) };
+      state.snapshot = views.readSnapshot({
+        board_id: "b", totals: { ...cache },
+        nodes: [{ id: "n", kind: "native", label: "队友", usage: { input_tokens: 25, output_tokens: 30, ...cache } }],
+      });
+      views.createChromeView(ctx, {}).setStatsPopoverOpen(true);
+      views.createMemberView(ctx, {}).renderMemberView();
+      expect(control("memberBody").text).toContain(`总计 ${25 + 30 + read} tok`);
+      for (const panel of ["statsPopover", "memberBody"] as const) {
+        const { text } = control(panel);
+        expect(text).not.toContain("缓存写入量");
+        if (readsShown) {
+          expect(text).toContain("缓存命中率");
+          expect(text).toContain("缓存读取量");
+        } else {
+          expect(text).not.toContain("缓存命中率");
+          expect(text).not.toContain("缓存读取量");
+        }
+      }
+    }
+  });
+
+  it("binds task-drawer recovery to the amount shown and rejects a stale click before repaint", async () => {
+    const { views, state, ctx, control, callServerTool } = mount();
+    state.surface = "main";
+    state.selectedNodeId = "ext:alice";
+    const created_at = "2026-01-01T00:00:00Z";
+    const update = (continue_turn_increment: number) => {
+      state.snapshot = views.readSnapshot({
+        board_id: "b", runtime_connected: true, continue_turn_increment: 9,
+        nodes: [{ id: "ext:alice", label: "Alice", kind: "external", state: "blocked", created_at,
+          can_continue: true, continue_turn_increment }],
+        tasks: [{ id: "t", subject: "Fixture task", owner: "ext:alice", status: "blocked", revision: 1 }],
+      });
+    };
+    update(3);
+    callServerTool.mockResolvedValue({ structuredContent: {} });
+    const member = views.createMemberView(ctx, { runPoll: vi.fn() });
+    const continueBlockedNode = vi.fn(member.continueBlockedNode);
+    const drawer = views.createDrawerView(ctx, { continueBlockedNode });
+    const button = () => control("drawerPanel").querySelectorAll(".btn-gold").find(c => c.dataset.focusKey === "continue")!;
+    const requests = () => callServerTool.mock.calls.filter(([tool]) => tool === "team_ui_member_action");
+    drawer.renderDrawer();
+    const stale = button();
+    expect(stale.textContent).toBe("恢复续跑（+3 轮）");
+    update(50);
+    stale.fire("click");
+    await setImmediate();
+    expect(continueBlockedNode).toHaveBeenLastCalledWith(expect.objectContaining({ id: "ext:alice" }), 3);
+    expect(requests()).toHaveLength(0);
+
+    drawer.renderDrawer();
+    const refreshed = button();
+    expect(refreshed.textContent).toBe("恢复续跑（+50 轮）");
+    refreshed.fire("click");
+    await setImmediate();
+    expect(continueBlockedNode).toHaveBeenLastCalledWith(expect.objectContaining({ id: "ext:alice" }), 50);
+    expect(requests()).toEqual([["team_ui_member_action", {
+      view_token: "a", member_id: "ext:alice", expected_created_at: Date.parse(created_at), action: "continue", extra_turns: 50,
+    }]]);
+  });
+
+  const rejectedContinue = { isError: true, structuredContent: { error: {
+    code: "TEAM_CONFLICT", message: "Synthetic control command in flight", details: { reason: "control-in-flight" },
+  } } };
+
+  function drawerContinueFixture() {
+    const { views, state, ctx, control, callServerTool, documentFocus } = mount();
+    state.surface = "main";
+    state.selectedNodeId = "ext:alice";
+    const member = views.createMemberView(ctx, { runPoll: vi.fn() });
+    const drawer = views.createDrawerView(ctx, { continueBlockedNode: member.continueBlockedNode });
+    const panel = control("drawerPanel");
+    const button = () => panel.querySelectorAll("[data-focus-key]").find(c => c.dataset.focusKey === "continue")!;
+    const update = (continue_turn_increment: number, revision: number) => {
+      state.snapshot = views.readSnapshot({
+        board_id: "b", runtime_connected: true,
+        nodes: [{ id: "ext:alice", label: "Alice", kind: "external", state: "blocked", created_at: "2026-01-01T00:00:00Z",
+          can_continue: true, continue_turn_increment }],
+        tasks: [{ id: "t", subject: "Fixture task", owner: "ext:alice", status: "blocked", revision }],
+      });
+      drawer.renderDrawer();
+    };
+    const requested = () => callServerTool.mock.calls.filter(([tool]) => tool === "team_ui_member_action")
+      .map(([, args]) => (args as { extra_turns: number }).extra_turns);
+    callServerTool.mockImplementation(async tool => tool === "team_ui_member_action" ? rejectedContinue : { structuredContent: {} });
+    return { ctx, documentFocus, button, update, requested };
+  }
+
+  function dispatchControl(button: Control, type: string, fields: Record<string, string | boolean | number>) {
+    const event = { target: button, ...fields, cancelable: true, defaultPrevented: false,
+      preventDefault() { this.defaultPrevented = true; } };
+    button.dispatch(type, event);
+    return event;
+  }
+
+  function defaultClick(button: Control, detail = 0) {
+    if (button.isConnected && !button.disabled) dispatchControl(button, "click", { detail });
+  }
+
+  function enter(button: Control, repeat = false, modelDefault = true) {
+    const keydown = dispatchControl(button, "keydown", { key: "Enter", code: "Enter", repeat });
+    if (modelDefault && !keydown.defaultPrevented) defaultClick(button);
+  }
+
+  it.each([50, 3])("ignores held Enter when the focused task-drawer button is rebuilt with +%i", async next => {
+    const { ctx, documentFocus, button, update, requested } = drawerContinueFixture();
+    update(3, 1);
+    const old = button();
+    expect(old.textContent).toBe("恢复续跑（+3 轮）");
+    old.focus();
+    expect(documentFocus.activeElement).toBe(old);
+    enter(old);
+    await setImmediate();
+    expect(requested()).toEqual([3]);
+    expect(ctx.showToast).toHaveBeenCalledWith(rejectedContinue.structuredContent.error.message, "error");
+
+    update(next, 2); // A task revision rebuilds the drawer and restores the focused control.
+    const current = button();
+    expect(current).not.toBe(old);
+    expect(old.isConnected).toBe(false);
+    expect(documentFocus.activeElement).toBe(current);
+    expect(current.textContent).toBe(`恢复续跑（+${next} 轮）`);
+
+    enter(current, true, false); // Dispatching only keydown must not generate a request.
+    await setImmediate();
+    expect(requested()).toEqual([3]);
+    for (let i = 0; i < 2; i++) {
+      // Only model the native click if the actual handler did not cancel its default.
+      enter(current, true);
+      await setImmediate();
+    }
+    expect(requested(), "holding Enter must not submit another request after focus is restored").toEqual([3]);
+
+    dispatchControl(current, "keyup", { key: "Enter", code: "Enter", repeat: false });
+    expect(requested()).toEqual([3]);
+    enter(current);
+    await setImmediate();
+    expect(requested()).toEqual([3, next]);
+  });
+
+  it.each(["Space", "pointer", "assistive click"])("still accepts one ordinary task-drawer activation by %s", async input => {
+    const { button, update, requested } = drawerContinueFixture();
+    update(50, 1);
+    const target = button();
+    target.focus();
+    if (input === "Space") {
+      const down = dispatchControl(target, "keydown", { key: " ", code: "Space", repeat: false });
+      expect(requested()).toEqual([]);
+      const up = dispatchControl(target, "keyup", { key: " ", code: "Space", repeat: false });
+      if (!down.defaultPrevented && !up.defaultPrevented) defaultClick(target);
+    } else if (input === "pointer") {
+      const pointer = { button: 0, pointerId: 1, isPrimary: true };
+      dispatchControl(target, "pointerdown", pointer);
+      dispatchControl(target, "pointerup", pointer);
+      defaultClick(target, 1);
+    } else {
+      defaultClick(target); // No preceding key or pointer event.
+    }
+    await setImmediate();
+    expect(requested()).toEqual([50]);
+  });
+
+  it("offers a text-only copy action for valid, deduplicated relative artifacts and omits empty sections", async () => {
+    const { views, state, ctx, control, copy } = mount();
+    const path = ".agent-team/artifacts/b/a & b.md";
+    const task = { id: "t", subject: "检查" };
+    state.surface = "main";
+    const project = (artifact_paths: string[]) => views.readSnapshot({ tasks: [{ ...task, artifact_paths }] });
+    state.snapshot = project([path, path, "../leak", "C:\\leak", "/leak", "r/../x", "x\ny", "x".repeat(241)]);
+    const drawer = views.createDrawerView(ctx, {});
+    const panel = control("drawerPanel");
+    drawer.renderDrawer();
+    expect(panel.text).toContain("关联产物");
+    const links = panel.querySelectorAll(".artifact-path");
+    expect(links.map(link => link.textContent)).toEqual([path]);
+    links[0]!.fire("click");
+    expect(copy).toHaveBeenCalledWith(path);
+    await setImmediate();
+    expect(ctx.showToast).toHaveBeenCalledWith("已复制产物路径。", "ok");
+    state.snapshot = project([]);
+    drawer.renderDrawer();
+    expect(panel.text).not.toContain("关联产物");
+    expect(project(Array.from({ length: 9 }, (_, i) => `${i}.md`)).tasks[0]?.artifact_paths).toHaveLength(8);
+  });
+
+  it.each(["success", "failure", "relay", "reconnected"])("does not overwrite the next composer draft after %s", async mode => {
+    const { views, state, ctx, control, callServerTool } = mount();
+    const relay = mode === "relay";
+    state.snapshot = views.readSnapshot({
+      nodes: [{ id: "n", kind: relay ? "native" : "external", label: "队友", can_message: true }],
+    });
+    const send = deferred();
+    callServerTool.mockReturnValueOnce(send.promise);
+    views.createMemberView(ctx, {}).renderMemberView();
+    const actions = control("memberActions");
+    const input = actions.querySelector("textarea")!;
+    input.value = "first";
+    input.fire("input");
+    actions.querySelector(relay ? ".btn-ghost" : ".btn-gold")!.fire("click");
+    expect(callServerTool).toHaveBeenCalledTimes(1);
+    input.value = "second";
+    input.fire("input");
+    if (mode === "reconnected") {
+      // Sidecar reuses the same token after returning to this board; versions can collide.
+      state.draftVersions = { n: 2 };
+    }
+    send.resolve({ isError: mode === "failure" || mode === "reconnected" });
+    // The browser bundle and the mock promises live in different VM realms.
+    await setImmediate();
+    if (mode === "reconnected") expect(ctx.showToast).not.toHaveBeenCalled();
+    else expect(ctx.showToast).toHaveBeenCalledWith(expect.any(String), mode === "failure" ? "error" : "ok");
+    expect(input.value).toBe("second");
+    expect((relay ? state.relayDrafts : state.drafts).n).toBe("second");
+  });
+});

@@ -1,0 +1,90 @@
+{
+  "mcpServers": {
+    "task-board": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/dist/mcp-server/index.js"
+      ],
+      "env": {
+        "AGENT_TEAM_PLUGIN_VERSION": "0.7.4",
+        "AGENT_TEAM_STATE_DIR": ".agent-team",
+        "AGENT_TEAM_MAX_TASKS": "256"
+      },
+      "timeoutSeconds": 180,
+      "tools": {
+        "team_task_create": {
+          "eager": true
+        },
+        "team_task_get": {
+          "eager": true
+        },
+        "team_task_list": {
+          "eager": true
+        },
+        "team_task_update": {
+          "eager": true
+        },
+        "team_external_list_models": {
+          "eager": false
+        },
+        "team_external_spawn": {
+          "eager": false
+        },
+        "team_external_message": {
+          "eager": false
+        },
+        "team_external_status": {
+          "eager": false
+        },
+        "team_external_kill": { "eager": false },
+        "team_external_wait": { "eager": false },
+        "team_plan_propose": { "eager": false },
+        "team_plan_get": { "eager": false },
+        "team_plan_decide": { "eager": false },
+        "team_approval_set_mode": { "eager": false },
+        "team_native_bind": { "eager": false },
+        "team_ui_open": { "eager": false },
+        "team_ui_bootstrap": { "eager": false },
+        "team_ui_select_board": { "eager": false },
+        "team_ui_approval_get": { "eager": false },
+        "team_ui_approval_save": { "eager": false },
+        "team_ui_get_snapshot": { "eager": false },
+        "team_ui_get_avatars": { "eager": false },
+        "team_ui_avatar_settings_get": { "eager": false },
+        "team_ui_avatar_pack_get": { "eager": false },
+        "team_ui_avatar_bindings_save": { "eager": false },
+        "team_ui_avatar_upload": { "eager": false },
+        "team_ui_avatar_portrait_get": { "eager": false },
+        "team_ui_avatar_pack_import_begin": { "eager": false },
+        "team_ui_avatar_pack_import_files": { "eager": false },
+        "team_ui_avatar_pack_import_commit": { "eager": false },
+        "team_ui_avatar_pack_import_abort": { "eager": false },
+        "team_ui_avatar_pack_delete": { "eager": false },
+        "team_ui_member_action": { "eager": false },
+        "team_ui_member_transcript": { "eager": false },
+        "team_ui_models_list": { "eager": false },
+        "team_ui_models_fetch": { "eager": false },
+        "team_ui_models_save": { "eager": false },
+        "team_ui_models_delete": { "eager": false },
+        "team_ui_models_test": { "eager": false },
+        "team_ui_web_config_get": { "eager": false },
+        "team_ui_web_config_save": { "eager": false },
+        "team_ui_web_config_delete": { "eager": false },
+        "team_ui_web_config_test": { "eager": false },
+        "team_ui_sidecar_enable": { "eager": false },
+        "team_ui_task_diff": { "eager": false },
+        "team_ui_task_reassign_retry": { "eager": false },
+        "team_ui_member_switch_model": { "eager": false },
+        "team_ui_board_archive": { "eager": false },
+        "team_ui_boards_cleanup": { "eager": false },
+        "team_ui_runtime_policy_get": { "eager": false },
+        "team_ui_runtime_policy_save": { "eager": false },
+        "team_ui_doctor": { "eager": false },
+        "team_ui_doctor_fix": { "eager": false },
+        "team_ui_worktree_check": { "eager": false },
+        "team_ui_worktree_merge": { "eager": false },
+        "team_ui_worktree_gc": { "eager": false }
+      }
+    }
+  }
+}

@@ -1,0 +1,47 @@
+{
+  "models": {
+    "gpt-5-codex": {
+      "protocol": "openai-responses",
+      "baseUrl": "https://api.openai.com/v1",
+      "modelId": "gpt-5.2-codex",
+      "apiKeyEnv": "OPENAI_API_KEY",
+      "reasoningEffort": "high",
+      "contextWindow": 200000,
+      "maxTokens": 8192,
+      "maxTurns": 30,
+      "allowedTools": ["read_file"]
+    },
+    "deepseek-v4": {
+      "protocol": "openai-completions",
+      "baseUrl": "https://api.deepseek.com/v1",
+      "modelId": "deepseek-chat",
+      "apiKeyEnv": "DEEPSEEK_API_KEY",
+      "maxTurns": 30,
+      "allowedTools": ["read_file"]
+    },
+    "anthropic-claude": {
+      "protocol": "anthropic-messages",
+      "baseUrl": "https://api.anthropic.com",
+      "modelId": "replace-with-your-claude-model-id",
+      "apiKeyEnv": "ANTHROPIC_API_KEY",
+      "maxTurns": 30,
+      "allowedTools": ["read_file"]
+    },
+    "gemini-ai-studio": {
+      "protocol": "google-generative-ai",
+      "baseUrl": "https://generativelanguage.googleapis.com",
+      "modelId": "gemini-2.5-pro",
+      "apiKeyEnv": "GEMINI_API_KEY",
+      "maxTurns": 25,
+      "allowedTools": ["read_file"]
+    },
+    "ollama-local": {
+      "protocol": "openai-completions",
+      "baseUrl": "http://127.0.0.1:11434/v1",
+      "modelId": "qwen2.5-coder:32b",
+      "apiKey": "ollama",
+      "maxTurns": 20,
+      "allowedTools": ["read_file"]
+    }
+  }
+}
