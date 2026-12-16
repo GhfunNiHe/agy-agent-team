@@ -8,3 +8,7 @@ artifacts/
 .tmp-*
 # Electron/Chromium 在 cwd 留下的空壳目录
 %SystemDrive%/
+
+# 仅忽略仓库根目录下的本地内部资料
+/docs/
+/SPEC.md

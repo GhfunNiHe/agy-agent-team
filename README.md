@@ -79,4 +79,4 @@ node scripts/smoke-avatar-panel.mjs        # 头像、活动状态、拓扑、�
 node scripts/smoke-reading.mjs             # 速览、全屏、Diff、排版和窄屏几何边界
 ```
 
-这些脚本不能替代宿主加载、真实模型和长时间唤醒实测。历史记录：[会话交接](docs/HANDOFF.md) · [v0.6.3 修复与验证](docs/v0.6.3-verification.md)。更多说明：[协作协议](skills/agent-team/SKILL.md) · [Hooks 与 CLI](skills/agent-team/references/hooks-and-cli.md) · [侧栏与头像](skills/agent-team/references/ui-and-avatars.md) · [v0.6.1 核实与验收](docs/v0.6.1-plan.md)。
+这些脚本不能替代宿主加载、真实模型和长时间唤醒实测。更多说明：[协作协议](skills/agent-team/SKILL.md) · [Hooks 与 CLI](skills/agent-team/references/hooks-and-cli.md) · [侧栏与头像](skills/agent-team/references/ui-and-avatars.md)。
