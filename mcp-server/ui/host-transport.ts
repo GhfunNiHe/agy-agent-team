@@ -1,4 +1,4 @@
-import { PostMessageTransport } from "@modelcontextprotocol/ext-apps";
+import { PostMessageTransport, type App } from "@modelcontextprotocol/ext-apps";
 import type { Transport, TransportSendOptions } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { JSONRPCMessage, RequestId } from "@modelcontextprotocol/sdk/types.js";
 
@@ -156,6 +156,23 @@ export interface SidecarHostBridge {
   sendHostPrompt(text: string): Promise<boolean>;
   /** Relative standalone member URL served by the Sidecar. */
   memberStandaloneUrl(boardId: string, memberId: string, workspaceRoot?: string): string;
+}
+
+export const HOST_MESSAGE_UNAVAILABLE = "当前视图不能向对话发送消息。请在对话中手动联系 Lead。";
+
+export function canSendHostMessage(app: Pick<App, "getHostCapabilities">, bridge: SidecarHostBridge | null): boolean {
+  // MCP Apps negotiates content modalities per connection. Context updates are
+  // not messages and must not be used as a fallback. Sidecar has its own bridge.
+  return Boolean(bridge || app?.getHostCapabilities?.()?.message?.text);
+}
+
+export async function deliverHostMessage(
+  app: Pick<App, "getHostCapabilities" | "sendMessage">, bridge: SidecarHostBridge | null, text: string,
+): Promise<boolean> {
+  if (bridge) return bridge.sendHostPrompt(text);
+  if (!canSendHostMessage(app, bridge)) return false;
+  const result = await app.sendMessage({ role: "user", content: [{ type: "text", text }] });
+  return result?.isError !== true;
 }
 
 /** Injectable seams for tests and for a Sidecar on another loopback port. */

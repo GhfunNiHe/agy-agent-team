@@ -1,11 +1,14 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { PLUGIN_VERSION } from '../src/ui/contract.js';
+import { PLUGIN_VERSION, UI_NAME } from '../src/ui/contract.js';
 
 const roles = {
   'team-worker': ['read_file', 'edit_file', 'write_file', 'run_command', 'send_message'],
   'team-reviewer': ['read_file', 'run_command', 'send_message'],
 } as const;
+
+/** A fixed model key, whether the YAML key is bare or quoted with either quote style. */
+const fixedModelKey = /^[ \t]*(?:model|"model"|'model')[ \t]*:/m;
 
 function fixture(path: string): string {
   return readFileSync(new URL(`../../${path}`, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
@@ -17,11 +20,30 @@ describe('Antigravity plugin configuration', () => {
     const header = /^---\n[\s\S]+?\n---\n/.exec(skill)?.[0];
     expect(header).toBeDefined();
     const body = skill.slice(header!.length);
-    expect(readFileSync(new URL('../../skills/agent-team/SKILL.md', import.meta.url)).byteLength).toBeLessThan(10_000);
+    const skillBytes = readFileSync(new URL('../../skills/agent-team/SKILL.md', import.meta.url));
+    expect(skillBytes.byteLength).toBeLessThan(10_000);
+    // Keep margin even if a Windows checkout converts every newline to CRLF.
+    expect(Buffer.byteLength(skill.replace(/\n/g, '\r\n'), 'utf8')).toBeLessThan(10_000);
     expect(body).toContain('artifact_paths');
     expect(body).toContain('## Plan-before-execution approval');
     expect(body).toContain('## Pixel avatar topology');
     expect(body).toContain('## Troubleshooting');
+    expect(body).toContain('unconfirmed_wakes');
+    expect(body).toMatch(/never sleep, busy-wait or poll/);
+    const waitLine = body.split('\n').find((line) => line.startsWith('- **Wait**:'));
+    expect(waitLine).toBeDefined();
+    expect(waitLine).toContain('For automatic wakeup, end your turn only when the server reports a healthy `team-wake` consumer, this board\'s Lead is bound, alerts/gaps (incl. `unconfirmed_wakes`) handled, and only waiting remains');
+    expect(waitLine).toContain('no host timers, alarms or scheduled checks as fallback; never sleep, busy-wait or poll');
+    expect(waitLine).toContain('Explicit user-requested scheduled tasks remain.');
+    expect(waitLine).toContain('Otherwise/degraded use `team_external_wait` (`any`/`all`, 120s default/170s max); handle alerts/gaps; may return immediately; no busy-poll.');
+    expect(waitLine).not.toContain('keep polling');
+    expect(waitLine).not.toContain('Never use host timers');
+    expect(body).toContain('requested or inherited model');
+    expect(body).toContain('Same-model construction and review stay separate');
+    expect(body).toContain('origin/variable pairs explicitly configured globally');
+    expect(body).toContain('workspace-relative file paths');
+    expect(body).toContain('installed CLI fallback entry');
+    expect(body).toContain('`team_plan_get` (read-only)');
     expect(fixture('skills/agent-team/references/ui-and-avatars.md').trim().length).toBeGreaterThan(0);
     expect(fixture('skills/agent-team/references/hooks-and-cli.md').trim().length).toBeGreaterThan(0);
   });
@@ -35,6 +57,18 @@ describe('Antigravity plugin configuration', () => {
     expect(frontmatter).toMatch(/^subagent: true$/m);
     expect(frontmatter).toMatch(/^mainAgent: false$/m);
     expect(frontmatter).toMatch(/^commandExecutionPolicy: sandbox$/m);
+  });
+
+  it.each(Object.keys(roles))('%s leaves model choice to host inheritance', (name) => {
+    const frontmatter = /^---\n([\s\S]+?)\n---(?:\n|$)/.exec(fixture(`agents/${name}.md`))?.[1];
+    expect(frontmatter).toBeDefined();
+    expect(frontmatter).not.toMatch(fixedModelKey);
+  });
+
+  it('recognizes plain, double-quoted and single-quoted frontmatter model keys', () => {
+    for (const line of ['model: flash', '"model": inherit', "'model': flash", '  "model": flash']) {
+      expect(line).toMatch(fixedModelKey);
+    }
   });
 
   it('assigns each audited call to one PreToolUse decision handler', () => {
@@ -76,6 +110,14 @@ describe('Antigravity plugin configuration', () => {
       .filter(entry => entry.isFile() && entry.name.startsWith('.tmp'))
       .map(entry => entry.name);
     expect(leftovers).toEqual([]);
+  });
+
+  it('keeps the Agent Team plugin identity and page title', () => {
+    const plugin = JSON.parse(fixture('plugin.json')) as Record<string, unknown>;
+    expect(plugin).toMatchObject({ name: 'agent-team', displayName: 'Agent Team', logo: 'assets/logo.png' });
+    const html = fixture('mcp-server/ui/task-board.html');
+    expect(/<title>([^<]*)<\/title>/i.exec(html)?.[1]?.trim()).toBe('Agent Team');
+    expect(UI_NAME).toBe('Agent Team');
   });
 
   it('keeps package.json, plugin.json, README.md, and PLUGIN_VERSION synchronized', () => {

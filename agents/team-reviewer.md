@@ -11,7 +11,6 @@ tools:
 inheritMcp: true
 subagent: true
 mainAgent: false
-model: flash
 commandExecutionPolicy: sandbox
 skills:
   - skills/agent-team

@@ -3,17 +3,21 @@ import { randomUUID } from 'node:crypto';
 import { cp, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { ListRootsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { ErrorCode, ListRootsRequestSchema, McpError, type CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { build } from 'esbuild';
 import { TaskBoard } from '../src/task-board.js';
 import { bindNativeMember } from '../src/activity.js';
 import { EXECUTION_SCHEMA, executionDirectory, writeExecutionSnapshot } from '../src/external/execution-registry.js';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { createToolContext } from '../src/tools/context.js';
+import { registerUiTools } from '../src/tools/ui-tools.js';
+import * as recovery from '../src/ui/board-recovery.js';
 
 const toolNames = ['team_task_create', 'team_task_get', 'team_task_list', 'team_task_update'] as const;
 const externalToolNames = ['team_external_kill', 'team_external_list_models', 'team_external_message', 'team_external_spawn', 'team_external_status', 'team_external_wait'] as const;
@@ -122,12 +126,14 @@ async function newSession(): Promise<{ session: string; workspace: string; separ
 
 async function connect(options: {
   cwd?: string; roots?: string[]; workspaceEnv?: string; stateDir?: string; home?: string;
-  env?: Record<string, string>; transportErrors?: unknown[]; uiHost?: boolean;
+  env?: Record<string, string>; transportErrors?: unknown[]; uiHost?: boolean | 'antigravity';
 } = {}) {
+  const agy = options.uiHost === 'antigravity';
+  const extension = agy ? 'com.google.antigravity/ui' : 'io.modelcontextprotocol/ui';
   const client = new Client({ name: 'agent-team-test', version: '1.0.0' }, {
     capabilities: {
       ...(options.roots ? { roots: {} } : {}),
-      ...(options.uiHost ? { extensions: { 'io.modelcontextprotocol/ui': {} } } : {}),
+      ...(options.uiHost ? { extensions: { [extension]: agy ? { entrypoints: ['aux_pane', 'global'] } : {} } } : {}),
     },
   });
   if (options.transportErrors) client.onerror = (error) => { options.transportErrors?.push(error); };
@@ -270,7 +276,7 @@ describe('Antigravity stdio MCP task board', () => {
   it('exposes all board, management and view tools and returns compact JSON', async () => {
     const { workspace } = await newSession();
     const client = await connect();
-    expect(client.getServerVersion()).toMatchObject({ name: 'agent-team-task-board', version: '0.7.4' });
+    expect(client.getServerVersion()).toMatchObject({ name: 'agent-team-task-board', version: '0.7.5' });
     const { tools } = await client.listTools();
     const config = JSON.parse(await readFile(new URL('../../mcp_config.json', import.meta.url), 'utf8'));
     expect(tools.map(({ name }) => name).sort()).toEqual(Object.keys(config.mcpServers['task-board'].tools).sort());
@@ -299,10 +305,15 @@ describe('Antigravity stdio MCP task board', () => {
     for (const name of ['team_ui_member_transcript', ...connectionTools, ...avatarTools] as const) {
       expect(tools.find((tool) => tool.name === name)?._meta).toMatchObject({ ui: { visibility: ['app'] } });
     }
-    expect(tools.find((tool) => tool.name === 'team_ui_open')?._meta).toMatchObject({
-      ui: { resourceUri: 'ui://task-board' },
-      'com.google.antigravity/ui': { entrypoints: [{ type: 'aux_pane' }] },
+    expect(tools.find((tool) => tool.name === 'team_ui_open')?._meta).toEqual({
+      ui: { resourceUri: 'ui://task-board', visibility: ['model'] },
+      'com.google.antigravity/ui': { entrypoints: [
+        { type: 'aux_pane', title: 'Agent Team' }, { type: 'global', title: 'Agent Team' },
+      ] },
     });
+    expect((await client.listResources()).resources).toEqual([
+      { uri: 'ui://task-board', name: 'Agent Team', mimeType: 'text/html;profile=mcp-app' },
+    ]);
     const board = { workspace_root: workspace };
     expect(await call(client, 'team_task_create', { ...board, ...task })).toEqual({
       error: false, body: expect.objectContaining({ id: 'task-1', revision: 1, description: task.description }),
@@ -849,6 +860,53 @@ describe('Antigravity stdio MCP task board', () => {
     expect(JSON.parse(await readFile(bindingFile, 'utf8'))).toEqual(bindings);
   }, 20_000);
 
+  it.each(['no roots capability', 'empty roots', 'missing root path', 'single root', 'many roots', 'configured root'] as const)(
+    'manual opening with %s does not create or remember a default board', async (mode) => {
+      const { workspace, separateWorkspace, session } = await newSession();
+      const roots = mode === 'empty roots' ? [] : mode === 'single root' ? [workspace]
+        : mode === 'many roots' ? [workspace, separateWorkspace]
+          : mode === 'missing root path' ? [join(session, 'absent')] : undefined;
+      const workspaceEnv = mode === 'configured root' ? separateWorkspace : undefined;
+      const client = await connect({ home: session, cwd: workspace, roots, workspaceEnv, uiHost: 'antigravity' });
+      const opened = await client.callTool({ name: 'team_ui_open', arguments: {} });
+      expect(opened.isError).not.toBe(true);
+      expect(opened.structuredContent).toEqual({ needs_selection: true });
+      expect(opened.content).toEqual([{ type: 'text', text: '{"needs_selection":true}' }]);
+      expect(opened._meta).toBeUndefined();
+      const menu = await client.callTool({ name: 'team_ui_bootstrap', arguments: {} });
+      expect(menu.structuredContent).toEqual({
+        boards: [], needs_selection: true,
+        ...(mode === 'many roots' ? { workspaces: [
+          { workspace_root: workspace, label: 'workspace' },
+          { workspace_root: separateWorkspace, label: 'other workspace' },
+        ] } : {}),
+      });
+      expect(menu._meta).toBeUndefined();
+      expect(await readdir(workspace)).toEqual([]);
+      expect(await readdir(separateWorkspace)).toEqual([]);
+      const config = join(session, '.gemini', 'config', 'agent-team');
+      for (const file of ['recent-boards.json', 'active-workspace.json']) {
+        await expect(readFile(join(config, file))).rejects.toMatchObject({ code: 'ENOENT' });
+      }
+    },
+  );
+
+  it('preserves explicit hosted defaults and the legacy no-host open snapshot', async () => {
+    const { workspace, separateWorkspace, session } = await newSession();
+    const cli = await connect({ cwd: workspace, home: session });
+    expect(await call(cli, 'team_ui_open', {})).toMatchObject({
+      error: false, body: { board_id: 'default', tasks: [], task_count: 0 },
+    });
+    expect(await readFile(journalPath(workspace), 'utf8')).toBe('');
+    const hosted = await connect({ roots: [separateWorkspace], home: session, uiHost: true });
+    for (const [args, boardId] of [[{ board_id: 'chosen' }, 'chosen'], [{ workspace_root: separateWorkspace }, 'default']] as const) {
+      const opened = await hosted.callTool({ name: 'team_ui_open', arguments: args });
+      expect(opened.structuredContent).toEqual({ board_id: boardId });
+      expect(opened._meta?.view_token).toEqual(expect.stringMatching(/^[A-Za-z0-9_-]{43}$/u));
+      expect(await readFile(journalPath(separateWorkspace, boardId), 'utf8')).toBe('');
+    }
+  });
+
   it('restores recent boards in a new view and switches only within approved roots', async () => {
     const { workspace, separateWorkspace, session } = await newSession();
     const client = await connect({ home: session, roots: [workspace], uiHost: true });
@@ -862,7 +920,22 @@ describe('Antigravity stdio MCP task board', () => {
     const opened = await client.callTool({ name: 'team_ui_open', arguments: first });
     expect(opened.structuredContent).toEqual({ board_id: 'first' });
     const reopened = await connect({ home: session, roots: [workspace], uiHost: true });
-    const bootstrap = await reopened.callTool({ name: 'team_ui_bootstrap', arguments: {} });
+    const config = join(session, '.gemini', 'config', 'agent-team');
+    const preferences = ['recent-boards.json', 'active-workspace.json'].map(file => join(config, file));
+    const before = await Promise.all(preferences.map(file => readFile(file)));
+    const views = await Promise.all([0, 1].map(() => reopened.callTool({ name: 'team_ui_open', arguments: {} })));
+    for (const view of views) {
+      expect(view.isError).not.toBe(true);
+      expect(view.structuredContent).toEqual({ board_id: 'first' });
+      expect(view.content).toEqual([{ type: 'text', text: '{"board_id":"first"}' }]);
+      expect(view._meta).toEqual({ view_token: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/u) });
+    }
+    const [token, otherToken] = views.map(view => view._meta?.view_token);
+    expect(token).not.toBe(otherToken);
+    expect(token).not.toBe(opened._meta?.view_token);
+    expect(await call(reopened, 'team_ui_get_snapshot', { view_token: opened._meta?.view_token }))
+      .toMatchObject({ error: true, body: { error: { code: 'TEAM_UI_VIEW_EXPIRED' } } });
+    const bootstrap = await reopened.callTool({ name: 'team_ui_bootstrap', arguments: { view_token: token } });
     expect(bootstrap.isError).not.toBe(true);
     expect(bootstrap.structuredContent).toMatchObject({
       ...first, boards: expect.arrayContaining([{ ...first, task_count: 1, updated_at: expect.any(String) },
@@ -870,22 +943,27 @@ describe('Antigravity stdio MCP task board', () => {
     });
     expect(bootstrap.structuredContent).toHaveProperty("boards.length", 2);
     expect(JSON.stringify(bootstrap.content)).not.toContain(workspace);
-    const token = bootstrap._meta?.view_token;
-    expect(token).toEqual(expect.any(String));
-    expect(token).not.toBe(opened._meta?.view_token);
-    expect(await call(reopened, 'team_ui_select_board', { workspace_root: separateWorkspace, board_id: 'outside' }))
-      .toMatchObject({ error: true, body: { error: { code: 'TEAM_UNAUTHORIZED' } } });
+    expect(bootstrap._meta?.view_token).toBe(token);
+    // Restoring and binding do not rewrite the recent/active project or a default journal.
+    expect(await Promise.all(preferences.map(file => readFile(file)))).toEqual(before);
+    await expect(readFile(journalPath(workspace))).rejects.toMatchObject({ code: 'ENOENT' });
+    for (const auth of [{}, { view_token: token }]) {
+      expect(await call(reopened, 'team_ui_select_board', { workspace_root: separateWorkspace, board_id: 'outside', ...auth }))
+        .toMatchObject({ error: true, body: { error: { code: 'TEAM_UNAUTHORIZED' } } });
+    }
     const selected = await reopened.callTool({ name: 'team_ui_select_board', arguments: { ...second, view_token: token } });
     expect(selected.isError).not.toBe(true);
     expect(selected.structuredContent).toMatchObject(second);
     const selectedToken = selected._meta?.view_token;
     expect(selectedToken).toEqual(expect.any(String));
     expect(selectedToken).not.toBe(token);
+    const stillFirst = await reopened.callTool({ name: 'team_ui_get_snapshot', arguments: { view_token: otherToken } });
+    expect(stillFirst.structuredContent).toMatchObject({ board_id: 'first' });
     const settings = await reopened.callTool({ name: 'team_ui_approval_save', arguments: { view_token: selectedToken, scope: 'workspace', mode: 'auto' } });
     expect(settings.structuredContent).toMatchObject({ mode: 'auto', source: 'workspace', workspace_mode: 'auto', global_mode: null });
     const cli = await connect({ home: session });
     expect(await call(cli, 'team_ui_bootstrap', {})).toMatchObject({ error: true, body: { error: { code: 'TEAM_UNAUTHORIZED' } } });
-    const recent = JSON.parse(await readFile(join(session, '.gemini', 'config', 'agent-team', 'recent-boards.json'), 'utf8'));
+    const recent = JSON.parse(await readFile(join(config, 'recent-boards.json'), 'utf8'));
     expect(recent.boards[0]).toMatchObject(second);
   });
 
@@ -935,16 +1013,32 @@ describe('Antigravity stdio MCP task board', () => {
     // A host without roots may start the MCP server in a generic, empty directory.
     const genericCwd = join(session, "other workspace");
     const fresh = await connect({ home: session, cwd: genericCwd, uiHost: true });
+    const manual = await fresh.callTool({ name: 'team_ui_open', arguments: {} });
+    expect(manual.structuredContent).toEqual({ board_id: board.board_id });
     const restored = await fresh.callTool({ name: 'team_ui_bootstrap', arguments: {} });
     expect(restored.structuredContent).toMatchObject({
       ...board, boards: [{ ...board, task_count: 0, updated_at: expect.any(String) }],
     });
     expect(restored._meta?.view_token).toEqual(expect.any(String));
+    expect(restored._meta?.view_token).not.toBe(manual._meta?.view_token);
 
     const scoped = await connect({ home: session, roots: [genericCwd], uiHost: true });
-    const selection = await scoped.callTool({ name: 'team_ui_bootstrap', arguments: {} });
-    expect(selection.structuredContent).toEqual({ boards: [], needs_selection: true });
+    const selection = await scoped.callTool({ name: 'team_ui_open', arguments: {} });
+    expect(selection.structuredContent).toEqual({ needs_selection: true });
     expect(selection._meta).toBeUndefined();
+    expect(await readdir(genericCwd)).toEqual([]);
+
+    // When the only history is archived, a manual reopen still does not create
+    // a replacement. The existing opt-in bootstrap can recover the archived board.
+    expect(await call(client, 'team_ui_board_archive', { view_token: opened._meta?.view_token, archived: true }))
+      .toMatchObject({ error: false, body: { archived: true } });
+    const noActive = await fresh.callTool({ name: 'team_ui_open', arguments: {} });
+    expect(noActive.structuredContent).toEqual({ needs_selection: true });
+    expect(noActive._meta).toBeUndefined();
+    const history = await fresh.callTool({ name: 'team_ui_bootstrap', arguments: { include_archived: true } });
+    expect(history.structuredContent).toMatchObject({ ...board, boards: [{ ...board, archived: true }] });
+    expect(history._meta?.view_token).toEqual(expect.stringMatching(/^[A-Za-z0-9_-]{43}$/u));
+    expect(await readdir(join(workspace, '.agent-team'))).toEqual([board.board_id]);
   });
 
   it('enforces strict per-project isolation, auto-unarchives reused boards, and signals workspace switch in a rootless host', async () => {
@@ -1065,8 +1159,9 @@ describe('Antigravity stdio MCP task board', () => {
     expect(switched._meta?.view_token).toEqual(expect.any(String));
 
     // The remembered project wins on the next bootstrap without an explicit switch.
-    const remembered = await client.callTool({ name: 'team_ui_bootstrap', arguments: {} });
-    expect(remembered.isError).not.toBe(true);
+    const manual = await client.callTool({ name: 'team_ui_open', arguments: {} });
+    expect(manual.structuredContent).toEqual({ board_id: second.board_id });
+    const remembered = await client.callTool({ name: 'team_ui_bootstrap', arguments: { view_token: manual._meta?.view_token } });
     expect(remembered.structuredContent).toMatchObject({ ...second, active_workspace_root: second.workspace_root });
 
     const switchedBack = await client.callTool({ name: 'team_ui_bootstrap', arguments: { switch_workspace_root: first.workspace_root } });
@@ -1687,4 +1782,227 @@ describe('--board sandboxed command', () => {
       caller: 'worker-1', caller_role: 'member', owner: 'worker-2',
     })).toMatchObject({ error: true, body: { error: expect.objectContaining({ code: 'TEAM_UNAUTHORIZED' }) } });
   }, 60_000);
+});
+
+describe('UI workspace root query recovery', () => {
+  const app = { extensions: { 'com.google.antigravity/ui': { entrypoints: ['aux_pane', 'global'] } } };
+  const retry = { needs_selection: true };
+  const retryText = [{ type: 'text', text: JSON.stringify(retry) }];
+  let dispose: (() => Promise<void>) | undefined;
+  afterEach(async () => {
+    await dispose?.();
+    dispose = undefined;
+  });
+
+  async function fixture() {
+    const { session: home, workspace, separateWorkspace } = await newSession();
+    const server = new Server({ name: 'roots-fixture', version: '1.0.0' });
+    const capabilities = vi.spyOn(server, 'getClientCapabilities').mockReturnValue({ ...app, roots: {} });
+    const listRoots = vi.spyOn(server, 'listRoots');
+    const advertise = (...paths: string[]) => listRoots.mockResolvedValue({
+      roots: paths.map(path => ({ uri: pathToFileURL(path).href })),
+    });
+    const context = createToolContext(server, false);
+    const cwd = vi.spyOn(process, 'cwd').mockReturnValue(workspace);
+    dispose = async () => {
+      try { await context.closeBoards(); }
+      finally { cwd.mockRestore(); vi.unstubAllEnvs(); }
+    };
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('USERPROFILE', home);
+    vi.stubEnv('AGENT_TEAM_WORKSPACE_ROOT', undefined);
+    expect(homedir()).toBe(home);
+
+    const signal = new AbortController().signal;
+    async function seed(workspace_root: string, board_id: string) {
+      const board = await context.boardFor({ workspace_root, board_id }, signal);
+      await board.initializeForOpen();
+      return { workspace_root: board.workspaceRoot, board_id: board.boardId };
+    }
+    const a = await seed(workspace, 'a-current');
+    const b = await seed(separateWorkspace, 'b-history');
+    const config = join(home, '.gemini', 'config', 'agent-team');
+    await mkdir(config, { recursive: true });
+    await writeFile(join(config, 'active-workspace.json'), JSON.stringify({
+      workspace_root: b.workspace_root, updated_at: new Date().toISOString(),
+    }));
+    advertise(a.workspace_root);
+    const { dispatchUiTool } = registerUiTools(context);
+    const run = (name: ToolName, args: Record<string, unknown> = {}, requestSignal = signal) =>
+      dispatchUiTool(name, args, requestSignal);
+    return { a, b, advertise, capabilities, listRoots, run };
+  }
+
+  function view(result: CallToolResult, boardId: string): string {
+    expect(result.isError).not.toBe(true);
+    expect(result.structuredContent).toMatchObject({ board_id: boardId });
+    const token = result._meta?.view_token;
+    if (typeof token !== 'string') throw new Error('Missing view token.');
+    expect(token).toMatch(/^[A-Za-z0-9_-]{43}$/u);
+    return token;
+  }
+
+  it.each([
+    ['rejects', ErrorCode.InvalidRequest],
+    ['times out (simulated SDK timeout)', ErrorCode.RequestTimeout],
+  ] as const)('does not restore history when roots/list %s', async (reason, code) => {
+    const { a, b, advertise, listRoots, run } = await fixture();
+    const first = view(await run('team_ui_open'), a.board_id);
+    const second = view(await run('team_ui_bootstrap'), a.board_id);
+    expect(first).not.toBe(second);
+
+    listRoots.mockRejectedValue(new McpError(code, `Fixture roots/list ${reason}`));
+    const [open, bootstrap] = await Promise.all([run('team_ui_open'), run('team_ui_bootstrap')]);
+    expect.soft(open, 'empty open must not issue a history token').toEqual({ content: retryText, structuredContent: retry });
+    expect.soft(bootstrap, 'unbound bootstrap must not surface history').toEqual({
+      content: retryText, structuredContent: { ...retry, boards: [] },
+    });
+    // An explicit workspace is still an intentional open, not a discovery grant.
+    view(await run('team_ui_open', b), b.board_id);
+    await expect(run('team_ui_open', { board_id: a.board_id })).rejects.toMatchObject({
+      code: 'TEAM_INVALID_ARGUMENT', message: 'Could not query MCP workspace roots. Retry or pass workspace_root explicitly.',
+    });
+    const snapshot = await run('team_ui_get_snapshot', { view_token: first });
+    expect(snapshot.structuredContent).toMatchObject({ board_id: a.board_id });
+    expect(snapshot.structuredContent).not.toHaveProperty('workspace_changed');
+
+    advertise(a.workspace_root);
+    expect(view(await run('team_ui_open'), a.board_id)).not.toBe(first);
+    const restored = await run('team_ui_bootstrap');
+    expect(restored.structuredContent).toMatchObject({ ...a, boards: [expect.objectContaining(a)] });
+    expect(view(restored, a.board_id)).not.toBe(second);
+    for (const view_token of [first, second]) {
+      const refreshed = await run('team_ui_bootstrap', { view_token });
+      expect(refreshed.structuredContent).toMatchObject({ ...a, boards: [expect.objectContaining(a)] });
+      expect(view(refreshed, a.board_id)).toBe(view_token);
+    }
+  });
+
+  it('does not rediscover or grant a previously approved B view on root failure or recovery to A only', async () => {
+    const { a, b, advertise, listRoots, run } = await fixture();
+    advertise(a.workspace_root, b.workspace_root);
+    const first = view(await run('team_ui_select_board', a), a.board_id);
+    const old = view(await run('team_ui_bootstrap', { view_token: first, switch_workspace_root: b.workspace_root }), b.board_id);
+    expect(old).not.toBe(first);
+
+    for (const stage of ['query failure', 'A only after recovery'] as const) {
+      if (stage === 'query failure') listRoots.mockRejectedValue(new McpError(ErrorCode.InvalidRequest, 'Fixture rejected roots/list'));
+      else advertise(a.workspace_root);
+      const rebound = await run('team_ui_bootstrap', { view_token: old });
+      expect.soft(rebound, stage).toEqual({
+        content: retryText,
+        structuredContent: { ...retry, boards: stage === 'query failure' ? [] : [expect.objectContaining(a)] },
+      });
+      const navigation = await Promise.allSettled([
+        run('team_ui_select_board', { ...b, view_token: old }),
+        run('team_ui_bootstrap', { view_token: old, switch_workspace_root: b.workspace_root }),
+      ]);
+      expect.soft(navigation, stage).toEqual(['board', 'workspace'].map(target => ({
+        status: 'rejected',
+        reason: expect.objectContaining({ code: 'TEAM_UNAUTHORIZED', message: `This ${target} is unavailable in the current app.` }),
+      })));
+    }
+    const refreshed = await run('team_ui_bootstrap', { view_token: first });
+    expect(refreshed.structuredContent).toMatchObject({ ...a, boards: [expect.objectContaining(a)] });
+    expect(view(refreshed, a.board_id)).toBe(first);
+
+    listRoots.mockClear();
+    const switched = await run('team_ui_bootstrap', { view_token: old, switch_workspace_root: a.workspace_root });
+    expect(switched.structuredContent).toMatchObject({ ...a, active_workspace_root: a.workspace_root });
+    expect(view(switched, a.board_id)).not.toBe(old);
+    expect(listRoots).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['unusable file URI', 'missing directory'] as const)(
+    'does not widen discovery for a nonempty reply with an %s', async (mode) => {
+      const { a, b, advertise, listRoots, run } = await fixture();
+      advertise(a.workspace_root, b.workspace_root);
+      const view_token = view(await run('team_ui_select_board', b), b.board_id);
+      const uri = mode === 'unusable file URI' ? 'file:///invalid%2Froot'
+        : pathToFileURL(join(a.workspace_root, 'absent')).href;
+      listRoots.mockResolvedValue({ roots: [{ uri }] });
+      expect(await run('team_ui_open')).toEqual({ content: retryText, structuredContent: retry });
+      expect(await run('team_ui_bootstrap', { view_token })).toEqual({
+        content: retryText, structuredContent: { ...retry, boards: [] },
+      });
+    },
+  );
+
+  it('preserves cancellation during an in-flight roots/list request', async () => {
+    const { listRoots, run } = await fixture();
+    const abort = new AbortController();
+    listRoots.mockImplementationOnce(async () => {
+      abort.abort();
+      throw new McpError(ErrorCode.RequestTimeout, 'Fixture aborted roots/list');
+    });
+    await expect(run('team_ui_open', {}, abort.signal)).rejects.toMatchObject({
+      code: 'TEAM_INVALID_ARGUMENT', message: 'The request was cancelled.',
+    });
+    expect(listRoots).toHaveBeenCalledWith(undefined, expect.objectContaining({ signal: abort.signal }));
+  });
+
+  it.each([['no roots capability', false], ['successful empty roots', true]] as const)(
+    'still restores the remembered project with %s', async (_mode, supportsRoots) => {
+      const { b, advertise, capabilities, listRoots, run } = await fixture();
+      advertise();
+      if (!supportsRoots) capabilities.mockReturnValue(app);
+      const token = view(await run('team_ui_open'), b.board_id);
+      const restored = await run('team_ui_bootstrap');
+      expect(restored.structuredContent).toMatchObject({ ...b, boards: [expect.objectContaining(b)] });
+      expect(view(restored, b.board_id)).not.toBe(token);
+      expect(listRoots).toHaveBeenCalledTimes(supportsRoots ? 2 : 0);
+    },
+  );
+});
+
+describe('UI view token lifecycle', () => {
+  it('slides expiry on touch and LRU-evicts the oldest untouched view past 32', async () => {
+    const { session: home, workspace } = await newSession();
+    const remember = vi.spyOn(recovery, 'rememberBoard').mockResolvedValue(undefined);
+    try {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date(Date.UTC(2026, 0, 1)));
+      vi.stubEnv('HOME', home);
+      vi.stubEnv('USERPROFILE', home);
+      expect(homedir()).toBe(home);
+      const signal = new AbortController().signal;
+      const board = { boardId: 'view-lifecycle', workspaceRoot: workspace, initializeForOpen: async () => undefined };
+      const { dispatchUiTool } = registerUiTools({
+        server: { getClientCapabilities: () => ({ extensions: { 'io.modelcontextprotocol/ui': {} } }) },
+        boardFor: async () => board,
+        assertActive: (s: AbortSignal) => s.throwIfAborted(),
+        providerEnv: {},
+      } as unknown as Parameters<typeof registerUiTools>[0]);
+      const open = async () => {
+        const result = await dispatchUiTool('team_ui_open', { workspace_root: workspace, board_id: board.boardId }, signal);
+        const token = result._meta?.view_token;
+        if (typeof token !== 'string') throw new Error('Missing view token.');
+        return token;
+      };
+      const touch = (view_token: string) => dispatchUiTool('team_ui_runtime_policy_get', { view_token, scope: 'workspace' }, signal);
+      const advance = (minutes: number) => vi.setSystemTime(new Date(Date.now() + minutes * 60_000));
+
+      const first = await open();
+      const second = await open();
+      for (let index = 2; index < 32; index++) await open();
+      // Touching the oldest view moves it to MRU, so the 33rd open evicts untouched `second`.
+      await expect(touch(first)).resolves.toBeDefined();
+      const overflow = await open();
+      await expect(touch(second)).rejects.toMatchObject({ code: 'TEAM_UI_VIEW_EXPIRED' });
+      await expect(touch(first)).resolves.toBeDefined();
+      await expect(touch(overflow)).resolves.toBeDefined();
+
+      // Still valid 58 minutes after creation because each touch slides the 30-minute expiry.
+      advance(29);
+      await expect(touch(first)).resolves.toBeDefined();
+      advance(29);
+      await expect(touch(first)).resolves.toBeDefined();
+      advance(30); // Exactly 30 minutes after the last touch.
+      await expect(touch(first)).rejects.toMatchObject({ code: 'TEAM_UI_VIEW_EXPIRED' });
+    } finally {
+      remember.mockRestore();
+      vi.unstubAllEnvs();
+      vi.useRealTimers();
+    }
+  });
 });

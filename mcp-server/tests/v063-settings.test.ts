@@ -20,6 +20,7 @@ interface PureModules {
     stow(key: string | null, fields: DraftFields): boolean;
     restore(key: string | null, fields: DraftFields): boolean;
     size(): number;
+    keys(): string[];
   };
   boardDraftKey: (workspaceRoot?: string | null, boardId?: string | null) => string | null;
   captureDrafts: (fields: DraftFields) => DraftFields | null;
@@ -115,6 +116,7 @@ class Control {
   get offsetParent(): null { return null; }
   get clientWidth(): number { return 0; }
   get scrollHeight(): number { return 0; }
+  get childElementCount(): number { return this.children.filter(child => child instanceof Control).length; }
   setAttribute(key: string, value: string) { this.attributes.set(key, value); }
   getAttribute(key: string) { return this.attributes.get(key) ?? null; }
   removeAttribute(key: string) { this.attributes.delete(key); }
@@ -227,7 +229,7 @@ beforeAll(async () => {
   const { outputFiles } = await build({
     stdin: {
       resolveDir: resolve(import.meta.dirname, "../ui"),
-      contents: ["snapshot-reader", "runtime-policy-view", "settings-view", "member-view", "avatar-settings", "appearance-view", "draft-stash", "surface-style-sync"]
+      contents: ["snapshot-reader", "runtime-policy-view", "settings-view", "member-view", "avatar-settings", "appearance-view", "draft-stash", "surface-style-sync", "chrome-view"]
         .map(name => `export * from "./${name}.ts";`).join("\n"),
     },
     platform: "browser", target: "es2022", bundle: true, globalName: "SettingsViews", format: "iife", write: false,
@@ -592,9 +594,14 @@ describe("E2-9 runtime policy draft isolation, save lock and live numeric hints"
 
 type SettingsViews = {
   createSettingsView: (ctx: unknown, actions: unknown) => { updateSettingsPanels(): void };
+  createChromeView: (ctx: unknown, actions: unknown) => {
+    updateHeader(): void;
+    setBoardMenu(open: boolean): void;
+    setWorkspaceMenu(open: boolean): void;
+  };
   readSnapshot(data: unknown): { nodes: Array<Record<string, unknown>>; tasks: Array<Record<string, unknown>>; continue_turn_increment?: number };
   createRuntimePolicyView: (ctx: unknown, actions: unknown) => { loadRuntimePolicy(): Promise<void>; invalidateRuntimePolicy(): void; hasPolicyDraft(): boolean };
-  createMemberView: (ctx: unknown, actions: unknown) => { renderMemberView(force?: boolean): void };
+  createMemberView: (ctx: unknown, actions: unknown) => { renderMemberView(force?: boolean): void; syncComposerDraft(): void };
   createAvatarSettingsPanel: (options: unknown) => { setContext(context: unknown): void; dispose(): void; isBusy(): boolean };
   createAppearanceView: (ctx: unknown) => { calibrateSurfaceStyle(): Promise<void>; disposeAppearance(): void };
 };
@@ -602,13 +609,14 @@ type SettingsViews = {
 function mount() {
   const doc = createFakeDocument();
   const copy = vi.fn(async (_path: string) => {});
+  const setWindowTimeout = vi.fn(() => 0);
   const context = {
     document: doc,
     HTMLElement: Control,
     Element: Control,
     HTMLDialogElement: Control,
     window: {
-      setTimeout: () => 0, clearTimeout() {}, addEventListener() {}, removeEventListener() {},
+      setTimeout: setWindowTimeout, clearTimeout() {}, addEventListener() {}, removeEventListener() {},
       localStorage: undefined,
     },
     navigator: { clipboard: { writeText: copy } },
@@ -654,9 +662,9 @@ function mount() {
     state, elements, callServerTool, avatarFor: () => undefined, showToast: vi.fn(),
     findNode: (id: string) => (state.snapshot as { nodes: Array<Record<string, unknown>> }).nodes.find(node => node.id === id),
     findTask: (id: string) => (state.snapshot as { tasks: Array<Record<string, unknown>> }).tasks.find(task => task.id === id) ?? null,
-    app: { sendMessage: callServerTool },
+    app: { sendMessage: callServerTool, getHostCapabilities: () => ({ message: { text: {} } }) },
   };
-  return { ctx, state, views, control, doc, copy, callServerTool };
+  return { ctx, state, views, control, doc, copy, callServerTool, setWindowTimeout };
 }
 
 describe("E2-7 settings action lifetime", () => {
@@ -858,7 +866,7 @@ async function noop(): Promise<void> {}
 
 describe("board installs stash and restore unsent drafts per board", () => {
   function installFixture() {
-    const { views } = mount();
+    const { views, ctx } = mount();
     const stash = new views.DraftStash();
     const hasSettingsDraft = vi.fn(() => false);
     const state = {
@@ -872,13 +880,13 @@ describe("board installs stash and restore unsent drafts per board", () => {
       standaloneMember: null, availableModelAliases: [] as string[],
     };
     const context: Record<string, unknown> = {
+      ...views, elements: ctx.elements, setBoardMenu: vi.fn(), setWorkspaceMenu: vi.fn(),
       state, draftStash: stash, boardDraftKey: views.boardDraftKey,
       hasUnsavedSettingsDraft: hasSettingsDraft, hasUnsentDraft: views.hasUnsentDraft,
       readRecord: (value: unknown) => value && typeof value === "object" ? value as Record<string, unknown> : null,
       payloadOf: (value: unknown) => (value as { structuredContent?: unknown } | null)?.structuredContent ?? value,
       readOpenResult: (value: unknown) => value,
       readToken: (value: unknown) => typeof value === "string" ? value : null,
-      readString: (value: unknown) => typeof value === "string" ? value : undefined,
       readBoards: (value: unknown) => value,
       runPoll: noop, ensureModelAliases: noop, startLiveSync: vi.fn(), stopLiveSync: vi.fn(),
       renderStatus: vi.fn(), updateHeader: vi.fn(), updateSettingsPanels: vi.fn(),
@@ -889,7 +897,7 @@ describe("board installs stash and restore unsent drafts per board", () => {
       renderTopology: vi.fn(), renderBoard: vi.fn(), renderActivity: vi.fn(),
       showNeedsSelection: vi.fn(), showToast: vi.fn(),
     };
-    const code = mainFunctionSource(["installBoardResult", "clearSessionState", "hasUnsavedDraft"])
+    const code = mainFunctionSource(["installBoardResult", "updateBoardDirectory", "clearSessionState", "hasUnsavedDraft"])
       + "\n({ installBoardResult, clearSessionState, hasUnsavedDraft });";
     const api = new Script(transformSync(code, { loader: "ts" }).code).runInNewContext(context) as {
       installBoardResult(result: unknown): boolean;
@@ -1139,7 +1147,7 @@ describe("avatar pack switch reports a committed global step and retries only th
   });
 });describe("auto-follow respects every unsent composer draft", () => {
   function autoFollowFixture() {
-    const { views } = mount();
+    const { views, ctx } = mount();
     const board = { board_id: "other", workspace_root: "/w", active_task_count: 1, task_count: 1 };
     const state: Record<string, unknown> = {
       token: "tokA", boardId: "A", workspaceRoot: "/w", boards: [], snapshot: null,
@@ -1151,10 +1159,12 @@ describe("avatar pack switch reports a committed global step and retries only th
     const installBoardResult = vi.fn(() => true);
     const tool = vi.fn(async (name: string) => name === "team_ui_bootstrap" ? { boards: [board] } : selection.promise);
     const hasSettingsDraft = vi.fn(() => false);
-    const code = mainFunctionSource(["refreshBoardsForAutoFollow", "selectBoard", "finishBoardSelection", "hasUnsavedDraft"])
+    const code = mainFunctionSource(["refreshBoardsForAutoFollow", "beginBoardBootstrap", "bootstrapReply", "updateBoardDirectory",
+      "selectBoard", "finishBoardSelection", "hasUnsavedDraft"])
       + "\nrefreshBoardsForAutoFollow;";
     const refresh = new Script(transformSync(code, { loader: "ts" }).code).runInNewContext({
-      state, workspaceGeneration: 0, navigationVersion: 0, callServerTool: tool, installBoardResult,
+      ...views, elements: ctx.elements, setBoardMenu: vi.fn(), setWorkspaceMenu: vi.fn(),
+      state, workspaceGeneration: 0, navigationVersion: 0, directoryVersion: 0, callServerTool: tool, installBoardResult,
       bootstrapArgs: () => ({}), payloadOf: (value: unknown) => value, readBoards: (value: unknown) => value,
       pickAutoFollowCandidate: () => board, hasCurrentRunningMembers: () => false, isRunningNode: () => false,
       connectionShown: () => false, updateHeader: vi.fn(), updateSettingsPanels: vi.fn(), updateAvatarSettings: vi.fn(),
@@ -1195,9 +1205,9 @@ describe("P1-08 a sent or cleared last draft never resurrects after a board roun
   const BOB = { id: "ext:bob", kind: "external", label: "Bob", state: "working", can_message: true };
   const LEAD = { id: "lead", kind: "lead", label: "Lead", state: "working" };
 
-  function draftFixture() {
+  function draftFixture({ useRealReaders = false } = {}) {
     const base = mount();
-    const { views, ctx, control, callServerTool } = base;
+    const { views, ctx, control, callServerTool, doc, setWindowTimeout } = base;
     const state: Record<string, unknown> & {
       drafts: Record<string, string>;
       relayDrafts: Record<string, string>;
@@ -1218,17 +1228,31 @@ describe("P1-08 a sent or cleared last draft never resurrects after a board roun
     const member = views.createMemberView(ctx, {
       runPoll: vi.fn(async () => {}), setSurface: vi.fn(), selectTask: vi.fn(), setReadingExpanded: vi.fn(),
     });
+    const startLiveSync = vi.fn();
+    const runPoll = vi.fn(async () => {});
+    const chrome = useRealReaders ? views.createChromeView(ctx, { connectionLocked: () => false }) : undefined;
+    const updateHeader = vi.fn(() => chrome?.updateHeader());
+    const updateSettingsPanels = vi.fn();
     const context: Record<string, unknown> = {
+      ...views,
       state, draftStash: stash, boardDraftKey: views.boardDraftKey, hasUnsentDraft: views.hasUnsentDraft,
       hasUnsavedSettingsDraft: hasSettingsDraft,
-      readRecord: (value: unknown) => value && typeof value === "object" ? value as Record<string, unknown> : null,
-      payloadOf: (value: unknown) => (value as { structuredContent?: unknown } | null)?.structuredContent ?? value,
-      readOpenResult: (value: unknown) => value,
-      readToken: (value: unknown) => typeof value === "string" ? value : null,
-      readString: (value: unknown) => typeof value === "string" ? value : undefined,
-      readBoards: (value: unknown) => value, readWorkspaces: (value: unknown) => value,
-      runPoll: noop, ensureModelAliases: noop, startLiveSync: vi.fn(), stopLiveSync: vi.fn(),
-      renderStatus: vi.fn(), updateHeader: vi.fn(), updateSettingsPanels: vi.fn(),
+      ...(!useRealReaders ? {
+        // Earlier cases use symbolic tokens. R2 runs the wire readers with real-format tokens.
+        readRecord: (value: unknown) => value && typeof value === "object" ? value as Record<string, unknown> : null,
+        payloadOf: (value: unknown) => (value as { structuredContent?: unknown } | null)?.structuredContent ?? value,
+        readOpenResult: (value: unknown) => value,
+        readToken: (value: unknown) => typeof value === "string" ? value : null,
+        readBoards: (value: unknown) => value,
+      } : {}),
+      runPoll, startLiveSync, ensureModelAliases: noop, stopLiveSync: vi.fn(),
+      syncComposerDraft: member.syncComposerDraft, callServerTool, navigationVersion: 0, directoryVersion: 0, workspaceGeneration: 0, bootTimer: undefined,
+      renderStatus: vi.fn(), updateHeader, updateSettingsPanels,
+      setBoardMenu: chrome?.setBoardMenu ?? noop, setWorkspaceMenu: chrome?.setWorkspaceMenu ?? noop, elements: ctx.elements,
+      connectionShown: () => false, updateAvatarSettings: vi.fn(),
+      autoFollowPollTick: 0, announce: vi.fn(), ensureAvatars: noop,
+      findNode: ctx.findNode, findTask: ctx.findTask, renderMemberView: member.renderMemberView,
+      renderAttentionBanner: vi.fn(), renderDrawer: vi.fn(), closeDrawer: vi.fn(),
       loadApproval: noop, loadRuntimePolicy: noop, calibrateSurfaceStyle: vi.fn(async () => {}),
       resetSharedTransition: vi.fn(), setSurface: vi.fn(), finishConnectionNavigation: vi.fn(),
       invalidateRuntimePolicy: vi.fn(), closeMember: vi.fn(), freshApproval: () => ({}),
@@ -1236,24 +1260,45 @@ describe("P1-08 a sent or cleared last draft never resurrects after a board roun
       renderTopology: vi.fn(), renderBoard: vi.fn(), renderActivity: vi.fn(),
       showNeedsSelection: vi.fn(), showToast: vi.fn(), pollFailures: 0,
     };
-    const code = mainFunctionSource(["installBoardResult", "clearSessionState", "hasUnsavedDraft"])
-      + "\n({ installBoardResult, clearSessionState, hasUnsavedDraft });";
+    const code = mainFunctionSource([
+      "installBoardResult", "confirmWorkspaceRoot", "clearSessionState", "hasUnsavedDraft",
+      "handleToolResult", "cancelBootstrap", "recoverBoard", "bootstrapArgs", "finishBoardSelection",
+      "beginBoardBootstrap", "bootstrapReply", "updateBoardDirectory",
+      "applySnapshot", "selectBoard", "switchWorkspace", "refreshBoardsForAutoFollow", "pickAutoFollowCandidate", "hasCurrentRunningMembers",
+    ]) + "\n({ installBoardResult, clearSessionState, hasUnsavedDraft, handleToolResult, recoverBoard, applySnapshot, selectBoard, switchWorkspace, refreshBoardsForAutoFollow });";
     const api = new Script(transformSync(code, { loader: "ts" }).code).runInNewContext(context) as {
       installBoardResult(result: unknown): boolean;
       clearSessionState(): void;
       hasUnsavedDraft(): boolean;
+      handleToolResult(result: unknown): void;
+      recoverBoard(token?: string): Promise<void>;
+      applySnapshot(snapshot: unknown, initial: boolean): void;
+      selectBoard(option: { board_id: string; workspace_root: string; task_count: number }, opts: { manual: boolean }): Promise<void>;
+      switchWorkspace(root: string): Promise<void>;
+      refreshBoardsForAutoFollow(allowSelection?: boolean): Promise<void>;
     };
-    const boardResult = (boardId: string, root = "/w") => ({
-      structuredContent: { board_id: boardId, workspace_root: root, boards: [] },
-      _meta: { view_token: "tok|" + root + "|" + boardId },
+    const boardResult = (boardId: string, root = "/w", token = "tok|" + root + "|" + boardId) => ({
+      structuredContent: { board_id: boardId, ...(root ? { workspace_root: root, boards: [] } : {}) },
+      _meta: { view_token: token },
     });
-    const showBoard = (boardId: string, selectedNodeId = ALICE.id, root = "/w") => {
-      expect(api.installBoardResult(boardResult(boardId, root))).toBe(true);
+    const showSnapshot = (boardId: string, selectedNodeId = ALICE.id, applyFirstSnapshot = false, workspaceChanged = false) => {
       state.statusKind = "none";
       state.surface = "member";
       state.selectedNodeId = selectedNodeId;
-      state.snapshot = views.readSnapshot({ board_id: boardId, nodes: [LEAD, ALICE, BOB] });
-      member.renderMemberView();
+      const snapshot = views.readSnapshot({ board_id: boardId, nodes: [LEAD, ALICE, BOB], workspace_changed: workspaceChanged });
+      if (applyFirstSnapshot) api.applySnapshot(snapshot, true);
+      else { state.snapshot = snapshot; member.renderMemberView(); }
+    };
+    const showBoard = (boardId: string, selectedNodeId = ALICE.id, root = "/w", token?: string) => {
+      expect(api.installBoardResult(boardResult(boardId, root, token))).toBe(true);
+      showSnapshot(boardId, selectedNodeId);
+    };
+    const openCompact = (token: string) => {
+      const bootstrap = deferred();
+      callServerTool.mockReturnValueOnce(bootstrap.promise);
+      api.handleToolResult(boardResult("A", "", token));
+      expect(callServerTool).toHaveBeenLastCalledWith("team_ui_bootstrap", { view_token: token });
+      return bootstrap;
     };
     const actions = () => control("memberActions");
     const composer = () => actions().querySelector("textarea")!;
@@ -1271,8 +1316,619 @@ describe("P1-08 a sent or cleared last draft never resurrects after a board roun
       expect(callServerTool).toHaveBeenCalledTimes(before + 1);
       return request;
     };
-    return { state, api, stash, callServerTool, showBoard, composer, typeInto, clickAction, startPending, hasSettingsDraft };
+    return { state, api, stash, callServerTool, showBoard, showSnapshot, openCompact, boardResult, control, doc,
+      startLiveSync, runPoll, composer, typeInto, clickAction, startPending, hasSettingsDraft,
+      updateHeader, updateSettingsPanels, showToast: ctx.showToast, setWindowTimeout };
   }
+
+  it.each([ALICE.id, LEAD.id])("keeps a live %s composer and known-root drafts when bootstrap follows the first snapshot", async member => {
+    const f = draftFixture();
+    f.showBoard("A", BOB.id);
+    f.typeInto("previously stashed");
+    const bootstrap = f.openCompact("view-a");
+    // The initial snapshot arrived before the bound-directory request settled.
+    f.showSnapshot("A", member);
+    f.typeInto("typed before root confirmation");
+    const input = f.composer();
+    const { sessionGeneration, snapshot, drafts, relayDrafts } = f.state;
+    const starts = f.startLiveSync.mock.calls.length, polls = f.runPoll.mock.calls.length;
+    bootstrap.resolve(f.boardResult("A", "/w", "view-a"));
+    await flush();
+    expect(f.state).toMatchObject({ workspaceRoot: "/w", statusKind: "none", surface: "member", sessionGeneration });
+    expect(f.state.snapshot).toBe(snapshot);
+    expect(f.state.drafts).toBe(drafts);
+    expect(f.state.relayDrafts).toBe(relayDrafts);
+    expect(f.composer()).toBe(input);
+    expect(input.value).toBe("typed before root confirmation");
+    expect(f.startLiveSync).toHaveBeenCalledTimes(starts);
+    expect(f.runPoll).toHaveBeenCalledTimes(polls);
+    f.showBoard("A", BOB.id);
+    expect(f.composer().value).toBe("previously stashed");
+    f.showBoard("A", member);
+    expect(f.composer().value).toBe("typed before root confirmation");
+  });
+
+  it("does not share a rootless same-name draft or apply its late bootstrap to another token", async () => {
+    const f = draftFixture();
+    const older = f.openCompact("view-a");
+    f.showSnapshot("A", ALICE.id);
+    f.typeInto("private to first root");
+    const current = f.openCompact("view-b");
+    f.showSnapshot("A", ALICE.id);
+    expect(f.composer().value).toBe("");
+    f.typeInto("private to second root");
+    const input = f.composer();
+    older.resolve(f.boardResult("A", "/w", "view-a"));
+    await flush();
+    expect(f.state).toMatchObject({ token: "view-b", boardId: "A", workspaceRoot: "" });
+    expect(f.composer()).toBe(input);
+    expect(input.value).toBe("private to second root");
+    current.resolve(f.boardResult("A", "/other", "view-b"));
+    await flush();
+    expect(f.state).toMatchObject({ token: "view-b", boardId: "A", workspaceRoot: "/other" });
+    f.showBoard("A", ALICE.id, "/w");
+    expect(f.composer().value).toBe("private to first root");
+    f.showBoard("A", ALICE.id, "/other");
+    expect(f.composer().value).toBe("private to second root");
+  });
+
+  describe("R1 authoritative board directory", () => {
+    const a = { board_id: "board-a", workspace_root: "/project-a", task_count: 0 };
+    const b = { board_id: "board-b", workspace_root: "/project-b", task_count: 0 };
+    const tokenA = "A".repeat(43), tokenB = "B".repeat(42) + "A";
+    const both = { boards: [a, b], workspaces: [a, b].map(({ workspace_root }) => ({ workspace_root })) };
+    const unavailable = { structuredContent: { needs_selection: true, boards: [] } };
+
+    function directoryFixture(bound = a) {
+      const f = draftFixture({ useRealReaders: true });
+      const token = bound === a ? tokenA : tokenB;
+      const boundReply = (directory: { boards: Array<typeof a>; workspaces?: typeof both.workspaces }) => ({
+        structuredContent: { ...bound, ...directory }, _meta: { view_token: token },
+      });
+      expect(f.api.installBoardResult(boundReply(both))).toBe(true);
+      f.showSnapshot(bound.board_id);
+      f.typeInto("keep current draft");
+      return { ...f, token, boundReply };
+    }
+
+    function expectNoB(f: ReturnType<typeof directoryFixture>, boards: Array<typeof a>) {
+      expect.soft(f.state.boards).toEqual(boards);
+      expect.soft(f.state.workspaces).not.toContainEqual(expect.objectContaining({ workspace_root: b.workspace_root }));
+      for (const menu of ["boardMenu", "workspaceMenu"]) {
+        const panel = f.control(menu);
+        if (!panel.hidden) expect.soft(panel.text).not.toContain(b.workspace_root);
+      }
+    }
+
+    it.each([["install", "board"], ["refresh", "board"], ["refresh", "workspace"]] as const)("drops B on %s with the %s menu open when the server omits workspaces", async (path, menu) => {
+      const f = directoryFixture();
+      f.control(`${menu}Trigger`).click();
+      const panel = f.control(`${menu}Menu`);
+      expect(panel.hidden).toBe(false);
+      expect(panel.text).toContain(b.workspace_root);
+      const reply = f.boundReply({ boards: [a] });
+      if (path === "install") expect(f.api.installBoardResult(reply)).toBe(true);
+      else {
+        f.callServerTool.mockResolvedValueOnce(reply);
+        await f.api.refreshBoardsForAutoFollow(false);
+      }
+      expectNoB(f, [a]);
+      expect(f.state.token).toBe(tokenA);
+      expect(f.composer().value).toBe("keep current draft");
+    });
+
+    it.each([["empty", []], ["one valid board", [a]]] as Array<[string, Array<typeof a>]>)("uses an authoritative %s directory without a replacement token", async (_label, boards) => {
+      const f = directoryFixture(b);
+      const { snapshot, sessionGeneration } = f.state;
+      const input = f.composer();
+      f.control("boardTrigger").click();
+      expect(f.control("boardMenu").text).toContain(b.workspace_root);
+      f.updateHeader.mockClear();
+      f.callServerTool.mockResolvedValueOnce({ structuredContent: { needs_selection: true, boards } });
+      await f.api.recoverBoard(tokenB);
+      expectNoB(f, boards);
+      expect.soft(f.updateHeader).toHaveBeenCalled();
+      expect(f.state).toMatchObject({ token: tokenB, boardId: b.board_id, workspaceRoot: b.workspace_root, sessionGeneration, statusKind: "none" });
+      expect(f.state.snapshot).toBe(snapshot);
+      expect(f.composer()).toBe(input);
+      expect(input.value).toBe("keep current draft");
+    });
+
+    it.each([["recover", "only A"], ["refresh", "only A"], ["recover", "revoked"], ["refresh", "revoked"]] as const)("does not let a slow %s backfill the latest %s directory", async (path, latest) => {
+      const revoked = latest === "revoked";
+      const f = directoryFixture(revoked ? b : a);
+      const slow = deferred();
+      f.callServerTool.mockReturnValueOnce(slow.promise);
+      const older = path === "recover" ? f.api.recoverBoard(f.token) : f.api.refreshBoardsForAutoFollow(false);
+      const expected = revoked ? [] : [a];
+      f.callServerTool.mockResolvedValueOnce(revoked ? unavailable : f.boundReply({ boards: expected }));
+      await f.api.refreshBoardsForAutoFollow(false);
+      expectNoB(f, expected);
+      slow.resolve(f.boundReply(both));
+      await older;
+      expectNoB(f, expected);
+      expect(f.state.token).toBe(f.token);
+      expect(f.composer().value).toBe("keep current draft");
+    });
+
+    it("does not navigate or apply directory data from an expired view error", async () => {
+      const f = directoryFixture();
+      const { snapshot, boards, workspaces } = f.state;
+      const reply = f.boundReply({ boards: [] });
+      const expired = { ...reply, isError: true, structuredContent: {
+        ...reply.structuredContent, active_workspace_root: b.workspace_root, error: { code: "TEAM_UI_VIEW_EXPIRED" },
+      } };
+      for (const read of [() => f.api.recoverBoard(tokenA), () => f.api.refreshBoardsForAutoFollow()]) {
+        f.callServerTool.mockResolvedValueOnce(expired);
+        await read();
+        expect(f.state).toMatchObject({ token: tokenA, boardId: a.board_id, workspaceRoot: a.workspace_root });
+        expect(f.state.boards).toBe(boards);
+        expect(f.state.workspaces).toBe(workspaces);
+      }
+      expect(f.state.snapshot).toBe(snapshot);
+      expect(f.composer().value).toBe("keep current draft");
+    });
+
+    it.each(["wrong token", "wrong board"] as const)("does not bring B back from a bound reply with the %s", async mismatch => {
+      const f = directoryFixture();
+      expect(f.api.installBoardResult(f.boundReply({ boards: [a] }))).toBe(true);
+      const { boards, workspaces } = f.state;
+      const reply = f.boundReply(both);
+      const invalid = mismatch === "wrong token" ? { ...reply, _meta: { view_token: tokenB } }
+        : { ...reply, structuredContent: { ...reply.structuredContent, board_id: b.board_id } };
+      for (const read of [() => f.api.recoverBoard(tokenA), () => f.api.refreshBoardsForAutoFollow()]) {
+        f.callServerTool.mockResolvedValueOnce(invalid);
+        await read();
+        expect(f.state.boards).toBe(boards);
+        expect(f.state.workspaces).toBe(workspaces);
+      }
+      expect(f.state).toMatchObject({ token: tokenA, boardId: a.board_id, workspaceRoot: a.workspace_root });
+      expect(f.composer().value).toBe("keep current draft");
+    });
+  });
+
+  describe("R2 compact-open draft ownership", () => {
+    const board = "A", rootA = "/project-a", rootB = "/project-b";
+    const token = (byte: number) => Buffer.alloc(32, byte).toString("base64url");
+    const tokenA = token(1), tokenB = token(2), returnA = token(3), returnB = token(4);
+    type Fixture = ReturnType<typeof draftFixture>;
+
+    function typeDrafts(f: Fixture, direct: string, relay: string) {
+      f.showSnapshot(board, ALICE.id);
+      f.typeInto(direct);
+      f.showSnapshot(board, LEAD.id);
+      f.typeInto(relay);
+    }
+
+    function expectDrafts(f: Fixture, direct: string, relay: string) {
+      expect({ direct: f.state.drafts[ALICE.id] ?? "", relay: f.state.relayDrafts[LEAD.id] ?? "" }).toEqual({ direct, relay });
+    }
+
+    async function openOtherProject(f: Fixture) {
+      const pending = f.openCompact(tokenB);
+      expect(f.state).toMatchObject({ token: tokenB, boardId: board, workspaceRoot: "" });
+      expectDrafts(f, "", "");
+      typeDrafts(f, "B direct", "B relay");
+      pending.resolve(f.boardResult(board, rootB, tokenB));
+      await flush();
+      expect(f.state).toMatchObject({ token: tokenB, boardId: board, workspaceRoot: rootB });
+      expectDrafts(f, "B direct", "B relay");
+    }
+
+    it.each(["before leaving A", "after leaving A"] as const)("restores both drafts with a fresh token when confirmation arrives %s", async timing => {
+      const f = draftFixture({ useRealReaders: true });
+      const pending = f.openCompact(tokenA);
+      expect(f.state).toMatchObject({ token: tokenA, boardId: board, workspaceRoot: "" });
+      typeDrafts(f, "A direct", "A relay");
+      expectDrafts(f, "A direct", "A relay");
+      const reply = f.boardResult(board, rootA, tokenA);
+      if (timing === "before leaving A") {
+        pending.resolve(reply);
+        await flush();
+        expect(f.state).toMatchObject({ token: tokenA, workspaceRoot: rootA });
+      }
+      await openOtherProject(f);
+      if (timing === "after leaving A") {
+        const { sessionGeneration, snapshot, boards, workspaces } = f.state;
+        const input = f.composer();
+        const starts = f.startLiveSync.mock.calls.length, polls = f.runPoll.mock.calls.length;
+        pending.resolve({ ...reply, structuredContent: {
+          ...reply.structuredContent, boards: [{ board_id: board, workspace_root: rootA }], workspaces: [{ workspace_root: rootA }],
+        } });
+        await flush();
+        expect(f.state).toMatchObject({ token: tokenB, boardId: board, workspaceRoot: rootB, sessionGeneration });
+        expect(f.state.snapshot).toBe(snapshot);
+        expect(f.state.boards).toBe(boards);
+        expect(f.state.workspaces).toBe(workspaces);
+        expect(f.composer()).toBe(input);
+        expect(input.value).toBe("B relay");
+        expect(f.startLiveSync).toHaveBeenCalledTimes(starts);
+        expect(f.runPoll).toHaveBeenCalledTimes(polls);
+      }
+      expectDrafts(f, "B direct", "B relay");
+      f.showBoard(board, ALICE.id, rootA, returnA);
+      expect(f.state).toMatchObject({ token: returnA, workspaceRoot: rootA });
+      expectDrafts(f, "A direct", "A relay");
+      expect(f.composer().value).toBe("A direct");
+      f.showSnapshot(board, LEAD.id);
+      expect(f.composer().value).toBe("A relay");
+      f.showBoard(board, LEAD.id, rootB, returnB);
+      expectDrafts(f, "B direct", "B relay");
+    });
+
+    it.each([
+      ["a different token", board, rootA, tokenB, false],
+      ["a different board", "another-board", rootA, tokenA, false],
+      ["no reply credential", board, rootA, null, false],
+      ["no confirmed root", board, "", tokenA, false],
+      ["an error reply", board, rootA, tokenA, true],
+      ["an unbound request", board, rootA, tokenA, false],
+    ] as const)("rejects offline draft promotion with %s", async (reason, replyBoard, replyRoot, replyToken, isError) => {
+      const f = draftFixture({ useRealReaders: true });
+      let pending = f.openCompact(tokenA);
+      typeDrafts(f, "unconfirmed direct", "unconfirmed relay");
+      if (reason === "an unbound request") {
+        pending.reject(new Error("bound bootstrap unavailable"));
+        await flush();
+        pending = deferred();
+        f.callServerTool.mockReturnValueOnce(pending.promise);
+        void f.api.recoverBoard();
+        expect(f.callServerTool).toHaveBeenLastCalledWith("team_ui_bootstrap", {});
+      }
+      await openOtherProject(f);
+      const { structuredContent, _meta } = f.boardResult(replyBoard, replyRoot, replyToken ?? undefined);
+      pending.resolve({
+        structuredContent: { ...structuredContent, active_workspace_root: rootA },
+        ...(replyToken ? { _meta } : {}), ...(isError ? { isError } : {}),
+      });
+      await flush();
+      expect(f.state).toMatchObject({ token: tokenB, boardId: board, workspaceRoot: rootB });
+      expectDrafts(f, "B direct", "B relay");
+      f.showBoard(board, ALICE.id, rootA, returnA);
+      expectDrafts(f, "", "");
+      if (replyBoard !== board) {
+        f.showBoard(replyBoard, ALICE.id, rootA, token(5));
+        expectDrafts(f, "", "");
+      }
+    });
+
+    it("does not promote an offline draft or restart the live view after disposal", async () => {
+      const f = draftFixture({ useRealReaders: true });
+      const pending = f.openCompact(tokenA);
+      typeDrafts(f, "closed direct", "closed relay");
+      await openOtherProject(f);
+      const cached = f.stash.keys();
+      const { sessionGeneration, snapshot } = f.state;
+      f.state.destroyed = true;
+      f.startLiveSync.mockClear();
+      f.runPoll.mockClear();
+      pending.resolve(f.boardResult(board, rootA, tokenA));
+      await flush();
+      expect(f.stash.keys()).toEqual(cached);
+      expect(f.state).toMatchObject({ token: tokenB, boardId: board, workspaceRoot: rootB, sessionGeneration });
+      expect(f.state.snapshot).toBe(snapshot);
+      expectDrafts(f, "B direct", "B relay");
+      expect(f.startLiveSync).not.toHaveBeenCalled();
+      expect(f.runPoll).not.toHaveBeenCalled();
+    });
+
+    it.each(["cleared", "sent before confirmation", "sent after confirmation", "refused after confirmation"] as const)("does not resurrect older drafts when both channels were %s", async disposition => {
+      const f = draftFixture({ useRealReaders: true });
+      f.showBoard(board, ALICE.id, rootA, token(5));
+      typeDrafts(f, "older saved direct", "older saved relay");
+      const pending = f.openCompact(tokenA);
+      typeDrafts(f, "provisional direct", "provisional relay");
+      const sends: Array<ReturnType<typeof deferred>> = [];
+      if (disposition === "cleared") {
+        typeDrafts(f, "", "");
+      } else {
+        sends.push(f.startPending("relay"));
+        f.showSnapshot(board, ALICE.id);
+        sends.push(f.startPending("send"));
+      }
+      f.showSnapshot(board, BOB.id);
+      f.typeInto("independent unsent draft");
+      await openOtherProject(f);
+      if (disposition === "sent before confirmation") {
+        for (const send of sends) send.resolve({});
+        await flush();
+      }
+      pending.resolve(f.boardResult(board, rootA, tokenA));
+      await flush();
+      if (disposition === "sent after confirmation" || disposition === "refused after confirmation") {
+        for (const send of sends) send.resolve({ isError: disposition === "refused after confirmation" });
+        await flush();
+      }
+      expectDrafts(f, "B direct", "B relay");
+      f.showBoard(board, ALICE.id, rootA, returnA);
+      if (disposition === "refused after confirmation") expectDrafts(f, "provisional direct", "provisional relay");
+      else expectDrafts(f, "", "");
+      expect(f.state.drafts[BOB.id]).toBe("independent unsent draft");
+    });
+
+    it.each(["newer edits", "a newer clear", "a newer send", "edits through an older send failure", "edits on reopened A"] as const)("preserves %s while recovering untouched provisional slots", async mode => {
+      const f = draftFixture({ useRealReaders: true });
+      const pending = f.openCompact(tokenA);
+      typeDrafts(f, "older direct", "older relay");
+      f.showSnapshot(board, ALICE.id);
+      const oldSend = mode === "edits through an older send failure" ? f.startPending("send") : undefined;
+      f.showSnapshot(board, BOB.id);
+      f.typeInto("untouched provisional draft");
+      await openOtherProject(f);
+      f.showBoard(board, ALICE.id, rootA, returnA);
+      expectDrafts(f, "", "");
+      typeDrafts(f, "newer direct", "newer relay");
+      if (mode === "a newer clear") typeDrafts(f, "", "");
+      const sends: Array<ReturnType<typeof deferred>> = [];
+      if (mode === "a newer send") {
+        sends.push(f.startPending("relay"));
+        f.showSnapshot(board, ALICE.id);
+        sends.push(f.startPending("send"));
+      }
+      if (mode !== "edits on reopened A") f.showBoard(board, LEAD.id, rootB, returnB);
+      for (const send of sends) send.resolve({});
+      oldSend?.reject(new Error("older send failed off-board"));
+      await flush();
+      pending.resolve(f.boardResult(board, rootA, tokenA));
+      await flush();
+      if (mode === "edits on reopened A") {
+        expect(f.state).toMatchObject({ token: returnA, workspaceRoot: rootA });
+        expectDrafts(f, "newer direct", "newer relay");
+        expect(f.state.drafts[BOB.id]).toBeUndefined();
+        f.showBoard(board, LEAD.id, rootB, returnB);
+      }
+      expectDrafts(f, "B direct", "B relay");
+      f.showBoard(board, ALICE.id, rootA, token(5));
+      if (mode === "a newer clear" || mode === "a newer send") expectDrafts(f, "", "");
+      else expectDrafts(f, "newer direct", "newer relay");
+      expect(f.state.drafts[BOB.id]).toBe("untouched provisional draft");
+    });
+
+    it.each([["selectBoard", false], ["switchWorkspace", false], ["selectBoard", true]] as const)("keeps A's confirmed drafts when %s is still in flight (rejected: %s)", async (route, rejected) => {
+      const f = draftFixture({ useRealReaders: true });
+      const rootReply = f.openCompact(tokenA);
+      typeDrafts(f, "A direct", "A relay");
+      const { snapshot } = f.state;
+      const input = f.composer();
+      input.focus();
+      const selection = deferred();
+      f.callServerTool.mockReturnValueOnce(selection.promise);
+      const choosing = route === "selectBoard"
+        ? f.api.selectBoard({ board_id: board, workspace_root: rootB, task_count: 0 }, { manual: true })
+        : f.api.switchWorkspace(rootB);
+      expect(f.callServerTool).toHaveBeenLastCalledWith(
+        route === "selectBoard" ? "team_ui_select_board" : "team_ui_bootstrap",
+        route === "selectBoard" ? { view_token: tokenA, board_id: board, workspace_root: rootB }
+          : { view_token: tokenA, switch_workspace_root: rootB },
+      );
+      const { selectingBoardVersion } = f.state;
+      expect(selectingBoardVersion).toEqual(expect.any(Number));
+      rootReply.resolve(f.boardResult(board, rootA, tokenA));
+      await flush();
+      expect(f.state).toMatchObject({ token: tokenA, boardId: board, selectingBoardVersion });
+      expect(f.state.snapshot).toBe(snapshot);
+      expect(f.doc.activeElement).toBe(input);
+      expectDrafts(f, "A direct", "A relay");
+      selection.resolve(rejected ? { isError: true } : f.boardResult(board, rootB, tokenB));
+      await choosing;
+      if (rejected) {
+        expect(f.state).toMatchObject({ token: tokenA, workspaceRoot: rootA });
+        expect(f.state.selectingBoardVersion).toBeUndefined();
+        expect(f.state.snapshot).toBe(snapshot);
+        expect(f.doc.activeElement).toBe(input);
+        expectDrafts(f, "A direct", "A relay");
+        f.showBoard(board, ALICE.id, rootB, tokenB);
+      }
+      expect(f.state).toMatchObject({ token: tokenB, workspaceRoot: rootB });
+      expectDrafts(f, "", "");
+      typeDrafts(f, "B direct", "B relay");
+      f.showBoard(board, ALICE.id, rootA, returnA);
+      expectDrafts(f, "A direct", "A relay");
+      f.showBoard(board, LEAD.id, rootB, returnB);
+      expectDrafts(f, "B direct", "B relay");
+    });
+
+    it.each([false, true])("confirms the live binding after applying the real first snapshot (with a directory request: %s)", async withDirectory => {
+      const f = draftFixture({ useRealReaders: true });
+      const pending = f.openCompact(tokenA);
+      const directory = deferred();
+      if (withDirectory) f.callServerTool.mockReturnValueOnce(directory.promise);
+      const before = f.state.sessionGeneration;
+      f.showSnapshot(board, ALICE.id, true, withDirectory);
+      if (withDirectory) expect(f.callServerTool).toHaveBeenLastCalledWith("team_ui_bootstrap", { view_token: tokenA }, expect.anything());
+      expect(f.state.sessionGeneration).not.toBe(before);
+      f.typeInto("typed after first snapshot");
+      const { snapshot, sessionGeneration } = f.state;
+      const input = f.composer();
+      const starts = f.startLiveSync.mock.calls.length;
+      pending.resolve(f.boardResult(board, rootA, tokenA));
+      await flush();
+      if (withDirectory) directory.reject(new Error("directory unavailable"));
+      expect(f.state).toMatchObject({ token: tokenA, boardId: board, workspaceRoot: rootA, sessionGeneration });
+      expect(f.state.snapshot).toBe(snapshot);
+      expect(f.composer()).toBe(input);
+      expect(input.value).toBe("typed after first snapshot");
+      expect(f.startLiveSync).toHaveBeenCalledTimes(starts);
+    });
+
+    it.each([false, true])("only a bound directory confirms departed A (destroyed: %s)", async destroyed => {
+      const f = draftFixture({ useRealReaders: true });
+      f.openCompact(tokenA).reject(new Error("initial recovery failed"));
+      typeDrafts(f, "A direct", "A relay");
+      await flush();
+      const directory = deferred();
+      f.callServerTool.mockReturnValueOnce(directory.promise);
+      const refreshing = f.api.refreshBoardsForAutoFollow(false);
+      expect(f.callServerTool).toHaveBeenLastCalledWith("team_ui_bootstrap", { view_token: tokenA }, expect.anything());
+      await openOtherProject(f);
+      const { snapshot, boards, workspaces } = f.state;
+      const cached = f.stash.keys();
+      f.state.destroyed = destroyed;
+      f.updateSettingsPanels.mockClear();
+      directory.resolve(f.boardResult(board, rootA, tokenA));
+      await refreshing;
+      expect(f.state).toMatchObject({ token: tokenB, boardId: board, workspaceRoot: rootB });
+      expect(f.state.snapshot).toBe(snapshot);
+      expect(f.state.boards).toBe(boards);
+      expect(f.state.workspaces).toBe(workspaces);
+      expect(f.updateSettingsPanels).not.toHaveBeenCalled();
+      expectDrafts(f, "B direct", "B relay");
+      if (destroyed) expect(f.stash.keys()).toEqual(cached);
+      else {
+        f.showBoard(board, ALICE.id, rootA, returnA);
+        expectDrafts(f, "A direct", "A relay");
+      }
+    });
+  });
+
+  describe.each([{ action: "send", member: ALICE.id }, { action: "relay", member: LEAD.id }] as const)("disposal during $action", ({ action, member }) => {
+    it.each(["success", "refusal", "exception", "restored maps"] as const)("does not write live drafts or notify on late %s", async outcome => {
+      const f = draftFixture();
+      f.showBoard("A", member);
+      f.typeInto("pending at teardown");
+      const pending = f.startPending(action);
+      if (outcome === "restored maps") {
+        const original = action === "send" ? f.state.drafts : f.state.relayDrafts;
+        f.showBoard("B", member);
+        f.showBoard("A", member, "/w", "fresh-view-token");
+        expect(action === "send" ? f.state.drafts : f.state.relayDrafts).not.toBe(original);
+      }
+      const direct = { ...f.state.drafts }, relay = { ...f.state.relayDrafts };
+      const input = f.composer(), inputValue = input.value;
+      f.state.destroyed = true;
+      f.showToast.mockClear();
+      f.setWindowTimeout.mockClear();
+      if (outcome === "exception") pending.reject(new Error("request closed"));
+      else pending.resolve({ isError: outcome === "refusal" || (outcome === "restored maps" && action === "send") });
+      await flush();
+      expect.soft(f.state.drafts).toEqual(direct);
+      expect.soft(f.state.relayDrafts).toEqual(relay);
+      expect.soft(input.value).toBe(inputValue);
+      expect.soft(f.showToast).not.toHaveBeenCalled();
+      expect(f.setWindowTimeout).not.toHaveBeenCalled();
+    });
+  });
+
+  it("syncs a restored known-root draft into an already mounted untouched composer", async () => {
+    const f = draftFixture();
+    f.showBoard("A");
+    f.typeInto("known-root recovery");
+    const bootstrap = f.openCompact("view-a");
+    f.showSnapshot("A");
+    const input = f.composer();
+    expect(input.value).toBe("");
+    bootstrap.resolve(f.boardResult("A", "/w", "view-a"));
+    await flush();
+    expect(f.composer()).toBe(input);
+    expect(input.value).toBe("known-root recovery");
+  });
+
+  it.each([
+    { member: ALICE.id, action: "send", accepted: true },
+    { member: ALICE.id, action: "send", accepted: false },
+    { member: LEAD.id, action: "relay", accepted: true },
+    { member: LEAD.id, action: "relay", accepted: false },
+  ] as const)("settles a provisional $action after confirming the root (accepted: $accepted)", async ({ member, action, accepted }) => {
+    const f = draftFixture();
+    f.showBoard("A", member);
+    f.typeInto("old known-root draft");
+    const bootstrap = f.openCompact("view-a");
+    f.showSnapshot("A", member);
+    f.typeInto("new pending draft");
+    const request = f.startPending(action);
+    if (action === "send") expect(f.composer().value).toBe("");
+    bootstrap.resolve(f.boardResult("A", "/w", "view-a"));
+    await flush();
+    expect(f.state.workspaceRoot).toBe("/w");
+    expect(f.composer().value).toBe(action === "send" ? "" : "new pending draft");
+    request.resolve(accepted ? {} : { isError: true });
+    await flush();
+    expect(f.composer().value).toBe(accepted ? "" : "new pending draft");
+    f.showBoard("A", member, "/other");
+    expect(f.composer().value).toBe("");
+    f.showBoard("A", member);
+    expect(f.composer().value).toBe(accepted ? "" : "new pending draft");
+  });
+
+  it("settles a parked provisional send without restoring an older known draft at confirmation", async () => {
+    const f = draftFixture();
+    f.showBoard("A");
+    f.typeInto("old known-root draft");
+    const older = f.openCompact("view-a");
+    f.showSnapshot("A");
+    f.typeInto("sent from first root");
+    const send = f.startPending("send");
+    const other = f.openCompact("view-b");
+    f.showSnapshot("A");
+    f.typeInto("other project stays private");
+    send.resolve({});
+    older.resolve(f.boardResult("A", "/w", "view-a"));
+    other.resolve(f.boardResult("A", "/other", "view-b"));
+    await flush();
+    expect(f.composer().value).toBe("other project stays private");
+    const reopened = f.openCompact("view-a");
+    f.showSnapshot("A");
+    expect(f.composer().value).toBe("");
+    reopened.resolve(f.boardResult("A", "/w", "view-a"));
+    await flush();
+    expect(f.state.workspaceRoot).toBe("/w");
+    expect(f.composer().value).toBe("");
+  });
+
+  it("keeps editing and retries a bound bootstrap that fails or returns the wrong identity", async () => {
+    const f = draftFixture();
+    const bootstrap = f.openCompact("view-a");
+    f.showSnapshot("A");
+    f.typeInto("keep during recovery");
+    bootstrap.reject(new Error("offline"));
+    await flush();
+    for (const wrong of [f.boardResult("A", "/other", "view-b"), f.boardResult("B", "/other", "view-a")]) {
+      f.callServerTool.mockResolvedValueOnce(wrong);
+      await f.api.recoverBoard("view-a");
+      expect(f.state).toMatchObject({ token: "view-a", boardId: "A", workspaceRoot: "", statusKind: "none" });
+      expect(f.composer().value).toBe("keep during recovery");
+    }
+    f.callServerTool.mockResolvedValueOnce(f.boardResult("A", "/w", "view-a"));
+    await f.api.recoverBoard("view-a");
+    expect(f.state.workspaceRoot).toBe("/w");
+    expect(f.composer().value).toBe("keep during recovery");
+  });
+
+  it("treats a no-token manual open as a directory refresh, not a board reset", async () => {
+    const f = draftFixture();
+    f.showBoard("A");
+    f.typeInto("intact in the existing tab");
+    const token = f.state.token;
+    const input = f.composer();
+    f.callServerTool.mockResolvedValueOnce(f.boardResult("A"));
+    f.api.handleToolResult({ structuredContent: { needs_selection: true } });
+    await flush();
+    expect(f.callServerTool).toHaveBeenLastCalledWith("team_ui_bootstrap", { view_token: token });
+    expect(f.state).toMatchObject({ token, workspaceRoot: "/w", statusKind: "none" });
+    expect(f.composer()).toBe(input);
+    expect(input.value).toBe("intact in the existing tab");
+  });
+
+  it("does not restart a disposed view with a late bootstrap or compact tool result", async () => {
+    const f = draftFixture();
+    const pending = f.openCompact("view-a");
+    f.showSnapshot("A");
+    f.typeInto("closed view draft");
+    const { sessionGeneration, snapshot } = f.state;
+    f.state.destroyed = true;
+    f.startLiveSync.mockClear();
+    f.runPoll.mockClear();
+    f.callServerTool.mockClear();
+    pending.resolve(f.boardResult("A", "/w", "view-a"));
+    f.api.handleToolResult(f.boardResult("A", "", "view-b"));
+    await flush();
+    expect(f.state).toMatchObject({ token: "view-a", workspaceRoot: "", sessionGeneration });
+    expect(f.state.snapshot).toBe(snapshot);
+    expect(f.state.drafts[ALICE.id]).toBe("closed view draft");
+    expect(f.startLiveSync).not.toHaveBeenCalled();
+    expect(f.runPoll).not.toHaveBeenCalled();
+    expect(f.callServerTool).not.toHaveBeenCalled();
+  });
 
   it("does not resurrect a manually cleared direct message after A-B-A round-trips", () => {
     const { state, showBoard, composer, typeInto } = draftFixture();
@@ -2705,15 +3361,17 @@ describe("OBS-03a settings reentry and shared approval writes", () => {
 
   function boardCoordinator(f: ReturnType<typeof lifecycleFixture>) {
     const source = mainFunctionSource([
-      "handleToolResult", "cancelBootstrap", "recoverBoard", "bootstrapArgs", "installBoardResult", "clearSessionState",
+      "handleToolResult", "cancelBootstrap", "recoverBoard", "bootstrapArgs", "installBoardResult", "confirmWorkspaceRoot", "clearSessionState",
       "requestBoardSelection", "selectBoard", "finishBoardSelection", "pickAutoFollowCandidate", "hasUnsavedDraft",
-      "refreshBoardsForAutoFollow", "hasCurrentRunningMembers",
+      "refreshBoardsForAutoFollow", "hasCurrentRunningMembers", "beginBoardBootstrap", "bootstrapReply", "updateBoardDirectory",
     ]) + "\n({ installBoardResult, clearSessionState, handleToolResult, requestBoardSelection, refreshBoardsForAutoFollow });";
     const coordinator = new Script(transformSync(source, { loader: "ts" }).code).runInNewContext({
       ...f.views, ...f.view, state: f.state, freshApproval, draftStash: new f.views.DraftStash(),
       elements: f.ctx.elements, callServerTool: f.callServerTool, showToast: f.ctx.showToast,
-      navigationVersion: 0, workspaceGeneration: 0, bootTimer: undefined, setBoardMenu() {}, showNeedsSelection() {},
+      navigationVersion: 0, directoryVersion: 0, workspaceGeneration: 0, bootTimer: undefined,
+      setBoardMenu() {}, setWorkspaceMenu() {}, showNeedsSelection() {},
       runPoll: noop, ensureModelAliases: noop, startLiveSync() {}, stopLiveSync() {}, calibrateSurfaceStyle: noop,
+      syncComposerDraft() {},
       resetSharedTransition() {}, renderStatus() {}, updateHeader() {}, closeMember() {}, setActivityOpen() {},
       invalidateAvatarRequest() {}, clearFocus() {}, renderTopology() {}, renderBoard() {}, renderActivity() {}, pollFailures: 0,
     }) as {
@@ -3120,12 +3778,15 @@ describe("OBS-03a settings reentry and shared approval writes", () => {
         },
         ...(token === null ? {} : { _meta: { view_token: token } }),
       });
-      const refreshDirectory = async (allowSelection?: boolean, token?: string | null, boardId?: string, root?: string) => {
+      const refreshDirectory = async (allowSelection?: boolean, token: string | null = oldToken, boardId = "A", root = "/w") => {
         const priorReads = calls("team_ui_runtime_policy_get").length;
+        const priorBoards = f.state.boards;
         const refreshing = startDirectoryRefresh(allowSelection);
         resolveDirectory(token, boardId, root);
         await refreshing;
-        expect(f.state.boards).toEqual(expect.arrayContaining([expect.objectContaining({ board_id: "B" })]));
+        if (token === oldToken && boardId === "A") {
+          expect(f.state.boards).toEqual(expect.arrayContaining([expect.objectContaining({ board_id: "B" })]));
+        } else expect(f.state.boards).toBe(priorBoards);
         expect(f.state.settingsTab).toBe("diagnostics");
         expect(f.state.token).toBe(oldToken);
         expect(f.state.boardId).toBe("A");

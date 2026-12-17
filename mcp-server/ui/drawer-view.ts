@@ -1,4 +1,5 @@
 import { type ViewContext } from "./view-context.js";
+import { canSendHostMessage, HOST_MESSAGE_UNAVAILABLE } from "./host-transport.js";
 import type { UiNode, UiSnapshot, UiTask } from "../src/ui/contract.js";
 import { renderAvatar } from "./avatar-view.js";
 import { alignSidebar, openSharedTransition, closeSharedTransition, resetSharedTransition, instantMotion } from "./shared-transition.js";
@@ -104,7 +105,7 @@ export function createDrawerView(ctx: ViewContext, actions: {
   revealTask(id: string): void;
   revealNode(id: string): void;
 }) {
-  const { state, elements, sendHostMessage, callServerTool, showToast, avatarFor, findTask, findNode } = ctx;
+  const { state, elements, app, sendHostMessage, callServerTool, showToast, avatarFor, findTask, findNode } = ctx;
   const { runPoll, resetKillArm, continueBlockedNode, setSurface, ensureModelAliases, renderBoard, renderTopology, revealTask, revealNode } = actions;
 
   let drawerKey = "";
@@ -550,7 +551,8 @@ export function createDrawerView(ctx: ViewContext, actions: {
         updateAvatar(owner);
       }
       const capabilities = JSON.stringify([next.status, next.subject, owner?.id, owner?.kind, owner?.can_continue,
-        owner?.continue_turn_increment ?? state.snapshot?.continue_turn_increment, state.snapshot?.runtime_connected, state.availableModelAliases]);
+        owner?.continue_turn_increment ?? state.snapshot?.continue_turn_increment, state.snapshot?.runtime_connected, state.availableModelAliases,
+        canSendHostMessage(app, state.sidecarBridge)]);
       if (recoveryStamp !== capabilities) {
         recoveryStamp = capabilities;
         const saved = recovery && captureDetailState(recovery);
@@ -670,6 +672,14 @@ export function createDrawerView(ctx: ViewContext, actions: {
     return (restore: () => void) => { settleAnchor = waitForBody(restore); };
   }
 
+  function appendLeadHandoff(recovery: HTMLElement, label: string, text: string): void {
+    const button = actionButton(label, () => void sendHostMessage(text), "btn btn-ghost");
+    button.dataset.focusKey = "lead-handoff";
+    button.disabled = !canSendHostMessage(app, state.sidecarBridge);
+    if (button.disabled) recovery.append(note(HOST_MESSAGE_UNAVAILABLE));
+    recovery.append(button);
+  }
+
   function buildRecovery(task: UiTask, ownerNode: UiNode | undefined, mounted: () => boolean): HTMLElement | undefined {
     if (task.status === "blocked" || task.status === "interrupted" || task.status === "in_progress") {
       const recoverySection = section(RETRY_SECTION_TITLE);
@@ -690,9 +700,7 @@ export function createDrawerView(ctx: ViewContext, actions: {
         }
         if (!runtimeConnected) {
           recoverySection.append(note(retryUnavailableNote()));
-          const leadBtn = actionButton("请 Lead 换模型重试", () => void sendHostMessage("请为任务 " + task.id + "（" + task.subject + "）换模型重试。"), "btn btn-ghost");
-          leadBtn.dataset.focusKey = "lead-handoff";
-          recoverySection.append(leadBtn);
+          appendLeadHandoff(recoverySection, "请 Lead 换模型重试", "请为任务 " + task.id + "（" + task.subject + "）换模型重试。");
         } else if (state.availableModelAliases.length > 0) {
           const retryWrap = el("div", "retry-model-box");
           const switchNotice = note(retrySwitchNotice(state.availableModelAliases[0]!.alias));
@@ -772,9 +780,7 @@ export function createDrawerView(ctx: ViewContext, actions: {
         }
       } else if (task.owner !== null) {
         recoverySection.append(note("原生任务由 Antigravity 宿主调度，不支持换模型重试，请发给 Lead 处理。"));
-        const leadBtn = actionButton("发给 Lead 处理", () => void sendHostMessage("请处理任务 " + task.id + "（" + task.subject + "）。"), "btn btn-ghost");
-        leadBtn.dataset.focusKey = "lead-handoff";
-        recoverySection.append(leadBtn);
+        appendLeadHandoff(recoverySection, "发给 Lead 处理", "请处理任务 " + task.id + "（" + task.subject + "）。");
       }
       if (recoverySection.childElementCount > 1) return recoverySection;
     }

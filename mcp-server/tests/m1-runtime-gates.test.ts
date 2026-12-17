@@ -29,7 +29,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { build } from 'esbuild';
@@ -54,7 +54,9 @@ import {
 } from '../src/external/spill-store.js';
 import { createTeamTools } from '../src/external/team-tools-bridge.js';
 import { checkDangerousCommand, checkReadOnlyToolCall } from '../src/external/tool-guards.js';
-import { enqueueWake } from '../src/wake-queue.js';
+import { enqueueWake, flushWakeHome, readWakeConsumerHealth } from '../src/wake-queue.js';
+import { registerMemberTools } from '../src/tools/member-tools.js';
+import type { ToolContext } from '../src/tools/context.js';
 
 /** Neutral placeholder credential value; never a real or key-shaped secret. */
 const KEY_VALUE = 'test-val-123';
@@ -1631,6 +1633,72 @@ async function bindLead(client: Client, workspace: string): Promise<string> {
   return conversationId;
 }
 
+const ACTIVE_SPAWN_HINT = 'Sidecar wake is active: the server reports a healthy team-wake consumer and a bound Lead for this board. Handle alerts and gaps (including unconfirmed_wakes) first; if only waiting remains, end your turn for automatic wakeup instead of calling team_external_wait. On this automatic-wakeup path, do not set host timers, alarms or scheduled checks as a fallback; never sleep, busy-wait or poll. Explicit user-requested scheduled tasks still apply.';
+const ACTIVE_WAIT_HINT = 'Sidecar wake is active: the server reports a healthy team-wake consumer and a bound Lead for this board. Handle alerts and gaps (including unconfirmed_wakes) first; if only waiting remains, end your turn for automatic wakeup. On this automatic-wakeup path, do not set host timers, alarms or scheduled checks as a fallback; never sleep, busy-wait or poll. Explicit user-requested scheduled tasks still apply.';
+const DEGRADED_SPAWN_HINT = 'Sidecar wake is enabled but its consumer is not healthy, so no automatic wakeup may arrive. Do not end your turn for automatic wakeup; use team_external_wait instead. It follows ordinary CLI wait semantics and it is not guaranteed to block: both modes may return immediately. With no watched members both return ready. Otherwise any returns when a matching message is available or any watched member is ready; all ignores messages and partial completion and returns ready when every watched member is no longer running. Both wait only until their condition is met or the timeout expires; cancellation rejects the wait. Handle alerts/gaps (including unconfirmed_wakes) yourself, do not busy-poll, and restart the Sidecar if needed to restore automatic wakeup.';
+const DEGRADED_WAIT_HINT = 'Sidecar wake was degraded when this wait began: its consumer was not healthy then, so no automatic wakeup may arrive while it remains unhealthy. The sidecar_health snapshot, when present, may be refreshed before this result returns; if that refresh fails, the wait-entry snapshot is retained. A ready sidecar_health does not by itself prove the Lead is still bound or that wake_failures/notices_dropped alerts are absent, so do not treat sidecar_wake_degraded alone as proof the consumer is still unhealthy. Re-apply the normal automatic-wakeup conditions: healthy team-wake consumer, bound Lead for this board, alerts and gaps (including unconfirmed_wakes) handled, and only waiting remains. Use team_external_wait only if the wake is still degraded after that check and you still need to wait. This result follows ordinary CLI wait semantics and it is not guaranteed to block: both modes may return immediately. With no watched members both return ready. Otherwise any returns when a matching message is available or any watched member is ready; all ignores messages and partial completion and returns ready when every watched member is no longer running. Both wait only until their condition is met or the timeout expires; cancellation rejects the wait. Handle alerts/gaps (including unconfirmed_wakes) yourself, do not busy-poll, and restart the Sidecar if needed to restore automatic wakeup.';
+
+/** Reused constants keep exact text checks out of the assertions above; this pins the behavioral limits. */
+function expectActiveWakeHint(hint: unknown): void {
+  expect(hint).toEqual(expect.any(String));
+  const text = hint as string;
+  expect(text).toContain('healthy team-wake consumer');
+  expect(text).toContain('bound Lead for this board');
+  expect(text).toContain('Handle alerts and gaps (including unconfirmed_wakes) first');
+  expect(text).toContain('if only waiting remains');
+  expect(text).toContain('end your turn for automatic wakeup');
+  expect(text).toContain('On this automatic-wakeup path');
+  expect(text).toMatch(/host timers, alarms or scheduled checks/);
+  expect(text).toMatch(/never sleep, busy-wait or poll/);
+  expect(text).toContain('Explicit user-requested scheduled tasks still apply.');
+  expect(text).not.toContain('Otherwise fall back to team_external_wait');
+  expect(text).not.toContain('ordinary CLI wait');
+  expect(text).not.toMatch(/keep polling/i);
+}
+
+function expectDegradedWakeHint(hint: unknown): void {
+  expect(hint).toEqual(expect.any(String));
+  const text = hint as string;
+  expect(text).toContain('not healthy');
+  expect(text).toContain('no automatic wakeup may arrive');
+  expect(text).toContain('team_external_wait');
+  expect(text).toContain('ordinary CLI wait semantics');
+  expect(text).toMatch(/may return immediately/);
+  expect(text).toContain('it is not guaranteed to block');
+  expect(text).toContain('both modes may return immediately. With no watched members both return ready.');
+  expect(text).toContain('Otherwise any returns when a matching message is available or any watched member is ready;');
+  expect(text).toContain('all ignores messages and partial completion and returns ready when every watched member is no longer running.');
+  expect(text).toContain('Both wait only until their condition is met or the timeout expires; cancellation rejects the wait.');
+  expect(text).toContain('alerts/gaps (including unconfirmed_wakes)');
+  expect(text).toContain('do not busy-poll');
+  expect(text).toContain('restart the Sidecar if needed to restore automatic wakeup');
+  expect(text).not.toMatch(/keep polling/i);
+  expect(text).not.toContain('blocked like the CLI fallback');
+  expect(text).not.toContain('never sleep, busy-wait or poll');
+  expect(text).not.toContain('return when a watched member is ready or a matching message arrives');
+  expect(text).not.toContain('otherwise it blocks until timeout');
+}
+
+/** Degraded wait results are time-qualified: the verdict was captured when the wait began. */
+function expectDegradedWaitHint(hint: unknown): void {
+  expectDegradedWakeHint(hint);
+  expect(hint).toEqual(expect.any(String));
+  const text = hint as string;
+  expect(text).toContain('when this wait began');
+  expect(text).toContain('may be refreshed before this result returns');
+  expect(text).toContain('if that refresh fails, the wait-entry snapshot is retained');
+  expect(text).toContain('A ready sidecar_health does not by itself prove the Lead is still bound or that wake_failures/notices_dropped alerts are absent');
+  expect(text).toContain('do not treat sidecar_wake_degraded alone as proof the consumer is still unhealthy');
+  expect(text).toContain('Re-apply the normal automatic-wakeup conditions: healthy team-wake consumer, bound Lead for this board, alerts and gaps (including unconfirmed_wakes) handled, and only waiting remains.');
+  expect(text).toContain('Use team_external_wait only if the wake is still degraded after that check and you still need to wait.');
+  expect(text).not.toContain('Use team_external_wait instead of ending your turn');
+  expect(text).not.toContain('automatic wakeup is restored');
+  expect(text).not.toContain('refreshed at return');
+  expect(text).not.toContain('may already show ready');
+  expect(text).not.toMatch(/\bis (?:still |currently )?not healthy\b/i);
+  expect(text).not.toContain('Sidecar wake is enabled but its consumer is not healthy');
+}
+
 describe('team-wake Sidecar anti-regression guard', () => {
   it('returns the Sidecar hint and a non-blocking wait when the Sidecar is active and Lead is bound', async () => {
     const provider = await fakeProvider({ text: 'Holding the turn.', held: true });
@@ -1646,8 +1714,10 @@ describe('team-wake Sidecar anti-regression guard', () => {
       member_id: 'ext:worker',
       status: 'running',
       sidecar_wake_active: true,
-      hint: 'Sidecar wake is active; end your turn instead of calling team_external_wait.',
+      hint: ACTIVE_SPAWN_HINT,
     });
+    expect(spawned.body).not.toHaveProperty('sidecar_wake_degraded');
+    expectActiveWakeHint(spawned.body.hint);
     await waitForMemberRunning(session.client, session.workspace);
 
     // One event the consumer never acknowledged must still reach the Lead.
@@ -1684,7 +1754,7 @@ describe('team-wake Sidecar anti-regression guard', () => {
       body: {
         reason: 'sidecar_wake_active',
         sidecar_wake_active: true,
-        hint: 'Sidecar wake is active for this board; end your turn and wait for automatic wakeup.',
+        hint: ACTIVE_WAIT_HINT,
         messages: [],
         // Cursor is the queue head; the unconfirmed gap stays scoped to this Lead.
         cursor: foreignEvent.eventId,
@@ -1699,6 +1769,8 @@ describe('team-wake Sidecar anti-regression guard', () => {
         },
       },
     });
+    expect(waited.body).not.toHaveProperty('sidecar_wake_degraded');
+    expectActiveWakeHint(waited.body.hint);
     const unconfirmed = waited.body.unconfirmed_wakes as {
       eventId?: string;
       boardId?: string;
@@ -1728,8 +1800,10 @@ describe('team-wake Sidecar anti-regression guard', () => {
     expect(messaged.body).toMatchObject({
       member_id: 'ext:worker',
       sidecar_wake_active: true,
-      hint: 'Sidecar wake is active; end your turn instead of calling team_external_wait.',
+      hint: ACTIVE_SPAWN_HINT,
     });
+    expect(messaged.body).not.toHaveProperty('sidecar_wake_degraded');
+    expectActiveWakeHint(messaged.body.hint);
 
     const killed = await callTool(session.client, 'team_external_kill', {
       workspace_root: session.workspace,
@@ -1749,6 +1823,7 @@ describe('team-wake Sidecar anti-regression guard', () => {
       const spawned = await callTool(session.client, 'team_external_spawn', spawnRequest(session.workspace));
       expect(spawned.error, 'sidecar=' + sidecar).toBe(false);
       expect(spawned.body.sidecar_wake_active).toBeUndefined();
+      expect(spawned.body).not.toHaveProperty('sidecar_wake_degraded');
       expect(spawned.body.hint).toBeUndefined();
       await waitForMemberRunning(session.client, session.workspace);
 
@@ -1760,6 +1835,7 @@ describe('team-wake Sidecar anti-regression guard', () => {
       });
       expect(messaged.error).toBe(false);
       expect(messaged.body.sidecar_wake_active).toBeUndefined();
+      expect(messaged.body).not.toHaveProperty('sidecar_wake_degraded');
       expect(messaged.body.hint).toBeUndefined();
 
       const startedAt = Date.now();
@@ -1773,6 +1849,8 @@ describe('team-wake Sidecar anti-regression guard', () => {
       expect(waited.error).toBe(false);
       expect(waited.body).toMatchObject({ reason: 'timeout', messages: [] });
       expect(waited.body.sidecar_wake_active).toBeUndefined();
+      expect(waited.body).not.toHaveProperty('sidecar_wake_degraded');
+      expect(waited.body.hint).toBeUndefined();
       expect(elapsed).toBeGreaterThanOrEqual(900);
 
       await callTool(session.client, 'team_external_kill', {
@@ -1815,7 +1893,8 @@ describe('team-wake Sidecar anti-regression guard', () => {
       expect(spawned.error, item.label).toBe(false);
       expect(spawned.body.sidecar_wake_active, item.label).toBe(false);
       expect(spawned.body.sidecar_wake_degraded, item.label).toBe(true);
-      expect(spawned.body.hint, item.label).toContain('not healthy');
+      expect(spawned.body.hint, item.label).toBe(DEGRADED_SPAWN_HINT);
+      expectDegradedWakeHint(spawned.body.hint);
       await waitForMemberRunning(session.client, session.workspace);
 
       const startedAt = Date.now();
@@ -1841,18 +1920,110 @@ describe('team-wake Sidecar anti-regression guard', () => {
           unconfirmed_total: 1,
         },
       });
-      expect(waited.body.hint, item.label).toContain('blocked like the CLI fallback');
+      expect(waited.body.hint, item.label).toBe(DEGRADED_WAIT_HINT);
+      expectDegradedWaitHint(waited.body.hint);
       const unconfirmed = waited.body.unconfirmed_wakes as { eventId?: string }[];
       expect(unconfirmed.map((event) => event.eventId), item.label).toEqual([wakeEvent.eventId]);
       expect(elapsed, item.label).toBeGreaterThanOrEqual(900);
 
-      await callTool(session.client, 'team_external_kill', {
+      const killed = await callTool(session.client, 'team_external_kill', {
         workspace_root: session.workspace,
         board_id: BOARD_ID,
         member_id: 'ext:worker',
       });
+      expect(killed.error, item.label).toBe(false);
+      // Degraded results follow ordinary wait semantics: once no watched member
+      // is running, any/all return ready immediately instead of blocking.
+      for (const mode of ['any', 'all'] as const) {
+        const immediateStarted = Date.now();
+        const immediate = await callTool(session.client, 'team_external_wait', {
+          workspace_root: session.workspace,
+          board_id: BOARD_ID,
+          mode,
+          timeout_seconds: 5,
+        });
+        expect(immediate.error, item.label + ' ' + mode).toBe(false);
+        expect(immediate.body, item.label + ' ' + mode).toMatchObject({
+          reason: 'ready',
+          messages: [],
+          sidecar_wake_active: false,
+          sidecar_wake_degraded: true,
+          hint: DEGRADED_WAIT_HINT,
+        });
+        expect(Date.now() - immediateStarted, item.label + ' ' + mode).toBeLessThan(1000);
+        expectDegradedWaitHint(immediate.body.hint);
+      }
     }
   }, 120_000);
+
+  it('keeps the degraded-at-start verdict and uses a start-qualified hint when the consumer recovers during the wait', async () => {
+    const root = tempRoot();
+    const home = join(root, 'home');
+    mkdirSync(home, { recursive: true });
+    enableSidecar(home);
+    // Wake health resolves the user home lazily; point it at this isolated fixture.
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('USERPROFILE', home);
+    flushWakeHome();
+    try {
+      writeModels(root, { agent: modelEntry() });
+      const board = boardFor(root);
+      await bindNativeMember(board, { conversationId: randomUUID(), memberId: 'lead', role: 'lead' });
+      const stream = controlledStream();
+      // This case supplies its own wake consumer state; never let a late completion
+      // write a real-home wake after the isolated HOME is restored.
+      const runtime = runtimeFor(stream.streamFn, {}, { wakeWriter: async () => undefined });
+      const member = await runtime.spawn(board, spawnArgs());
+      await waitFor(() => stream.count() === 1, 'the held provider request');
+
+      // No consumer heartbeat exists yet, so this wait begins in the degraded 'starting' state.
+      const originalWait = runtime.wait.bind(runtime);
+      let markEntered = (): void => undefined;
+      const enteredWait = new Promise<void>((resolve) => { markEntered = () => resolve(); });
+      runtime.wait = async (waitBoard, waitArgs, signal) => {
+        markEntered();
+        return originalWait(waitBoard, waitArgs, signal);
+      };
+      const context = {
+        resolveWorkspace: async () => root,
+        boardFor: async () => board,
+        externalRuntime: async () => runtime,
+        assertActive: () => undefined,
+        maxTasks: 256,
+      } as unknown as ToolContext;
+      const { dispatchMemberTool } = registerMemberTools(context);
+      const pending = dispatchMemberTool('team_external_wait', {
+        workspace_root: root,
+        board_id: BOARD_ID,
+        member_ids: [member.member_id],
+        timeout_seconds: 5,
+      }, new AbortController().signal);
+
+      // dispatchMemberTool has already captured the degraded state before entering wait.
+      await enteredWait;
+      writeWakeConsumerState(home);
+      const recovered = await readWakeConsumerHealth({ boardId: BOARD_ID });
+      expect(recovered).toMatchObject({ status: 'ready', ready: true, degraded: false });
+      stream.finish('Finished after the consumer recovered.');
+      const waited = (await pending) as Record<string, unknown>;
+
+      // The verdict stays degraded because the wait began degraded, while the refreshed
+      // snapshot must show that the consumer had recovered before this result returned.
+      expect(waited).toMatchObject({
+        reason: 'ready',
+        sidecar_wake_active: false,
+        sidecar_wake_degraded: true,
+        sidecar_health: { status: 'ready', ready: true, degraded: false },
+      });
+      const hint = String(waited.hint);
+      expect(hint).toMatch(/when this wait began/i);
+      expect(hint).not.toMatch(/\bis (?:still |currently )?not healthy\b/i);
+      expect(hint).not.toContain('Sidecar wake is enabled but its consumer is not healthy');
+    } finally {
+      vi.unstubAllEnvs();
+      flushWakeHome();
+    }
+  }, 40_000);
 
   it('reports a redacted wake-write failure on the next wait instead of silently dropping it', async () => {
     const root = tempRoot();
@@ -1897,14 +2068,232 @@ describe('team-wake Sidecar anti-regression guard', () => {
     expect(runtime.wakeAlerts(board).wake_failures).toEqual([]);
   }, 60_000);
 
-  it('documents team_external_wait as the CLI and Sidecar-disabled fallback', async () => {
+  it('bypasses a healthy Sidecar fast path while wake failures or dropped notices are pending', async () => {
+    const root = tempRoot();
+    const home = join(root, 'home');
+    mkdirSync(home, { recursive: true });
+    enableSidecar(home);
+    writeWakeConsumerState(home);
+    const board = boardFor(root);
+    await bindNativeMember(board, { conversationId: randomUUID(), memberId: 'lead', role: 'lead' });
+    const wakeFailure = {
+      member_id: 'ext:worker',
+      kind: 'completed' as const,
+      at: '2026-12-16T00:00:00.000Z',
+      message: 'the wake queue write failed',
+    };
+    const cases = [
+      { label: 'no alerts', alerts: { wake_failures: [] as typeof wakeFailure[], notices_dropped: 0 }, fast: true },
+      { label: 'wake_failures alert', alerts: { wake_failures: [wakeFailure], notices_dropped: 0 }, fast: false },
+      { label: 'notices_dropped alert', alerts: { wake_failures: [] as typeof wakeFailure[], notices_dropped: 2 }, fast: false },
+      { label: 'both alerts', alerts: { wake_failures: [wakeFailure], notices_dropped: 2 }, fast: false },
+    ];
+
+    // Wake health resolves the user home lazily; point it at the isolated fixture for this case.
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('USERPROFILE', home);
+    flushWakeHome();
+    try {
+      for (const item of cases) {
+        let waited = false;
+        const runtime = {
+          wakeAlerts: () => item.alerts,
+          status: async () => ({ members: [] }),
+          wait: async (_board: TaskBoard, args: unknown) => {
+            waited = true;
+            expect(args).toMatchObject({ timeoutSeconds: 1 });
+            return {
+              reason: 'ready',
+              members: [],
+              messages: [],
+              ...(item.alerts.wake_failures.length === 0 ? {} : { wake_failures: item.alerts.wake_failures }),
+              ...(item.alerts.notices_dropped === 0 ? {} : { notices_dropped: item.alerts.notices_dropped }),
+            };
+          },
+        } as unknown as ExternalRuntime;
+        const context = {
+          resolveWorkspace: async () => root,
+          boardFor: async () => board,
+          externalRuntime: async () => runtime,
+          assertActive: () => undefined,
+          maxTasks: 256,
+        } as unknown as ToolContext;
+        const { dispatchMemberTool } = registerMemberTools(context);
+        const result = (await dispatchMemberTool('team_external_wait', {
+          workspace_root: root,
+          board_id: BOARD_ID,
+          timeout_seconds: 1,
+        }, new AbortController().signal)) as Record<string, unknown>;
+        if (item.fast) {
+          expect(result.reason, item.label).toBe('sidecar_wake_active');
+          expect(result.sidecar_wake_active, item.label).toBe(true);
+          expect(result.hint, item.label).toBe(ACTIVE_WAIT_HINT);
+          expect(waited, item.label).toBe(false);
+          continue;
+        }
+        expect(waited, item.label).toBe(true);
+        expect(result.reason, item.label).toBe('ready');
+        expect(result.sidecar_wake_active, item.label).toBeUndefined();
+        expect(result.wake_failures, item.label).toEqual(item.alerts.wake_failures.length === 0 ? undefined : item.alerts.wake_failures);
+        expect(result.notices_dropped, item.label).toBe(item.alerts.notices_dropped === 0 ? undefined : item.alerts.notices_dropped);
+      }
+    } finally {
+      vi.unstubAllEnvs();
+      flushWakeHome();
+    }
+  }, 30_000);
+
+  it('documents team_external_wait fallback, immediate results, and degraded-only scope', async () => {
     const session = await openSession({ sidecar: true });
     const { tools } = await session.client.listTools();
     const wait = tools.find((tool) => tool.name === 'team_external_wait');
     expect(wait).toBeDefined();
-    expect(wait?.description).toContain('CLI');
-    expect(wait?.description).toContain('Sidecar');
-    expect(wait?.description).toContain('returns immediately without blocking');
+    const description = wait?.description ?? '';
+    expect(description).toContain('CLI');
+    expect(description).toContain('Sidecar');
+    expect(description).toContain('returns immediately without blocking');
+    expect(description).toContain('reason sidecar_wake_active');
+    expect(description).toContain('healthy team-wake consumer');
+    expect(description).toContain('bound Lead for this board');
+    expect(description).toContain('pending wake_failures or notices_dropped alerts');
+    expect(description).toContain('handle alerts and gaps (including unconfirmed_wakes) first');
+    expect(description).toContain('end your turn for automatic wakeup if only waiting remains');
+    expect(description).toContain('On that automatic-wakeup path, do not set host timers, alarms or scheduled checks as a fallback; never sleep, busy-wait or poll.');
+    expect(description).toContain('Explicit user-requested scheduled tasks still apply.');
+    expect(description).toContain('Otherwise it runs the ordinary CLI wait (default mode any, timeout 120s default, min 1s, max 170s)');
+    expect(description).toContain('A watched member is ready when its status is not running (ready means status != running).');
+    expect(description).toContain('With no watched members (including an empty board), both modes return reason ready immediately.');
+    expect(description).toContain('Mode any returns immediately with reason ready when any watched member is ready (or none are watched), else reason message when a matching message is already waiting');
+    expect(description).toContain('otherwise it blocks until a matching message or any watched member becomes ready');
+    expect(description).toContain('Mode all ignores messages and partial completion while any watched member is still running');
+    expect(description).toContain('it returns reason ready immediately only when none are watched or every watched member is no longer running');
+    expect(description).toContain('otherwise it blocks until that condition is met');
+    expect(description).not.toContain('never ends on a single message');
+    expect(description).not.toContain('one member finishing');
+    expect(description).not.toContain('all watched members are ready or none are watched');
+    expect(description).toContain('Either mode returns reason timeout when the timeout expires; cancellation rejects the wait with an error.');
+    expect(description).not.toContain('member state change');
+    expect(description).not.toContain('blocks until a relevant message');
+    expect(description).not.toMatch(/blocks as the CLI fallback/i);
+    expect(description).not.toMatch(/keep polling/i);
+    expect(description).toContain('Only when the Sidecar is enabled and the Lead is bound but its consumer was not healthy when this wait began does the result also include sidecar_wake_degraded with the pending unconfirmed_wakes gap; this records the state at wait entry.');
+    expect(description).toContain('The returned sidecar_health, when present, may be refreshed before the result returns; if that refresh fails, it retains the wait-entry snapshot.');
+    expect(description).toContain('A ready sidecar_health does not by itself prove the Lead is still bound or that wake_failures/notices_dropped alerts are absent, so do not treat sidecar_wake_degraded alone as proof the consumer is still unhealthy.');
+    expect(description).toContain('Re-apply the normal automatic-wakeup conditions: healthy team-wake consumer, bound Lead for this board, alerts and gaps (including unconfirmed_wakes) handled, and only waiting remains.');
+    expect(description).toContain('Use team_external_wait only if the wake is still degraded after that check and you still need to wait.');
+    expect(description).not.toContain('is refreshed at return');
+    expect(description).not.toContain('automatic wakeup is restored');
+    expect(description).not.toContain('do not continue degraded waiting');
+    expect(description).toContain('Degraded mode uses this same team_external_wait tool and ordinary CLI wait semantics: it may return immediately or block, so do not assume it blocks or busy-poll');
+    expect(description).toContain('handle alerts and gaps (including unconfirmed_wakes); restart the Sidecar if needed to restore automatic wakeup.');
+    expect(description).not.toContain('unconfirmed_wakes), or restart the Sidecar');
+    expect(description).not.toContain('but its consumer is unhealthy does the result');
+    expect(description).not.toContain('Degraded mode uses this same team_external_wait tool and ordinary CLI wait semantics: it may return immediately or block, so do not assume it blocks or busy-poll; handle alerts and gaps (including unconfirmed_wakes), or restart');
+  }, 40_000);
+});
+
+describe('team_external_wait ordinary semantics', () => {
+  it('returns immediately with no watched members, lets any finish first, waits for all, times out and rejects cancellation', async () => {
+    const root = tempRoot();
+    writeModels(root, { agent: modelEntry() });
+    const board = boardFor(root);
+    const stream = controlledStream();
+    const runtime = runtimeFor(stream.streamFn);
+
+    // Nothing to watch: both modes return ready immediately instead of blocking.
+    for (const mode of ['any', 'all'] as const) {
+      const startedAt = Date.now();
+      expect(await runtime.wait(board, { mode, timeoutSeconds: 5 }))
+        .toMatchObject({ reason: 'ready', members: [], messages: [] });
+      expect(Date.now() - startedAt, mode).toBeLessThan(1000);
+    }
+
+    const alpha = controlledStream();
+    const beta = controlledStream();
+    const a = await runtime.spawn(board, spawnArgs({ name: 'alpha', streamFn: alpha.streamFn }));
+    const b = await runtime.spawn(board, spawnArgs({ name: 'beta', streamFn: beta.streamFn }));
+    await waitFor(() => alpha.count() === 1 && beta.count() === 1, 'both provider streams');
+
+    // Cancellation rejects separately; it is neither ready nor timeout.
+    const abort = new AbortController();
+    const aborted = expect(runtime.wait(board, { memberIds: [a.member_id], timeoutSeconds: 5 }, abort.signal)).rejects.toMatchObject({
+      code: 'TEAM_INVALID_ARGUMENT',
+      message: 'The external teammate wait was cancelled.',
+    });
+    abort.abort();
+    await aborted;
+
+    // any returns as soon as one watched member is ready.
+    const any = runtime.wait(board, { memberIds: [a.member_id, b.member_id], mode: 'any', timeoutSeconds: 5 });
+    // all still blocks: only one member is ready and the other is running.
+    const allStarted = Date.now();
+    const all = runtime.wait(board, { memberIds: [a.member_id, b.member_id], mode: 'all', timeoutSeconds: 1 });
+    alpha.finish('Alpha done.');
+    expect(await any).toMatchObject({
+      reason: 'ready',
+      members: [{ status: 'idle' }, { status: 'running' }],
+    });
+    expect(await all).toMatchObject({
+      reason: 'timeout',
+      members: [{ status: 'idle' }, { status: 'running' }],
+    });
+    expect(Date.now() - allStarted).toBeGreaterThanOrEqual(900);
+
+    // all is satisfied by a single watched member once that member is ready;
+    // readiness means status is not running, not that more than one member exists.
+    const oneStarted = Date.now();
+    expect(await runtime.wait(board, { memberIds: [a.member_id], mode: 'all', timeoutSeconds: 5 }))
+      .toMatchObject({ reason: 'ready', members: [{ status: 'idle' }] });
+    expect(Date.now() - oneStarted).toBeLessThan(1000);
+
+    beta.finish('Beta done.');
+    await waitForIdle(runtime, board, a.member_id);
+    await waitForIdle(runtime, board, b.member_id);
+    // Once every watched member is ready, both modes return immediately.
+    for (const mode of ['any', 'all'] as const) {
+      const startedAt = Date.now();
+      expect(await runtime.wait(board, { memberIds: [a.member_id, b.member_id], mode, timeoutSeconds: 5 }))
+        .toMatchObject({ reason: 'ready', members: [{ status: 'idle' }, { status: 'idle' }] });
+      expect(Date.now() - startedAt, mode).toBeLessThan(1000);
+    }
+  }, 40_000);
+
+  it('ends any on a matching message while all ignores messages and partial completion until every watched member is ready', async () => {
+    const root = tempRoot();
+    writeModels(root, { agent: modelEntry({ allowedTools: ['team_send_message'] }) });
+    const board = boardFor(root);
+    await bindNativeMember(board, { conversationId: randomUUID(), memberId: 'lead', role: 'lead' });
+    const stream = controlledStream();
+    const runtime = runtimeFor(stream.streamFn, {}, { wakeWriter: async () => undefined });
+    const member = await runtime.spawn(board, spawnArgs());
+    await waitFor(() => stream.count() === 1, 'the spawn provider request');
+
+    // A matching message ends any immediately with that message.
+    const anyStarted = Date.now();
+    const any = runtime.wait(board, { memberIds: [member.member_id], mode: 'any', timeoutSeconds: 5 });
+    stream.toolCall({ toolName: 'team_send_message', args: { to: 'lead', message: 'Partial update.' } });
+    expect(await any).toMatchObject({
+      reason: 'message',
+      messages: [{ member_id: member.member_id, summary: 'Partial update.' }],
+    });
+    expect(Date.now() - anyStarted).toBeLessThan(4000);
+    await waitFor(() => stream.count() === 2, 'the next provider round after the tool result');
+
+    // all ignores that message: the member is still running and must settle first.
+    const all = runtime.wait(board, { memberIds: [member.member_id], mode: 'all', timeoutSeconds: 10 });
+    stream.toolCall({ toolName: 'team_send_message', args: { to: 'lead', message: 'Update while running.' } });
+    await waitFor(() => stream.count() === 3, 'the second tool result round');
+    const early = await Promise.race([
+      all.then(() => 'resolved'),
+      new Promise<string>((resolve) => setTimeout(() => resolve('pending'), 150)),
+    ]);
+    expect(early).toBe('pending');
+    stream.finish('All done.');
+    expect(await all).toMatchObject({
+      reason: 'ready',
+      members: [{ status: 'idle' }],
+      messages: [{ member_id: member.member_id, summary: 'Update while running.' }],
+    });
   }, 40_000);
 });
 

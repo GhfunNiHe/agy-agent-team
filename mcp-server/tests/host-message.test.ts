@@ -13,6 +13,7 @@ import { beforeAll, describe, expect, it, vi } from "vitest";
 import type { UiNode, UiTask } from "../src/ui/contract.js";
 
 const ERROR_TEXT = "宿主连接不可用，无法联系 lead。";
+const UNAVAILABLE_TEXT = "当前视图不能向对话发送消息。请在对话中手动联系 Lead。";
 
 // Only what these clicks touch. Listeners are arrays, as in the DOM, so duplicate
 // registrations would fire twice and fail the single-send assertions.
@@ -25,6 +26,7 @@ class Control {
   className = "";
   id = "";
   hidden = false;
+  disabled = false;
   textContent = "";
   replaceCalls = 0;
   parent?: Control;
@@ -47,7 +49,7 @@ class Control {
   removeAttribute(name: string) { this.attrs.delete(name); }
   toggleAttribute(name: string, on?: boolean) { if (on ?? !this.attrs.has(name)) this.attrs.set(name, ""); else this.attrs.delete(name); }
   addEventListener(name: string, listener: () => void) { this.listeners.set(name, [...(this.listeners.get(name) ?? []), listener]); }
-  click() { for (const listener of this.listeners.get("click") ?? []) listener(); }
+  click() { if (!this.disabled) for (const listener of this.listeners.get("click") ?? []) listener(); }
   querySelectorAll(sel: string): Control[] {
     return this.children.flatMap(child => [
       ...(child.tag === sel || (sel.startsWith(".") && child.classList.contains(sel.slice(1))) ? [child] : []),
@@ -89,7 +91,11 @@ beforeAll(async () => {
     plugins: [{ name: "simulated-mcp-app-host", setup(plugin) {
       plugin.onResolve({ filter: /^@modelcontextprotocol\/ext-apps$/ }, () => ({ path: "host-app", namespace: "host-app" }));
       plugin.onLoad({ filter: /.*/, namespace: "host-app" }, () => ({ contents: [
-        "export class App { sendMessage(params) { return globalThis.__host.sendMessage(params); } }",
+        "export class App {",
+        "  getHostCapabilities() { return globalThis.__host.capabilities; }",
+        "  sendMessage(params) { return globalThis.__host.sendMessage(params); }",
+        "  updateModelContext(params) { return globalThis.__host.updateModelContext(params); }",
+        "}",
         "export class PostMessageTransport {}",
       ].join("\n") }));
     } }],
@@ -97,7 +103,7 @@ beforeAll(async () => {
   boardViews = new Script(outputFiles[0]!.text + "\nBoardViews;");
 });
 
-function mount() {
+function mount(capabilities: Record<string, unknown> | null = { message: { text: {} } }) {
   const nodes = new Map<string, Control>();
   const document = {
     documentElement: new Control("html"),
@@ -110,7 +116,7 @@ function mount() {
     querySelectorAll: () => [],
   };
   document.documentElement.dataset.navigation = "keyboard"; // reduced motion; no WAAPI/geometry
-  const host = { sendMessage: vi.fn() };
+  const host = { capabilities: capabilities ?? undefined, sendMessage: vi.fn(), updateModelContext: vi.fn() };
   const views = boardViews.runInNewContext({
     document,
     window: {
@@ -180,7 +186,8 @@ function openRecovery(fixture: Fixture, task: UiTask, node: UiNode, runtimeConne
 }
 
 const buttons: Array<{ name: string; label: string; text: string; open(fixture: Fixture): Control }> = [
-  { name: "chrome · 请 Lead 打开", label: "请 Lead 打开", text: "请调用 team_ui_open 打开任务看板。", open: openChrome },
+  { name: "chrome · 请 Lead 打开", label: "请 Lead 打开",
+    text: "请确认项目及看板，并用明确的 workspace_root 和 board_id 调用 team_ui_open。", open: openChrome },
   { name: "drawer · 请 Lead 换模型重试", label: "请 Lead 换模型重试",
     text: "请为任务 T-42（核对 host 消息 <Lead>）换模型重试。", open: f => openRecovery(f, externalTask, externalNode, false) },
   { name: "drawer · 发给 Lead 处理", label: "发给 Lead 处理",
@@ -201,6 +208,29 @@ describe("OBS-11 quick host-message buttons", () => {
     await setImmediate();
     expectSentOnce(fixture, text);
     if (rejected) expectErrorToast(fixture); else expectQuiet(fixture);
+  });
+
+  it.each(buttons)("$name is disabled outside a conversation", async ({ label, open }) => {
+    const fixture = mount({ serverTools: {} });
+    const root = open(fixture);
+    expect(root.text).toContain(UNAVAILABLE_TEXT);
+    const button = root.querySelectorAll("button").find(node => node.textContent === label);
+    expect(button?.disabled).toBe(true);
+    clickButton(root, label);
+    await setImmediate();
+    expect(fixture.host.sendMessage).not.toHaveBeenCalled();
+    expect(fixture.host.updateModelContext).not.toHaveBeenCalled();
+    expectQuiet(fixture);
+  });
+
+  it("allows a local retry of board discovery without messaging Lead", () => {
+    const fixture = mount({ serverTools: {} });
+    const recoverBoard = vi.fn();
+    fixture.ctx.state.statusKind = "needs_selection";
+    fixture.views.createChromeView(fixture.ctx, { recoverBoard }).renderStatus();
+    clickButton(fixture.ctx.elements.statusLayer, "重试");
+    expect(recoverBoard).toHaveBeenCalledOnce();
+    expect(fixture.host.sendMessage).not.toHaveBeenCalled();
   });
 });
 
@@ -223,10 +253,24 @@ describe("OBS-11 shared sendHostMessage", () => {
   });
 
   it.each([
+    { name: "no SDK handshake", capabilities: null },
+    { name: "no message capability", capabilities: { serverTools: {} } },
+    { name: "context updates only", capabilities: { updateModelContext: { text: {} } } },
+    { name: "message without text", capabilities: { message: { image: {} } } },
+    { name: "empty message modalities", capabilities: { message: {} } },
+  ])("declines $name without attempting a protocol request", async ({ capabilities }) => {
+    const fixture = mount(capabilities);
+    await fixture.ctx.sendHostMessage("不应发送");
+    expect(fixture.host.sendMessage).not.toHaveBeenCalled();
+    expect(fixture.host.updateModelContext).not.toHaveBeenCalled();
+    expect(fixture.ctx.elements.toast.text).toBe(UNAVAILABLE_TEXT);
+  });
+
+  it.each([
     { accepted: true, rejected: false },
     { accepted: false, rejected: true },
   ])("Sidecar returns $accepted: one prompt, never MCP", async ({ accepted, rejected }) => {
-    const fixture = mount();
+    const fixture = mount({});
     const sendHostPrompt = vi.fn(async (_text: string) => accepted);
     fixture.ctx.state.sidecarBridge = { sendHostPrompt };
     const text = "请处理任务 T-77（清点原生任务）。";

@@ -148,7 +148,7 @@ function mount() {
   const ctx = {
     state, elements, callServerTool, avatarFor: () => undefined, showToast: vi.fn(),
     findNode: () => state.snapshot.nodes[0], findTask: (id: string) => state.snapshot.tasks.find(task => task.id === id) ?? null,
-    app: { sendMessage: callServerTool },
+    app: { sendMessage: callServerTool, getHostCapabilities: () => ({ message: { text: {} } }) },
   };
   return { ctx, state, views, control, copy, callServerTool, documentFocus };
 }
@@ -175,7 +175,7 @@ function policyFixture() {
     workspacePatch: { defaultMaxTurns: 15, allowLeaderAutoContinue: false },
     effective: { defaultMaxTurns: 15, continueTurnIncrement: 30, allowLeaderAutoContinue: false },
   } };
-  return { policy, state, control, turns, increment, scope, response, callServerTool };
+  return { policy, state, ctx, views, control, turns, increment, scope, response, callServerTool };
 }
 
 describe("runtime policy scope, pending changes and request sequencing", () => {
@@ -228,11 +228,11 @@ describe("runtime policy scope, pending changes and request sequencing", () => {
     // Run the actual navigation functions without starting the unrelated host bootstrap.
     const main = readFileSync(resolve(import.meta.dirname, "../ui/main.ts"), "utf8");
     const source = ts.createSourceFile("main.ts", main, ts.ScriptTarget.Latest, true);
-    const names = ["refreshBoardsForAutoFollow", "selectBoard", "finishBoardSelection"];
+    const names = ["refreshBoardsForAutoFollow", "beginBoardBootstrap", "bootstrapReply", "updateBoardDirectory", "selectBoard", "finishBoardSelection"];
     const methods = source.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text ?? ""));
     expect(methods).toHaveLength(names.length);
     const code = methods.map(node => node.getText(source)).join("\n") + "\nrefreshBoardsForAutoFollow;";
-    const { policy, state, turns, response, callServerTool } = policyFixture();
+    const { policy, state, ctx, views, turns, response, callServerTool } = policyFixture();
     callServerTool.mockResolvedValueOnce(response);
     await policy.loadRuntimePolicy();
     Object.assign(state, { surface: "settings", settingsTab: "orchestration", autoFollowLatestBoard: true });
@@ -241,7 +241,8 @@ describe("runtime policy scope, pending changes and request sequencing", () => {
     const installBoardResult = vi.fn(() => true);
     const tool = vi.fn(async (name: string) => name === "team_ui_bootstrap" ? { boards: [board] } : selection.promise);
     const refresh = new Script(transformSync(code, { loader: "ts" }).code).runInNewContext({
-      state, workspaceGeneration: 0, navigationVersion: 0, callServerTool: tool, installBoardResult,
+      ...views, elements: ctx.elements, setBoardMenu: vi.fn(), setWorkspaceMenu: vi.fn(),
+      state, workspaceGeneration: 0, navigationVersion: 0, directoryVersion: 0, callServerTool: tool, installBoardResult,
       bootstrapArgs: () => ({}), payloadOf: (value: unknown) => value, readBoards: (value: unknown) => value,
       pickAutoFollowCandidate: () => board, hasCurrentRunningMembers: () => false, connectionShown: () => false,
       updateHeader: vi.fn(), hasUnsavedDraft: policy.hasPolicyDraft,

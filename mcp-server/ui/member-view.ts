@@ -1,4 +1,5 @@
 import { type ViewContext } from "./view-context.js";
+import { canSendHostMessage, deliverHostMessage, HOST_MESSAGE_UNAVAILABLE } from "./host-transport.js";
 import { boardDraftKey, registerPendingDraft, settlePendingDraft, writeDraft, type PendingDraftSettlement } from "./draft-stash.js";
 import type { UiNode, UiTask } from "../src/ui/contract.js";
 import { readAvatarImageSrc, renderAvatar, STATE_LABEL, type ResolvedAvatar } from "./avatar-view.js";
@@ -393,7 +394,7 @@ export function createMemberView(ctx: ViewContext, actions: {
     const external = node.kind === "external";
     const runtimeConnected = state.snapshot?.runtime_connected !== false;
     if (external && !runtimeConnected) {
-      wrap.append(note("当前无活跃 MCP 运行时，可发给 Lead 重新拉起"));
+      wrap.append(note("当前无活跃 MCP 运行时，请在对话中联系 Lead 重新拉起。"));
       return wrap;
     }
     if (external && node.can_continue) {
@@ -507,7 +508,7 @@ export function createMemberView(ctx: ViewContext, actions: {
         resizeComposer(input);
       });
       input.addEventListener("keydown", (event) => {
-        if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+        if (event.key === "Enter" && !event.shiftKey && !event.isComposing && canSendHostMessage(app, state.sidecarBridge)) {
           event.preventDefault();
           void relayToLead(node);
         }
@@ -519,8 +520,9 @@ export function createMemberView(ctx: ViewContext, actions: {
       send.addEventListener("click", () => { void relayToLead(node); });
       barRow.append(input, send);
       composer.append(barRow);
-      wrap.append(composer);
-      wrap.append(note("原生成员由宿主 UI 处理消息；此页面不直接调用特权操作。"));
+      const relayHint = note("");
+      relayHint.classList.add("member-relay-hint");
+      wrap.append(composer, relayHint);
     }
     if (external && node.can_kill) {
       const zone = el("div", "danger-zone");
@@ -550,7 +552,8 @@ export function createMemberView(ctx: ViewContext, actions: {
     const interactive = state.standaloneMember === null && state.statusKind === "none";
     const canOperate = interactive && external && runtimeConnected;
     // Host relay works even with no external runtime attached.
-    const canRelay = interactive && (node.kind === "lead" || node.kind === "native");
+    const hostRelay = canSendHostMessage(app, state.sidecarBridge);
+    const canRelay = interactive && (node.kind === "lead" || node.kind === "native") && hostRelay;
     const setDisabled = (action: string, disabled: boolean): void => {
       for (const control of controls) {
         if (control.dataset.memberAction === action) (control as HTMLButtonElement).disabled = disabled;
@@ -564,6 +567,10 @@ export function createMemberView(ctx: ViewContext, actions: {
     setDisabled("send", !canOperate || !node.can_message || state.sending);
     setDisabled("relay", !canRelay || state.relaySending);
     setDisabled("kill", !canOperate || !node.can_kill);
+    const relayHint = elements.memberActions.querySelector<HTMLElement>(".member-relay-hint");
+    if (relayHint) setText(relayHint, hostRelay
+      ? "原生成员由宿主 UI 处理消息；此页面不直接调用特权操作。"
+      : HOST_MESSAGE_UNAVAILABLE + " 草稿可继续编辑或复制。");
     const budgetNote = elements.memberActions.querySelector<HTMLElement>(".member-budget-hint");
     if (budgetNote) {
       const hint = canOperate && node.runtime_live !== false && (isBlocked(node) || node.can_continue) ? budgetHint(node) : null;
@@ -1060,23 +1067,30 @@ export function createMemberView(ctx: ViewContext, actions: {
     state.killArmedUntil = 0;
   }
 
-  function syncComposerAfterSettlement(channel: "direct" | "relay", key: string, settlement: PendingDraftSettlement): void {
-    if (!settlement.clearedLive && !settlement.restoredLive) return;
+  function syncComposerDraft(channel?: "direct" | "relay", key?: string): void {
     if (state.surface !== "member") return;
     const selected = findNode(state.selectedNodeId);
-    if (!selected || draftKey(selected) !== key) return;
-    const selector = channel === "direct" ? "textarea[data-message-input]" : "textarea[data-relay-input]";
+    if (!selected) return;
+    const selectedKey = draftKey(selected);
+    const selectedChannel = selected.kind === "external" ? "direct" : "relay";
+    if ((key !== undefined && key !== selectedKey) || (channel !== undefined && channel !== selectedChannel)) return;
+    const selector = selectedChannel === "direct" ? "textarea[data-message-input]" : "textarea[data-relay-input]";
     const input = elements.memberActions.querySelector<HTMLTextAreaElement>(selector);
     if (!input) return;
-    const next = channel === "direct" ? (state.drafts[key] ?? "") : (state.relayDrafts[key] ?? "");
+    const next = (selectedChannel === "direct" ? state.drafts[selectedKey] : state.relayDrafts[selectedKey]) ?? "";
+    if (next === input.value) return;
     input.value = next;
-    if (settlement.clearedLive) input.style.height = "auto";
+    if (!next) input.style.height = "auto";
     else resizeComposer(input);
+  }
+
+  function syncComposerAfterSettlement(channel: "direct" | "relay", key: string, settlement: PendingDraftSettlement): void {
+    if (settlement.clearedLive || settlement.restoredLive) syncComposerDraft(channel, key);
   }
 
   async function sendMessageToNode(node: UiNode): Promise<void> {
     const token = state.token;
-    if (!token || state.statusKind !== "none" || state.sending || node.kind !== "external" || !node.can_message) return;
+    if (state.destroyed || !token || state.statusKind !== "none" || state.sending || node.kind !== "external" || !node.can_message) return;
     // A stale toolbar may survive a focused re-render; re-check the live node
     // before the optimistic banner moves the draft into a send.
     const live = findNode(node.id);
@@ -1103,7 +1117,7 @@ export function createMemberView(ctx: ViewContext, actions: {
     const optimisticClear = state.surface === "member" && state.selectedNodeId === node.id;
     if (optimisticClear) state.drafts[key] = "";
     const pendingDraft = registerPendingDraft(state, {
-      boardKey: boardDraftKey(state.workspaceRoot, state.boardId),
+      boardKey: boardDraftKey(state.workspaceRoot, state.boardId, token),
       channel: "direct", memberKey: key, original, expectedVersion: draftVersions[key] ?? 0,
     });
     state.sending = true;
@@ -1126,7 +1140,7 @@ export function createMemberView(ctx: ViewContext, actions: {
         view_token: token, ...memberTarget(live), action: "message", message: draft, delivery: state.deliveryMode,
       });
       sentOk = !result.isError;
-      if (!sameMember()) return;
+      if (state.destroyed || !sameMember()) return;
       if (result.isError) {
         optimisticEl?.remove();
         showToast("消息发送失败。", "error");
@@ -1134,7 +1148,9 @@ export function createMemberView(ctx: ViewContext, actions: {
         if (optimisticEl) {
           const tag = optimisticEl.querySelector<HTMLElement>(".member-optimistic-tag");
           if (tag) tag.textContent = "已入队";
-          window.setTimeout(() => optimisticEl?.remove(), 2200);
+          window.setTimeout(() => {
+            if (!state.destroyed) optimisticEl?.remove();
+          }, 2200);
         }
         if (version === state.selectionVersion && state.selectedNodeId === node.id) {
           void memberTranscript?.view.refresh();
@@ -1142,26 +1158,31 @@ export function createMemberView(ctx: ViewContext, actions: {
         showToast(state.deliveryMode === "steering" ? "已发送立刻纠偏指令。" : "已加入本轮后补充队列。", "ok");
       }
     } catch {
-      optimisticEl?.remove();
-      if (sameMember()) showToast("消息发送失败。", "error");
+      if (!state.destroyed) {
+        optimisticEl?.remove();
+        if (sameMember()) showToast("消息发送失败。", "error");
+      }
     } finally {
-      // A reinstall can carry the exact token into fresh maps, even before its
-      // first snapshot arrives. An unchanged map still needs the session guard.
-      const restoredSession = state.draftVersions !== draftVersions && (!state.snapshot || isCurrentMember(node.id, key, state.sessionGeneration));
-      const settlement = settlePendingDraft(state, pendingDraft, sentOk, sameMember() || restoredSession);
-      syncComposerAfterSettlement("direct", key, settlement);
-      if (sameBoard()) {
-        state.sending = false;
-        const selected = findNode(state.selectedNodeId);
-        if (state.surface === "member" && selected) syncActionAvailability(selected);
+      if (!state.destroyed) {
+        // Switching boards can park the send or reinstall its draft in fresh maps.
+        // Only teardown skips settlement entirely.
+        const restoredSession = state.draftVersions !== draftVersions && (!state.snapshot || isCurrentMember(node.id, key, state.sessionGeneration));
+        const settlement = settlePendingDraft(state, pendingDraft, sentOk, sameMember() || restoredSession);
+        syncComposerAfterSettlement("direct", key, settlement);
+        if (sameBoard()) {
+          state.sending = false;
+          const selected = findNode(state.selectedNodeId);
+          if (state.surface === "member" && selected) syncActionAvailability(selected);
+        }
       }
     }
   }
 
   async function relayToLead(node: UiNode): Promise<void> {
-    if (state.statusKind !== "none" || state.relaySending) return;
+    if (state.destroyed || state.statusKind !== "none" || state.relaySending) return;
     const live = findNode(node.id);
     if (!live || live.kind === "external" || live.created_at !== node.created_at || state.standaloneMember !== null) return;
+    if (!canSendHostMessage(app, state.sidecarBridge)) return;
     const token = state.token;
     if (!token) return;
     const key = draftKey(node);
@@ -1176,7 +1197,7 @@ export function createMemberView(ctx: ViewContext, actions: {
     const sameBoard = () => state.token === token && state.sessionGeneration === session && state.relayDraftVersions === draftVersions;
     const sameMember = () => sameBoard() && isCurrentMember(node.id, key, session);
     const pendingRelay = registerPendingDraft(state, {
-      boardKey: boardDraftKey(state.workspaceRoot, state.boardId),
+      boardKey: boardDraftKey(state.workspaceRoot, state.boardId, token),
       channel: "relay", memberKey: key, original, expectedVersion: draftVersions[key] ?? 0,
     });
     state.relaySending = true;
@@ -1184,26 +1205,22 @@ export function createMemberView(ctx: ViewContext, actions: {
     let sentOk = false;
     try {
       const text = "通过宿主转达给 " + node.label + "：" + draft.slice(0, MAX_RELAY_LENGTH);
-      if (state.sidecarBridge !== null) {
-        const ok = await state.sidecarBridge.sendHostPrompt(text);
-        if (!ok) throw new Error("unavailable");
-      } else {
-        const result = await app.sendMessage({ role: "user", content: [{ type: "text", text }] });
-        if (result?.isError === true) throw new Error("unavailable");
-      }
+      if (!await deliverHostMessage(app, state.sidecarBridge, text)) throw new Error("unavailable");
       sentOk = true;
-      if (!sameMember()) return;
+      if (state.destroyed || !sameMember()) return;
       showToast("转达请求已交给宿主。", "ok");
     } catch {
-      if (sameMember()) showToast("转达失败：未连接宿主或宿主不可用，草稿已保留。", "error");
+      if (!state.destroyed && sameMember()) showToast("转达失败：未连接宿主或宿主不可用，草稿已保留。", "error");
     } finally {
-      const restoredSession = state.relayDraftVersions !== draftVersions && (!state.snapshot || isCurrentMember(node.id, key, state.sessionGeneration));
-      const settlement = settlePendingDraft(state, pendingRelay, sentOk, sameMember() || restoredSession);
-      syncComposerAfterSettlement("relay", key, settlement);
-      if (sameBoard()) {
-        state.relaySending = false;
-        const selected = findNode(state.selectedNodeId);
-        if (state.surface === "member" && selected) syncActionAvailability(selected);
+      if (!state.destroyed) {
+        const restoredSession = state.relayDraftVersions !== draftVersions && (!state.snapshot || isCurrentMember(node.id, key, state.sessionGeneration));
+        const settlement = settlePendingDraft(state, pendingRelay, sentOk, sameMember() || restoredSession);
+        syncComposerAfterSettlement("relay", key, settlement);
+        if (sameBoard()) {
+          state.relaySending = false;
+          const selected = findNode(state.selectedNodeId);
+          if (state.surface === "member" && selected) syncActionAvailability(selected);
+        }
       }
     }
   }
@@ -1265,5 +1282,5 @@ export function createMemberView(ctx: ViewContext, actions: {
     });
   }
 
-  return { renderMemberView, syncMemberWorktree, resetKillArm, closeMember, continueBlockedNode };
+  return { renderMemberView, syncMemberWorktree, syncComposerDraft, resetKillArm, closeMember, continueBlockedNode };
 }

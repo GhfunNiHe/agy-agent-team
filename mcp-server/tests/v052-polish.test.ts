@@ -298,10 +298,10 @@ describe("Settings declutter & plugin version", () => {
     expect(TASK_BOARD_HTML).not.toContain("model-doc");
   });
 
-  it("bumps plugin version to 0.7.4 consistently", () => {
+  it("bumps plugin version to 0.7.5 consistently", () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8")) as { version: string };
     const plugin = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "plugin.json"), "utf8")) as { version: string };
-    expect(pkg.version).toBe("0.7.4");
+    expect(pkg.version).toBe("0.7.5");
     expect(plugin.version).toBe(pkg.version);
     expect(PLUGIN_VERSION).toBe(pkg.version);
   });

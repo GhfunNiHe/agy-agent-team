@@ -22,7 +22,7 @@ import {
 } from '../runtime-policy.js';
 import {
   ACTIVITY_STATES, AVATAR_BINDING_KEY_PATTERN, AVATAR_KEY_PATTERN, AVATAR_PACK_ID_PATTERN, AVATAR_PACK_LIMITS,
-  PLUGIN_VERSION, UI_MIME_TYPE, UI_NAME, UI_RESOURCE_URI, type AvatarSettings, type UiNode, type UiOpenResult,
+  PLUGIN_VERSION, UI_MIME_TYPE, UI_NAME, UI_RESOURCE_URI, type AvatarSettings, type UiNode,
 } from '../ui/contract.js';
 import { boardFields, describeTool, externalMemberId, toolResult, validateExternal } from './shared.js';
 import type { ToolContext } from './context.js';
@@ -150,10 +150,10 @@ const uiDoctorFixArgs = uiBoundArgs.extend({
 const appOnly = { ui: { resourceUri: UI_RESOURCE_URI, visibility: ['app'] } };
 export const uiTools: Tool[] = [
   {
-    ...describeTool('team_ui_open', 'Open the approved board in Antigravity’s side panel.', uiOpenArgs, true),
+    ...describeTool('team_ui_open', 'Open the approved board in Antigravity, or restore an existing board when launched without arguments.', uiOpenArgs, true),
     _meta: {
       ui: { resourceUri: UI_RESOURCE_URI, visibility: ['model'] },
-      [AGY_UI_EXTENSION]: { entrypoints: [{ type: 'aux_pane', title: UI_NAME }] },
+      [AGY_UI_EXTENSION]: { entrypoints: [{ type: 'aux_pane', title: UI_NAME }, { type: 'global', title: UI_NAME }] },
     },
   },
   {
@@ -368,29 +368,43 @@ export function registerUiTools(context: ToolContext) {
   async function availableBoards(
     signal: AbortSignal,
     bound?: TaskBoard,
-    options: { includeArchived?: boolean; conversationId?: string; activeWorkspaceRoot?: string } = {},
-  ): Promise<{ boards: AvailableBoard[]; preferred?: AvailableBoard; recommended?: AvailableBoard; activeWorkspaceRoot?: string; workspaces: WorkspaceOption[] }> {
-    const recent = recentBoards();
+    options: { includeArchived?: boolean; conversationId?: string; switchWorkspaceRoot?: string } = {},
+  ): Promise<{
+    boards: AvailableBoard[]; preferred?: AvailableBoard; recommended?: AvailableBoard;
+    activeWorkspaceRoot?: string; workspaces: WorkspaceOption[]; boundInScope: boolean;
+  }> {
     const configured = process.env.AGENT_TEAM_WORKSPACE_ROOT;
-    const hostCandidateRoots = configured === undefined ? await hostRoots(signal) : [configured];
-    const rootlessHost = configured === undefined && hostCandidateRoots.length === 0;
+    const scope = configured === undefined ? await hostRoots(signal) : { kind: 'scoped', roots: [configured] } as const;
+    if (scope.kind === 'unavailable') return { boards: [], workspaces: [], boundInScope: false };
+    const rootlessHost = scope.kind === 'rootless';
+    let boundInScope = rootlessHost;
+    const { switchWorkspaceRoot } = options;
+    const recent = recentBoards();
     const scanOptions = { includeArchived: options.includeArchived === true };
     const roots: string[] = [];
     let activeWorkspaceRoot: string | undefined;
     let scopedWorkspaceRoot: string | undefined;
     let knownWorkspaceRoots: string[] = [];
 
-    if (!rootlessHost) {
-      const candidates = [...hostCandidateRoots];
-      if (bound) candidates.unshift(bound.workspaceRoot);
-      for (const candidate of candidates) {
+    if (scope.kind === 'scoped') {
+      for (const candidate of scope.roots) {
         const workspace = appWorkspace(candidate);
-        if (workspace !== undefined && !roots.some((root) => sameWorkspace(root, workspace))) roots.push(workspace);
-        if (roots.length === 10) break;
+        if (workspace === undefined || roots.some((root) => sameWorkspace(root, workspace))) continue;
+        // A valid view can prioritize its root, but never add an unadvertised one.
+        if (bound && sameWorkspace(workspace, bound.workspaceRoot)) {
+          boundInScope = true;
+          roots.unshift(workspace);
+        } else if (roots.length < 10) {
+          roots.push(workspace);
+        }
+        if (roots.length >= 10 && (!bound || boundInScope)) {
+          roots.length = 10;
+          break;
+        }
       }
       // Honor an explicit request (workspace switch) or the remembered active
       // workspace when it belongs to an approved root; otherwise keep roots[0].
-      const workspaceHint = options.activeWorkspaceRoot ?? readActiveWorkspace()?.workspace_root;
+      const workspaceHint = switchWorkspaceRoot ?? readActiveWorkspace()?.workspace_root;
       const matchedRoot = workspaceHint === undefined ? undefined : roots.find((root) => sameWorkspace(root, workspaceHint));
       activeWorkspaceRoot = matchedRoot ?? roots[0];
       scopedWorkspaceRoot = matchedRoot;
@@ -417,10 +431,10 @@ export function registerUiTools(context: ToolContext) {
       addCandidate(process.cwd());
       const ordered = nonTempCandidates.length > 0 ? nonTempCandidates : tempCandidates;
       knownWorkspaceRoots = ordered.slice(0, 10);
-      if (ordered[0] !== undefined) {
-        activeWorkspaceRoot = ordered[0];
-        roots.push(activeWorkspaceRoot);
-      }
+      const target = switchWorkspaceRoot === undefined ? undefined
+        : knownWorkspaceRoots.find((root) => sameWorkspace(root, switchWorkspaceRoot));
+      activeWorkspaceRoot = target ?? knownWorkspaceRoots[0];
+      if (activeWorkspaceRoot !== undefined) roots.push(activeWorkspaceRoot);
     }
 
     const workspaces: WorkspaceOption[] = knownWorkspaceRoots.map((root) => ({
@@ -435,14 +449,14 @@ export function registerUiTools(context: ToolContext) {
     }
     const matches = (choice: AvailableBoard, root: string, id: string) =>
       sameWorkspace(choice.workspace_root, root) && sameWorkspace(choice.board_id, id);
-    const boundMatchesActive = bound !== undefined
+    const keepBound = switchWorkspaceRoot === undefined && boundInScope && bound !== undefined
       && (activeWorkspaceRoot === undefined || sameWorkspace(bound.workspaceRoot, activeWorkspaceRoot) || !rootlessHost);
-    if (bound && boundMatchesActive && !choices.some((choice) => matches(choice, bound.workspaceRoot, bound.boardId))) {
+    if (bound && keepBound && !choices.some((choice) => matches(choice, bound.workspaceRoot, bound.boardId))) {
       const marker = await isBoardArchived(bound.workspaceRoot, stateDir, bound.boardId).catch(() => null);
       choices.unshift({ workspace_root: bound.workspaceRoot, board_id: bound.boardId, task_count: 0, updated_at: new Date(0).toISOString(),
         ...(marker?.archived ? { archived: true } : {}) });
     }
-    if (signal.aborted) throw new TeamError('TEAM_INVALID_ARGUMENT', 'The request was cancelled.');
+    assertActive(signal);
     const scopedRecent = activeWorkspaceRoot === undefined
       ? recent
       : recent.filter((item) => sameWorkspace(item.workspace_root, activeWorkspaceRoot));
@@ -450,12 +464,30 @@ export function registerUiTools(context: ToolContext) {
       ? choices
       : choices.filter((choice) => sameWorkspace(choice.workspace_root, scopedWorkspaceRoot));
     const recommended = pickPreferredBoard(pool, { conversationId: options.conversationId, recent: scopedRecent });
-    const preferred = bound && boundMatchesActive
-      ? choices.find((choice) => matches(choice, bound.workspaceRoot, bound.boardId))
-      : recommended;
+    const boundChoice = bound && keepBound
+      ? choices.find((choice) => matches(choice, bound.workspaceRoot, bound.boardId)) : undefined;
+    const preferred = bound && !boundInScope && switchWorkspaceRoot === undefined ? undefined : boundChoice ?? recommended;
     const displayed = choices.slice(0, 256);
     if (preferred && !displayed.includes(preferred)) displayed[displayed.length - 1] = preferred;
-    return { boards: displayed, preferred, recommended, activeWorkspaceRoot, workspaces };
+    return { boards: displayed, preferred, recommended, activeWorkspaceRoot, workspaces, boundInScope };
+  }
+
+  async function restoreDiscoveredView(
+    { boards, preferred, activeWorkspaceRoot, workspaces }: Awaited<ReturnType<typeof availableBoards>>,
+    signal: AbortSignal,
+    output: 'app' | 'compact' = 'app',
+  ): Promise<CallToolResult> {
+    if (!preferred) {
+      const wsExtra = workspaces.length >= 2 ? { workspaces } : {};
+      const text = { needs_selection: true };
+      return uiResult(output === 'compact' ? text : { boards, ...text, ...wsExtra }, { text });
+    }
+    const board = await boardFor(preferred, signal);
+    assertActive(signal);
+    const token = openView(board);
+    // team_ui_open is model-visible; leave workspace and menu data app-only.
+    return output === 'compact' ? uiResult({ board_id: board.boardId }, { token })
+      : boardSelection(board, boards, token, workspaces, activeWorkspaceRoot);
   }
 
   // Selection and archive must resolve the exact same set of workspace/board pairs.
@@ -643,13 +675,14 @@ export function registerUiTools(context: ToolContext) {
     switch (name) {
       case 'team_ui_open': {
         const args = validateExternal(uiOpenArgs, rawArgs);
-        let board: TaskBoard;
-        try { board = await boardFor(args, signal); } catch (error) {
-          if (args.workspace_root !== undefined || args.board_id !== undefined || !hasUiHost() || signal.aborted) throw error;
-          const reply: UiOpenResult = { needs_selection: true, message: 'Open the board from chat with its workspace_root and board_id.' };
-          return uiResult({ ...reply });
+        const hosted = hasUiHost();
+        if (hosted && args.workspace_root === undefined && args.board_id === undefined) {
+          // Manual entrypoints pass {}. Discover only existing boards instead of
+          // resolving omitted arguments to a default board and materializing it.
+          return restoreDiscoveredView(await availableBoards(signal), signal, 'compact');
         }
-        if (!hasUiHost()) {
+        const board = await boardFor(args, signal);
+        if (!hosted) {
           const snapshot = await makeUiSnapshot(board, false);
           await rememberBoard(board);
           return toolResult(snapshot);
@@ -666,17 +699,21 @@ export function registerUiTools(context: ToolContext) {
           includeArchived: args.include_archived === true,
           ...(args.conversation_id === undefined ? {} : { conversationId: args.conversation_id }),
         };
-        if (args.switch_workspace_root !== undefined) {
-          const discovery = await availableBoards(signal, bound, opts);
-          const target = discovery.workspaces.find((item) => sameWorkspace(item.workspace_root, args.switch_workspace_root!));
+        const switchWorkspaceRoot = args.switch_workspace_root;
+        if (switchWorkspaceRoot !== undefined) {
+          // Authorize the target and select its board using the same root query.
+          const { boards, preferred, workspaces } = await availableBoards(signal, bound, { ...opts, switchWorkspaceRoot });
+          const target = workspaces.find((item) => sameWorkspace(item.workspace_root, switchWorkspaceRoot));
           if (!target) throw new TeamError('TEAM_UNAUTHORIZED', 'This workspace is unavailable in the current app.');
+          const board = preferred === undefined ? undefined : await boardFor(preferred, signal);
+          assertActive(signal);
           await rememberActiveWorkspace(target.workspace_root);
-          const next = await availableBoards(signal, undefined, { ...opts, activeWorkspaceRoot: target.workspace_root });
-          const wsExtra = next.workspaces.length >= 2 ? { workspaces: next.workspaces } : {};
-          if (!next.preferred) {
+          assertActive(signal);
+          if (!board) {
+            const wsExtra = workspaces.length >= 2 ? { workspaces } : {};
             return uiResult(
               {
-                boards: next.boards,
+                boards,
                 needs_selection: true,
                 workspace_changed: true,
                 active_workspace_root: target.workspace_root,
@@ -685,15 +722,15 @@ export function registerUiTools(context: ToolContext) {
               { text: { needs_selection: true } },
             );
           }
-          const board = await boardFor(next.preferred, signal);
-          return boardSelection(board, next.boards, openView(board), next.workspaces, next.activeWorkspaceRoot ?? target.workspace_root);
+          return boardSelection(board, boards, openView(board), workspaces, target.workspace_root);
         }
-        const { boards, preferred, recommended, activeWorkspaceRoot, workspaces } = await availableBoards(signal, bound, opts);
+        const discovery = await availableBoards(signal, bound, opts);
+        const { boards, recommended, activeWorkspaceRoot, workspaces, boundInScope } = discovery;
         const wsExtra = workspaces.length >= 2 ? { workspaces } : {};
         const workspaceChanged = bound !== undefined
           && activeWorkspaceRoot !== undefined
           && !sameWorkspace(bound.workspaceRoot, activeWorkspaceRoot);
-        if (bound && args.view_token !== undefined) {
+        if (boundInScope && bound && args.view_token !== undefined) {
           const extra = {
             ...(activeWorkspaceRoot === undefined ? {} : { active_workspace_root: activeWorkspaceRoot }),
             ...(workspaceChanged ? { workspace_changed: true } : {}),
@@ -708,11 +745,7 @@ export function registerUiTools(context: ToolContext) {
             { text: { board_id: bound.boardId }, token: args.view_token },
           );
         }
-        if (!preferred) {
-          return uiResult({ boards, needs_selection: true, ...wsExtra }, { text: { needs_selection: true } });
-        }
-        const board = await boardFor(preferred, signal);
-        return boardSelection(board, boards, openView(board), workspaces, activeWorkspaceRoot);
+        return restoreDiscoveredView(discovery, signal);
       }
       case 'team_ui_select_board': {
         requireAppHost();
@@ -756,7 +789,7 @@ export function registerUiTools(context: ToolContext) {
           const activeHintWorkspace = activeHint ? appWorkspace(activeHint.workspace_root) : undefined;
           const workspaceChanged = activeHintWorkspace !== undefined
             && !sameWorkspace(activeHintWorkspace, board.workspaceRoot)
-            && (await hostRoots(signal)).length === 0;
+            && (await hostRoots(signal)).kind === 'rootless';
           const { board_id, updatedAt, nodes, tasks } = snapshot;
           return uiResult(
             { ...snapshot, archived: marker?.archived === true, ...(workspaceChanged ? { workspace_changed: true } : {}) },

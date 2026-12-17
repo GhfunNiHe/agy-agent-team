@@ -306,5 +306,5 @@ export async function withReadingFixture(exercise, options = {}) {
       },
     };
     return exercise(api);
-  }, options);
+  }, { ...options, syntheticChat: true });
 }

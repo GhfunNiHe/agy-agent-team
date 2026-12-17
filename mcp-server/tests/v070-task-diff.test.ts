@@ -82,7 +82,7 @@ describe("v0.7.0 single-file task diff", () => {
   async function open() {
     const remember = vi.spyOn(recovery, "rememberBoard").mockResolvedValue(undefined);
     try {
-      const result = await dispatch.dispatchUiTool("team_ui_open", {}, signal);
+      const result = await dispatch.dispatchUiTool("team_ui_open", { workspace_root: board.workspaceRoot, board_id: board.boardId }, signal);
       return { view_token: result._meta?.view_token, task_id: taskId };
     } finally {
       remember.mockRestore();
@@ -423,7 +423,7 @@ describe("v0.7.0 single-file task diff", () => {
       const plan = await draft.proposePlan({ tasks: [{ key: "one", subject: "First", description: "full body" }] });
       const plan_detail = { revision: plan.revision, offset: 0 };
       const tools = registerUiTools({ ...context, boardFor: async () => draft } as unknown as ToolContext);
-      const opened = await tools.dispatchUiTool("team_ui_open", {}, signal);
+      const opened = await tools.dispatchUiTool("team_ui_open", { workspace_root: workspaceRoot, board_id: draft.boardId }, signal);
       const bound = { view_token: opened._meta?.view_token, plan_detail };
       const page = await tools.dispatchUiTool(name, bound, signal);
       expect(page.structuredContent).toMatchObject({ ...plan_detail, total: 1, draft_tasks: [{ description: "full body" }] });
@@ -467,7 +467,7 @@ describe("v0.7.0 single-file task diff", () => {
       const args = { task_id: taskId, file_path: "src/读 1.txt" };
       const result = mode === "MCP"
         ? (await tools.dispatchUiTool(tool, { ...args,
-          view_token: (await tools.dispatchUiTool("team_ui_open", {}, signal))._meta?.view_token }, signal)).structuredContent
+          view_token: (await tools.dispatchUiTool("team_ui_open", { workspace_root: board.workspaceRoot, board_id: board.boardId }, signal))._meta?.view_token }, signal)).structuredContent
         : await tools.handleRuntimeControlTool(tool, { ...args, workspace_root: board.workspaceRoot, board_id: board.boardId }, signal);
       expect(result).toMatchObject({ revision: old.revision, worktree: true, worktree_path: board.workspaceRoot,
         files: [{ path: args.file_path, status: "M" }] });

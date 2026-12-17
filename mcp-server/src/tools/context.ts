@@ -78,6 +78,11 @@ function appWorkspace(candidate: string): string | undefined {
   }
 }
 
+type HostRootScope =
+  | { kind: 'rootless' }
+  | { kind: 'scoped'; roots: string[] }
+  | { kind: 'unavailable' };
+
 /** Per-server dependencies. CLI reads never start or recover external members. */
 export function createToolContext(server: Server, mcpServerActive: boolean) {
   const boards = new Map<string, TaskBoard>();
@@ -111,26 +116,36 @@ export function createToolContext(server: Server, mcpServerActive: boolean) {
     return externalRuntimePromise;
   }
 
-  async function hostRoots(signal: AbortSignal): Promise<string[]> {
-    if (server.getClientCapabilities()?.roots === undefined) return [];
+  async function hostRoots(signal: AbortSignal): Promise<HostRootScope> {
+    assertActive(signal);
+    if (server.getClientCapabilities()?.roots === undefined) return { kind: 'rootless' };
     const result = await server.listRoots(undefined, { timeout: 2000, signal }).catch(() => undefined);
+    assertActive(signal);
+    if (result === undefined) return { kind: 'unavailable' };
+    if (result.roots.length === 0) return { kind: 'rootless' };
+    // A nonempty reply still constrains discovery if none of its URIs are usable.
     const roots: string[] = [];
-    for (const { uri } of result?.roots ?? []) {
+    for (const { uri } of result.roots) {
       try { roots.push(fileURLToPath(uri)); } catch { /* Only local file roots hold boards. */ }
     }
-    return roots;
+    return { kind: 'scoped', roots };
   }
 
   async function resolveWorkspace(explicit: string | undefined, signal: AbortSignal): Promise<string> {
     let candidate = explicit ?? process.env.AGENT_TEAM_WORKSPACE_ROOT;
     if (candidate === undefined) {
-      const roots = await hostRoots(signal);
-      if (roots.length > 1) {
-        throw new TeamError('TEAM_INVALID_ARGUMENT', 'Several MCP workspace roots are available. Pass the active workspace_root explicitly.');
+      const scope = await hostRoots(signal);
+      if (scope.kind === 'unavailable') {
+        throw new TeamError('TEAM_INVALID_ARGUMENT', 'Could not query MCP workspace roots. Retry or pass workspace_root explicitly.');
       }
-      const onlyRoot = roots[0];
-      if (onlyRoot) {
-        candidate = onlyRoot;
+      if (scope.kind === 'scoped') {
+        if (scope.roots.length > 1) {
+          throw new TeamError('TEAM_INVALID_ARGUMENT', 'Several MCP workspace roots are available. Pass the active workspace_root explicitly.');
+        }
+        candidate = scope.roots[0];
+        if (candidate === undefined) {
+          throw new TeamError('TEAM_INVALID_ARGUMENT', 'No local MCP workspace root is available. Pass workspace_root explicitly.');
+        }
       }
     }
     const workspace = directoryPath(candidate ?? process.cwd());

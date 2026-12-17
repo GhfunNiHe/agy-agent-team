@@ -14,7 +14,6 @@ tools:
 inheritMcp: true
 subagent: true
 mainAgent: false
-model: inherit
 commandExecutionPolicy: sandbox
 skills:
   - skills/agent-team

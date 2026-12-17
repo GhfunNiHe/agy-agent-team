@@ -1,4 +1,4 @@
-// Shared by the settings smoke; launch only the built workspace MCP server and an isolated Edge profile.
+// Shared by UI smokes; launch only the built workspace MCP server and an isolated Edge profile.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
@@ -19,16 +19,24 @@ const edge = process.env.EDGE_PATH ?? (process.platform === "win32"
 const json = "application/json; charset=utf-8";
 const text = "text/html; charset=utf-8";
 const appCsp = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'";
-const hostHtml = [
+const hostHtml = (syntheticChat) => [
   '<!doctype html><meta charset="utf-8"><style>body{margin:0} iframe{display:block;border:0;width:360px;height:820px}</style><iframe title="Agent Team" id="pane" sandbox="allow-scripts allow-same-origin"></iframe>',
   "<script>",
   'const frame = document.getElementById("pane");',
+  `const syntheticChat = ${syntheticChat};`,
   'function send(message) { frame.contentWindow.postMessage({ jsonrpc:"2.0", ...message }, location.origin); }',
   'window.fixtureTheme = (theme) => send({ method:"ui/notifications/host-context-changed", params:{ theme } });',
   'addEventListener("message", async ({ source, origin, data }) => {',
   '  if (source !== frame.contentWindow || origin !== location.origin || data?.jsonrpc !== "2.0") return;',
   '  if (data.method === "ui/initialize") {',
-  '    send({ id:data.id, result:{ protocolVersion:data.params.protocolVersion, hostInfo:{name:"Isolated settings fixture",version:"1"}, hostCapabilities:{serverTools:{}}, hostContext:{theme:"Dark"} } });',
+  '    send({ id:data.id, result:{ protocolVersion:data.params.protocolVersion, hostInfo:{name:"Isolated settings fixture",version:"1"}, hostCapabilities:{serverTools:{}, ...(syntheticChat ? { message:{ text:{} } } : {})}, hostContext:{theme:"Dark"} } });',
+  '  } else if (data.method === "ui/message") {',
+  // Only acknowledge the reading smoke's synthetic relays. No network or host calls.
+  '    if (!syntheticChat) { send({ id:data.id, error:{ code:-32601, message:"Fixture has no conversation" } }); return; }',
+  '    const content = data.params?.content;',
+  '    const ok = data.params?.role === "user" && Array.isArray(content) && content.length === 1 && content[0]?.type === "text" &&',
+  '      ["通过宿主转达给 Bob：请转达 native", "通过宿主转达给 Team Lead：请转达 lead"].includes(content[0].text);',
+  '    send({ id:data.id, result:ok ? {} : { isError:true } });',
   '  } else if (data.method === "tools/call") {',
   '    try { const result = await fetch("/rpc", {method:"POST", body:JSON.stringify(data.params)}).then(r => { if (!r.ok) throw Error("Bridge failed"); return r.json(); }); send({ id:data.id, result }); }',
   '    catch { send({ id:data.id, error:{ code:-32603, message:"Fixture MCP error" } }); }',
@@ -39,7 +47,8 @@ const hostHtml = [
   "</script>",
 ].join("\n");
 
-export async function withSettingsFixture(exercise, { secrets = [], syntheticModelKey } = {}) {
+export async function withSettingsFixture(exercise, { secrets = [], syntheticModelKey, syntheticChat = false } = {}) {
+  const host = hostHtml(syntheticChat === true);
   const scratch = await realpath(await mkdtemp(join(tmpdir(), "agy-team-settings-smoke-")));
   const home = join(scratch, "home");
   const profile = join(scratch, "edge");
@@ -129,7 +138,7 @@ export async function withSettingsFixture(exercise, { secrets = [], syntheticMod
     const { pathname } = url;
     const { method } = request;
     const sendJson = (value, code = 200) => response.writeHead(code, { "Content-Type": json, "Cache-Control": "no-store" }).end(JSON.stringify(value));
-    if (method === "GET" && pathname === "/") return response.writeHead(200, { "Content-Type": text, "Cache-Control": "no-store" }).end(hostHtml);
+    if (method === "GET" && pathname === "/") return response.writeHead(200, { "Content-Type": text, "Cache-Control": "no-store" }).end(host);
     if (method === "GET" && pathname === "/app") {
       const policy = `<meta http-equiv="Content-Security-Policy" content="${appCsp}">`;
       return response.writeHead(200, { "Content-Type": text, "Content-Security-Policy": appCsp, "Cache-Control": "no-store" })

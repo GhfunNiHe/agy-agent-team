@@ -405,7 +405,7 @@ describe('HTML shell and health probe', () => {
     expect(html.startsWith('<!doctype html>')).toBe(true);
     expect(sessionToken.length).toBe(64);
     expect(html.includes('<meta name="agent-team-token" content="' + sessionToken + '">')).toBe(true);
-    expect(html).toContain('任务看板');
+    expect(html).toContain('<title>Agent Team</title>');
     expect(Buffer.byteLength(html, 'utf8')).toBeGreaterThan(10_000);
 
     const memberUrl = baseUrl + '/member/default/' + encodeURIComponent('ext:reviewer')

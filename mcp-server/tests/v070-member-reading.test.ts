@@ -105,10 +105,11 @@ class Control {
   }
   addEventListener(name: string, fn: (event: ControlEvent) => void) { this.events.set(name, fn); }
   fire(name: string) { this.fireInput(name); }
-  fireInput(name: string, optional = false, detail = 1) {
-    const event = { button: 0, pointerId: 1, isPrimary: true, key: " ", code: "Space", repeat: false, detail, preventDefault: vi.fn() };
+  fireInput(name: string, optional = false, detail = 1, key = " ") {
+    const event = { button: 0, pointerId: 1, isPrimary: true, key, code: key === " " ? "Space" : key, repeat: false, detail, preventDefault: vi.fn() };
     if (optional) this.events.get(name)?.(event);
     else this.events.get(name)!(event);
+    return event;
   }
   focus() { doc.activeElement = this; }
 }
@@ -152,7 +153,7 @@ beforeAll(async () => {
   createHostTransport = factory as HostTransportFactory;
 });
 
-function mount(kind: UiNode["kind"] = "external", bridge: RelayBridge | null = null, app?: Pick<App, "sendMessage">) {
+function mount(kind: UiNode["kind"] = "external", bridge: RelayBridge | null = null, app?: Pick<App, "sendMessage" | "getHostCapabilities">) {
   doc.activeElement = null; doc.hidden = false;
   const create = bundle.runInNewContext({ document: doc, HTMLElement: Control, AbortController, window: { setTimeout: vi.fn(), clearTimeout: vi.fn() } }) as
     (context: unknown, actions: unknown) => { renderMemberView(): void; closeMember(): void };
@@ -182,7 +183,7 @@ function mount(kind: UiNode["kind"] = "external", bridge: RelayBridge | null = n
     .mockResolvedValue({ structuredContent: { entries: [] } });
   const findNode = vi.fn<() => UiNode | null>(() => node);
   const view = create({
-    elements, state, callServerTool, app: app ?? { sendMessage }, showToast, findNode,
+    elements, state, callServerTool, app: app ?? { sendMessage, getHostCapabilities: () => ({ message: { text: {} } }) }, showToast, findNode,
     findTask: (id: string) => ({ id, subject: id, status: id === "live" ? "in_progress" : "completed" }),
     avatarFor: () => ({ key: node.avatar_key, asset: {
       displayMode: "sprite", src: "base", sprites: { thinking: { src: "strip", frames: 4, fps: 8 } },
@@ -930,10 +931,14 @@ describe("P2-08 relay requires a real host", () => {
 
   // Exercise the SDK's real ui/message request and response validation, with
   // an in-memory wire to drive the host's result without browser timing.
-  async function withMcpApp(onmessage: NonNullable<AppBridge["onmessage"]>, run: (app: App) => Promise<void>) {
+  async function withMcpApp(
+    onmessage: AppBridge["onmessage"] | undefined,
+    run: (app: App) => Promise<void>,
+    capabilities: NonNullable<ReturnType<App["getHostCapabilities"]>> = { message: { text: {} } },
+  ) {
     const app = new App({ name: "relay-view", version: "1.0.0" }, {}, { autoResize: false });
-    const host = new AppBridge(null, { name: "relay-host", version: "1.0.0" }, { message: { text: {} } });
-    host.onmessage = onmessage;
+    const host = new AppBridge(null, { name: "relay-host", version: "1.0.0" }, capabilities);
+    if (onmessage) host.onmessage = onmessage;
     const [viewWire, hostWire] = InMemoryTransport.createLinkedPair();
     await host.connect(hostWire);
     try {
@@ -1110,6 +1115,35 @@ describe("P2-08 relay requires a real host", () => {
     { kind: "isError: false", result: { isError: false } },
   ])("hands off through the MCP App on a successful $kind", async ({ result }) => {
     await withMcpApp(async () => result, app => expectAppRelayHandover(mount("native", null, app)));
+  });
+
+  it.each([
+    { name: "no conversation capabilities", capabilities: { serverTools: {} } },
+    { name: "context updates and image-only messages", capabilities: { updateModelContext: { text: {} }, message: { image: {} } } },
+  ])("keeps the editable native relay draft with $name", async ({ capabilities }) => {
+    await withMcpApp(undefined, async app => {
+      const sendMessage = vi.spyOn(app, "sendMessage");
+      const updateModelContext = vi.spyOn(app, "updateModelContext");
+      const fixture = mount("native", null, app);
+      const { view, actions, node, state, showToast } = fixture;
+      prepareRelay(fixture);
+      typeRelay(fixture, "不经宿主发送的草稿");
+      const input = actions.get("textarea");
+      expect(input.disabled).toBe(false);
+      expect(relayButton(actions).disabled).toBe(true);
+      expect(actions.get(".member-relay-hint").textContent).toContain("草稿可继续编辑或复制");
+      expect(input.fireInput("keydown", false, 1, "Enter").preventDefault).not.toHaveBeenCalled();
+      // Even a synthetic click on the disabled control must not send a request.
+      relayButton(actions).fire("click");
+      view.renderMemberView();
+      await setImmediate();
+      expect(sendMessage).not.toHaveBeenCalled();
+      expect(updateModelContext).not.toHaveBeenCalled();
+      expect(showToast).not.toHaveBeenCalled();
+      expect(state.relayDrafts[keyOf(node)]).toBe("不经宿主发送的草稿");
+      expect(actions.get("textarea").value).toBe("不经宿主发送的草稿");
+      expect(hasUnsentDraft(state)).toBe(true);
+    }, capabilities);
   });
 
   it("also supports an App sendMessage implementation that resolves undefined", async () => {

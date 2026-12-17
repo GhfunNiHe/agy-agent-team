@@ -1,4 +1,5 @@
 import { type ViewContext } from "./view-context.js";
+import { canSendHostMessage, HOST_MESSAGE_UNAVAILABLE } from "./host-transport.js";
 import { togglePopover } from "./interaction-motion.js";
 import { animateSection } from "./shared-transition.js";
 import { collectAttentionItems, collectDismissSignatures, type AttentionItem } from "./attention.js";
@@ -17,7 +18,7 @@ export function createChromeView(ctx: ViewContext, actions: {
   recoverBoard(token?: string): Promise<void>;
   runPoll(): Promise<void>;
 }) {
-  const { state, elements, sendHostMessage, callServerTool, showToast } = ctx;
+  const { state, elements, app, sendHostMessage, callServerTool, showToast } = ctx;
   const { openDrawer, closeDrawer, focusMember, focusTask, connectionLocked, requestBoardSelection, requestWorkspaceSelection, refreshBoardsForAutoFollow, recoverBoard, runPoll } = actions;
 
   function formatDurationShort(durationMs: number): string {
@@ -329,7 +330,18 @@ export function createChromeView(ctx: ViewContext, actions: {
       const actions = el("div", "status-actions");
       const retry = actionButton("重试", () => state.token ? void runPoll() : void recoverBoard());
       actions.append(retry);
-      if (kind === "needs_selection") actions.append(actionButton("请 Lead 打开", () => void sendHostMessage("请调用 team_ui_open 打开任务看板。")));
+      if (kind === "needs_selection") {
+        const openWithLead = actionButton("请 Lead 打开", () => void sendHostMessage(
+          "请确认项目及看板，并用明确的 workspace_root 和 board_id 调用 team_ui_open。",
+        ));
+        openWithLead.disabled = !canSendHostMessage(app, state.sidecarBridge);
+        if (openWithLead.disabled) {
+          const hint = el("div", "status-message");
+          hint.textContent = HOST_MESSAGE_UNAVAILABLE;
+          card.append(hint);
+        }
+        actions.append(openWithLead);
+      }
       card.append(actions);
     }
     panel.replaceChildren(card);

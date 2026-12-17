@@ -1,8 +1,9 @@
 {
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "agent-team",
-  "displayName": "Agent Team (Antigravity Task Board)",
-  "version": "0.7.4",
+  "displayName": "Agent Team",
+  "logo": "assets/logo.png",
+  "version": "0.7.5",
   "description": "Plan approvals, a persistent task board with worker handoffs and advisory write-scope hooks, and a live pixel topology for native and third-party Antigravity teammates.",
   "suggestedPrompts": [
     "/agent-team 为当前需求拟定任务 DAG 和写入范围，等我确认后再启动成员",

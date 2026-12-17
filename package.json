@@ -1,7 +1,8 @@
 {
   "name": "antigravity-agent-team",
-  "version": "0.7.4",
+  "version": "0.7.5",
   "private": true,
+  "license": "MIT",
   "description": "Google Antigravity plugin with a shared task board, native teammates, and multi-provider external model members.",
   "type": "commonjs",
   "engines": {

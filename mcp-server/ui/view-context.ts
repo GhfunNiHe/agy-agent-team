@@ -1,5 +1,5 @@
 import { App } from "@modelcontextprotocol/ext-apps";
-import { isSidecarWebUi, parseStandaloneMemberRoute, type SidecarHostBridge } from "./host-transport.js";
+import { canSendHostMessage, deliverHostMessage, HOST_MESSAGE_UNAVAILABLE, isSidecarWebUi, parseStandaloneMemberRoute, type SidecarHostBridge } from "./host-transport.js";
 import { resolveAvatar, type LoadedAvatarPages, type ResolvedAvatar } from "./avatar-view.js";
 import { type TranscriptTab } from "./transcript.js";
 import { type LiquidGlassEngine, type UiSurfaceStyle } from "./liquid-glass.js";
@@ -293,14 +293,12 @@ export function createViewContext() {
   }
 
   async function sendHostMessage(text: string): Promise<void> {
+    if (!canSendHostMessage(app, state.sidecarBridge)) {
+      showToast(HOST_MESSAGE_UNAVAILABLE, "error");
+      return;
+    }
     try {
-      if (state.sidecarBridge !== null) {
-        const ok = await state.sidecarBridge.sendHostPrompt(text);
-        if (!ok) showToast("宿主连接不可用，无法联系 lead。", "error");
-        return;
-      }
-      const result = await app.sendMessage({ role: "user", content: [{ type: "text", text }] });
-      if (result?.isError === true) throw new Error("unavailable");
+      if (!await deliverHostMessage(app, state.sidecarBridge, text)) throw new Error("unavailable");
     } catch {
       showToast("宿主连接不可用，无法联系 lead。", "error");
     }

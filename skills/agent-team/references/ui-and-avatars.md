@@ -4,16 +4,31 @@ Read this reference when troubleshooting or customizing the `ui://task-board` MC
 
 ## MCP App task board (`ui://task-board`) & Aux Pane Sidecar
 
-Resource `ui://task-board`, name `Agent Team · 任务看板`, MIME
+Resource `ui://task-board`, name `Agent Team`, MIME
 `text/html;profile=mcp-app`, served through MCP `resources/read` from
 `dist/ui/task-board.html`, at most 10 MiB, symlinks refused, `_meta.ui.csp`
-empty (default deny). `team_ui_open({workspace_root, board_id?})` mounts the
-side panel (`aux_pane`), returns `structuredContent` `{board_id,
-needs_selection?, message?}` plus an opaque 43-char `_meta.view_token` that is
-app-bound and must never appear in model-visible text. Multiple/no workspace
-roots return `needs_selection`; ask the human, do not retry the error. There
-is no UI entrypoint that reopens itself; if the UI cannot decide, it shows a
-message asking the user to have the Lead call `team_ui_open` again.
+empty (default deny). The same `team_ui_open` tool registers two [Antigravity
+entrypoints](https://antigravity.google/docs/mcp-apps/#entrypoints), both titled
+**Agent Team**: the right-side Aux Pane (`aux_pane`) beside the conversation
+and the standalone full page (`global`) under **Plugins** in the left sidebar.
+In a conversation, the Lead can open the side panel for a named board with
+`team_ui_open({workspace_root, board_id})`.
+
+Both manual entrypoints pass `{}`. Opening without arguments discovers and
+restores only an existing board; it does not create or remember an implicit
+default board. The compact result contains `board_id` and an opaque 43-char
+`_meta.view_token`, or `needs_selection` without a token. Keep the token out of
+model-visible text; the app loads its workspace and board menu privately via
+`team_ui_bootstrap`. Switch among listed projects and boards from the top bar,
+use **显示归档** for history or **重试** to discover again. If there is no board
+to restore, specify the project and board explicitly in a conversation.
+
+The full page is outside a conversation. It omits `message` and
+`updateModelContext`; the MCP App only enables chat shortcuts and native
+member relay when the host advertises `message.text`. There is no automatic
+Lead contact or fallback to context updates. The relay draft stays editable
+and can be copied into a conversation manually. Live external member actions
+continue to use their existing runtime permissions.
 
 When the `agent-team/team-wake` Sidecar is enabled (`has_web_ui: true`,
 `SIDECAR_UI_ENTRYPOINT_AUX_PANE`), the same UI runs persistently in the right
@@ -34,8 +49,8 @@ The hosted app uses MCP `tools/call`, not a CDN. It renders untrusted text as
 not board data or view tokens. Board selection is scoped to the listed roots.
 Avatar art comes from
 `team_ui_get_avatars` on mounting, board selection or saving avatar settings;
-snapshots omit it. Send a message only when the snapshot says `can_message`
-(live external runtime); `kill` requires a human click and inline confirmation;
+snapshots omit it. Message an external member only when the snapshot says
+`can_message` (live external runtime); `kill` requires a human click and inline confirmation;
 never auto-message or auto-kill from polling. `team_ui_get_snapshot` also has a
 CLI form (`workspace_root`, `board_id?`) returning the same compact
 `UiSnapshot` JSON without a token; CLI cannot use tokens.

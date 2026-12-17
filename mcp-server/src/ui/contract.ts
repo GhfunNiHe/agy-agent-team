@@ -1,7 +1,7 @@
 import type { MemberContinuationEvidence, MemberRuntimeEvidence } from "../external/member-capabilities.js";
 
 /** Shared plugin version constant used across MCP Server and Sidecar Web Bridge. */
-export const PLUGIN_VERSION = "0.7.4";
+export const PLUGIN_VERSION = "0.7.5";
 
 /** Shared, transport-safe view model for the MCP Apps task board. */
 export const ACTIVITY_STATES = [
@@ -307,6 +307,6 @@ export interface UiOpenResult {
 }
 
 export const UI_RESOURCE_URI = "ui://task-board";
-export const UI_NAME = "Agent Team · 任务看板";
+export const UI_NAME = "Agent Team";
 export const UI_MIME_TYPE = "text/html;profile=mcp-app";
 export const UI_REFRESH_MS = 800;

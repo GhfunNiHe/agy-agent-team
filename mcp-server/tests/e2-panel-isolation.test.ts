@@ -328,7 +328,7 @@ function mount() {
     state, elements, callServerTool, avatarFor: () => undefined, showToast,
     findNode: (id: string | null | undefined) => state.snapshot?.nodes?.find((node: any) => node.id === id) ?? null,
     findTask: (id: string | null | undefined) => state.snapshot?.tasks?.find((task: any) => task.id === id) ?? null,
-    app: { sendMessage: callServerTool },
+    app: { sendMessage: callServerTool, getHostCapabilities: () => ({ message: { text: {} } }) },
   };
   return { views, state, ctx, control, doc, callServerTool, showToast };
 }
