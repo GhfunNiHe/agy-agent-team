@@ -28,7 +28,10 @@
 - 修复 390px 窄视口下活动栏底部实时动态按钮右端被裁切的问题。
 - 唤醒 Sidecar 的配置读取、写入与手动复制示例均只使用当前插件清单身份对应的 `sidecars` 键：正式安装为 `agent-team/team-wake`，实验安装 `rein1t--agent-team` 为 `rein1t--agent-team/team-wake`；不向另一个名字回退，不要混用两套键。
 - 修正头像 ZIP 导入对 raw Deflate 流后完整尾随字节的拒绝，使不同解压实现保持一致；仅在当前测试范围内验证，不代表所有环境均已验证。
-- 兼容实验安装名：本插件以 `rein1t--agent-team` 安装时，Hook 按自身 `plugin.json` 清单精确绑定作用域名 `rein1t--agent-team_task-board`，`agent-team` 安装继续使用短名 `agent-team_task-board`；两者均兼容 lazy `call_mcp_tool` 与 eager `mcp_…` 调用，覆盖计划批准/拒绝、任务完成与成员外部消息识别。已知限制：官方 CLI 1.5.32 在社区实验名 `rein1t--agent-team` 下默认安装成功，但严格模式会警告双连字符与工具名长度；四个仅供应用调用的头像包导入工具带前缀后的名称长为 66–67 个字符，超过 64，桌面端能否加载未验证。建议优先使用规范短名 `agent-team`，不要自行修改插件名来规避这些限制；AGY Market 是社区目录，并非 Google 官方市场。这只是安装名兼容，不代表已上架或收录于任何市场。
+- 兼容实验安装名：本插件以 `rein1t--agent-team` 安装时，Hook 按自身 `plugin.json` 清单精确绑定作用域名 `rein1t--agent-team_task-board`，`agent-team` 安装继续使用短名 `agent-team_task-board`；两者均兼容 lazy `call_mcp_tool` 与 eager `mcp_…` 调用，覆盖计划批准/拒绝、任务完成与成员外部消息识别。这只是安装名兼容，不代表已上架或收录于任何市场。已知限制：
+  - 命名与校验：AGY Market 是社区目录，并非 Google 官方市场，其命名规则用双连字符连接命名空间与插件名；Google 官方严格 kebab-case 要求不允许双连字符。官方 CLI 1.5.32 对短名 `agent-team` 校验零警告；实验名默认安装成功，但 `--strict` 就双连字符和工具名前缀长度给出两条告警并非零退出。
+  - 工具名与前缀：本版将四个仅供应用调用的头像包导入工具由 `team_ui_avatar_pack_import_*` 改为 `team_ui_avatar_import_*`，实验名下最长完整名 62/64，已不超单名上限；但由安装名与服务键组成的 34 字符前缀 `mcp_rein1t--agent-team_task-board_` 仍触发通用长度预算告警，真实桌面能否加载该作用域也未验证。
+  - 使用与升级：优先使用规范短名 `agent-team`，不要自行修改插件名来规避这些限制；从旧版升级请整包同步更新并重载界面，勿混用新旧文件。
 
 ## [0.7.5](https://github.com/rein1t/agy-agent-team/releases/tag/v0.7.5) - 2026-12-17
 

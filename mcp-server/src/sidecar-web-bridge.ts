@@ -894,52 +894,54 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
     const scope = requireScope(args.scope);
     const avatars = await import("./ui/avatar-settings.js");
     signal.throwIfAborted();
-    if (name.startsWith("team_ui_avatar_pack_import_")) {
-      const importer = await import("./ui/avatar-pack-import.js");
-      switch (name) {
-        case "team_ui_avatar_pack_import_begin":
-          return plain(await importer.beginAvatarPackImport(root, {
-            view_token: viewLabel,
-            scope,
-            manifest: args.manifest,
-            ...(optionalBoolean(args.overwrite, "overwrite") === true ? { overwrite: true } : {}),
-          }, signal));
-        case "team_ui_avatar_pack_import_files": {
-          const files = Array.isArray(args.files) ? args.files : [];
-          if (files.length === 0 || files.length > MAX_IMPORT_FILES) {
-            throw invalid("An avatar pack import batch must hold 1–" + MAX_IMPORT_FILES + " PNG files", { field: "files" });
-          }
-          const staged = files.map((file) => {
-            if (!isRecord(file)) throw invalid("files must contain objects", { field: "files" });
-            return { name: requiredText(file.name, "files[].name", 200), png: requiredText(file.png, "files[].png", 1_000_000) };
-          });
-          return plain(await importer.uploadAvatarPackFiles(root, {
-            view_token: viewLabel,
-            scope,
-            import_id: requiredText(args.import_id, "import_id", 64),
-            files: staged,
-          }, signal));
-        }
-        case "team_ui_avatar_pack_import_commit":
-          return plain(await importer.commitAvatarPackImport(root, {
-            view_token: viewLabel,
-            scope,
-            import_id: requiredText(args.import_id, "import_id", 64),
-            ...(optionalBoolean(args.activate, "activate") === true ? { activate: true } : {}),
-          }, signal));
-        default:
-          return plain(await importer.abortAvatarPackImport(root, {
-            view_token: viewLabel,
-            scope,
-            import_id: requiredText(args.import_id, "import_id", 64),
-          }));
-      }
-    }
     async function settings(): Promise<Record<string, unknown>> {
       const [settingsValue, models] = await Promise.all([avatars.getAvatarSettings(root), modelRows(root)]);
       return { ...settingsValue, ...models, ok: true };
     }
     switch (name) {
+      case "team_ui_avatar_import_begin": {
+        const { beginAvatarPackImport } = await import("./ui/avatar-pack-import.js");
+        return plain(await beginAvatarPackImport(root, {
+          view_token: viewLabel,
+          scope,
+          manifest: args.manifest,
+          ...(optionalBoolean(args.overwrite, "overwrite") === true ? { overwrite: true } : {}),
+        }, signal));
+      }
+      case "team_ui_avatar_import_files": {
+        const { uploadAvatarPackFiles } = await import("./ui/avatar-pack-import.js");
+        const files = Array.isArray(args.files) ? args.files : [];
+        if (files.length === 0 || files.length > MAX_IMPORT_FILES) {
+          throw invalid("An avatar pack import batch must hold 1–" + MAX_IMPORT_FILES + " PNG files", { field: "files" });
+        }
+        const staged = files.map((file) => {
+          if (!isRecord(file)) throw invalid("files must contain objects", { field: "files" });
+          return { name: requiredText(file.name, "files[].name", 200), png: requiredText(file.png, "files[].png", 1_000_000) };
+        });
+        return plain(await uploadAvatarPackFiles(root, {
+          view_token: viewLabel,
+          scope,
+          import_id: requiredText(args.import_id, "import_id", 64),
+          files: staged,
+        }, signal));
+      }
+      case "team_ui_avatar_import_commit": {
+        const { commitAvatarPackImport } = await import("./ui/avatar-pack-import.js");
+        return plain(await commitAvatarPackImport(root, {
+          view_token: viewLabel,
+          scope,
+          import_id: requiredText(args.import_id, "import_id", 64),
+          ...(optionalBoolean(args.activate, "activate") === true ? { activate: true } : {}),
+        }, signal));
+      }
+      case "team_ui_avatar_import_abort": {
+        const { abortAvatarPackImport } = await import("./ui/avatar-pack-import.js");
+        return plain(await abortAvatarPackImport(root, {
+          view_token: viewLabel,
+          scope,
+          import_id: requiredText(args.import_id, "import_id", 64),
+        }));
+      }
       case "team_ui_get_avatars":
         return { ...await avatars.getAvatarPlane(root, optionalInteger(args.cursor, "cursor", 0, AVATAR_PACK_LIMITS.pageCursorMax)) };
       case "team_ui_avatar_settings_get":

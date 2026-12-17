@@ -56,6 +56,7 @@ const tools = [
 ];
 if (options.missingEntrypoint) tools[1]._meta["com.google.antigravity/ui"].entrypoints.pop();
 if (options.extraTool) tools.push(tool("team_task_extra", ["model"]));
+if (options.additionalTool) tools.push(tool(options.additionalTool.name, [options.additionalTool.visibility]));
 if (options.duplicateTool) tools.push(tools[0]);
 const stream = readline.createInterface({input: process.stdin, crlfDelay: Infinity});
 if (options.hangOnClose) setInterval(() => {}, 1000);
@@ -132,7 +133,7 @@ class VerifyMcpTest(unittest.TestCase):
                 "team_ui_sample": {"eager": False},
             },
         }
-        self.write_json(self.plugin / "plugin.json", {"version": VERSION, "displayName": "Agent Team"})
+        self.manifest = {"name": "agent-team", "version": VERSION, "displayName": "Agent Team"}
         self.write_json(self.plugin / "package.json", {"version": VERSION, "type": "commonjs"})
 
     @staticmethod
@@ -150,6 +151,7 @@ class VerifyMcpTest(unittest.TestCase):
         return env
 
     def verify(self, *, relative_arg=False):
+        self.write_json(self.plugin / "plugin.json", self.manifest)
         self.write_json(self.plugin / "mcp_config.json", {"mcpServers": {"task-board": self.config}})
         self.write_json(self.entry.with_name("case.json"), self.options)
         env = self.fixture_env()
@@ -217,6 +219,46 @@ class VerifyMcpTest(unittest.TestCase):
         self.config["tools"]["team_ui_sample"]["eager"] = False
         self.config["tools"]["team_task_absent"] = {"eager": False}
         self.assert_failure("missing configured tools: team_task_absent")
+
+    def test_checks_scoped_full_name_boundary_for_model_and_app_tools(self):
+        self.options["paginated"] = True
+        prefix = "mcp_rein1t--agent-team_task-board_"
+        for stem, visibility, app_only in (("team_task_", "model", 1), ("team_ui_", "app", 2)):
+            for length in (64, 65):
+                with self.subTest(visibility=visibility, length=length):
+                    name = stem.ljust(length - len(prefix), "x")
+                    self.config["tools"][name] = {"eager": False}
+                    self.options["additionalTool"] = {"name": name, "visibility": visibility}
+                    try:
+                        if length == 64:
+                            result = self.verify()
+                            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                            self.assertIn(f"4 tools ({app_only} app-only)", result.stdout)
+                        else:
+                            self.assert_failure(f'tools/list: full MCP tool name "{prefix}{name}" is 65 characters (limit 64)')
+                    finally:
+                        del self.config["tools"][name]
+
+    def test_checks_short_projection_even_for_a_scoped_manifest(self):
+        self.manifest["name"] = "rein1t--agent-team"
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        prefix = "mcp_agent-team_task-board_"
+        name = "team_task_".ljust(65 - len(prefix), "x")
+        self.config["tools"][name] = {"eager": False}
+        self.assert_failure(f"tools/list: missing configured tools: {name}")
+        self.options["additionalTool"] = {"name": name, "visibility": "model"}
+        self.assert_failure(f'tools/list: full MCP tool name "{prefix}{name}" is 65 characters (limit 64)')
+
+    def test_rejects_missing_manifest_name(self):
+        del self.manifest["name"]
+        self.assert_failure("plugin.json: missing name")
+
+    def test_rejects_unrecognized_manifest_names(self):
+        for name in ("domush--agent-team", "rein1t--rein1t--agent-team", "Rein1t--agent-team", "agent-team ", "", None):
+            with self.subTest(name=name):
+                self.manifest["name"] = name
+                self.assert_failure(f"plugin.json: unexpected name {json.dumps(name)}")
 
     def test_rejects_bad_resource_and_unreadable_html(self):
         for option, value, message in (

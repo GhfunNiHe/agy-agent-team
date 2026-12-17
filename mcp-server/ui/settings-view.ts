@@ -72,7 +72,8 @@ export function createSettingsView(ctx: ViewContext, actions: {
     const cleanup = action === 'import_abort';
     if (!cleanup && (state.destroyed || viewToken !== state.token || state.selectingBoardVersion !== undefined)) throw new Error('头像设置已切换。');
     const timeout = action === 'import_commit' ? 30_000 : 15_000;
-    const result = await callServerTool(`team_ui_avatar_pack_${action}`, { ...args, view_token: viewToken }, { timeout });
+    const name = action === 'delete' ? 'team_ui_avatar_pack_delete' : `team_ui_avatar_${action}`;
+    const result = await callServerTool(name, { ...args, view_token: viewToken }, { timeout });
     const payload = payloadOf(result);
     if (result.isError === true || !payload) {
       const code = readRecord(payload?.error)?.code;

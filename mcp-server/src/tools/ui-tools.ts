@@ -171,10 +171,10 @@ export const uiTools: Tool[] = [
   { ...describeTool('team_ui_avatar_bindings_save', 'Select a scoped pack and patch bindings.', uiAvatarBindingArgs), _meta: appOnly },
   { ...describeTool('team_ui_avatar_upload', 'Import a PNG avatar and optional state sheets.', uiAvatarUploadArgs), _meta: appOnly },
   { ...describeTool('team_ui_avatar_portrait_get', 'Load the active portrait PNG.', uiAvatarPortraitArgs, true), _meta: appOnly },
-  { ...describeTool('team_ui_avatar_pack_import_begin', 'Validate manifest and begin scoped import.', uiAvatarImportBeginArgs), _meta: appOnly },
-  { ...describeTool('team_ui_avatar_pack_import_files', 'Stage import PNGs.', uiAvatarImportFilesArgs), _meta: appOnly },
-  { ...describeTool('team_ui_avatar_pack_import_commit', 'Publish completed import; optionally activate.', uiAvatarImportCommitArgs), _meta: appOnly },
-  { ...describeTool('team_ui_avatar_pack_import_abort', 'Discard staged import.', uiAvatarImportHandleArgs), _meta: appOnly },
+  { ...describeTool('team_ui_avatar_import_begin', 'Validate manifest and begin scoped import.', uiAvatarImportBeginArgs), _meta: appOnly },
+  { ...describeTool('team_ui_avatar_import_files', 'Stage import PNGs.', uiAvatarImportFilesArgs), _meta: appOnly },
+  { ...describeTool('team_ui_avatar_import_commit', 'Publish completed import; optionally activate.', uiAvatarImportCommitArgs), _meta: appOnly },
+  { ...describeTool('team_ui_avatar_import_abort', 'Discard staged import.', uiAvatarImportHandleArgs), _meta: appOnly },
   { ...describeTool('team_ui_avatar_pack_delete', 'Delete a writable scoped pack.', uiAvatarPackDeleteArgs), _meta: appOnly },
   { ...describeTool('team_ui_member_transcript', 'Read a redacted member transcript page.', uiTranscriptArgs, true), _meta: appOnly },
   { ...describeTool('team_ui_models_list', 'List scoped models without credentials.', uiScopeArgs, true), _meta: appOnly },
@@ -610,13 +610,13 @@ export function registerUiTools(context: ToolContext) {
     const { workspaceRoot } = requireView(view_token);
     const importer = await import('../ui/avatar-pack-import.js');
     switch (name) {
-      case 'team_ui_avatar_pack_import_begin':
+      case 'team_ui_avatar_import_begin':
         return uiResult(await importer.beginAvatarPackImport(workspaceRoot, validateExternal(uiAvatarImportBeginArgs, rawArgs), signal), { text: { ok: true } });
-      case 'team_ui_avatar_pack_import_files':
+      case 'team_ui_avatar_import_files':
         return uiResult(await importer.uploadAvatarPackFiles(workspaceRoot, validateExternal(uiAvatarImportFilesArgs, rawArgs), signal));
-      case 'team_ui_avatar_pack_import_commit':
+      case 'team_ui_avatar_import_commit':
         return uiResult(await importer.commitAvatarPackImport(workspaceRoot, validateExternal(uiAvatarImportCommitArgs, rawArgs), signal));
-      case 'team_ui_avatar_pack_import_abort':
+      case 'team_ui_avatar_import_abort':
         return uiResult(await importer.abortAvatarPackImport(workspaceRoot, validateExternal(uiAvatarImportHandleArgs, rawArgs)));
       default:
         throw new TeamError('TEAM_INVALID_ARGUMENT', 'Unknown avatar pack import tool.');
@@ -807,10 +807,10 @@ export function registerUiTools(context: ToolContext) {
       case 'team_ui_avatar_portrait_get':
       case 'team_ui_avatar_pack_delete':
         return dispatchAvatarTool(name, rawArgs, signal);
-      case 'team_ui_avatar_pack_import_begin':
-      case 'team_ui_avatar_pack_import_files':
-      case 'team_ui_avatar_pack_import_commit':
-      case 'team_ui_avatar_pack_import_abort':
+      case 'team_ui_avatar_import_begin':
+      case 'team_ui_avatar_import_files':
+      case 'team_ui_avatar_import_commit':
+      case 'team_ui_avatar_import_abort':
         return dispatchAvatarImport(name, rawArgs, signal);
       case 'team_ui_sidecar_enable': {
         const { view_token } = validateExternal(uiBoundArgs, rawArgs);

@@ -5,6 +5,9 @@ import { fileURLToPath } from "node:url";
 
 const SERVER_NAME = "agent-team-task-board";
 const SERVER_CONFIG = "task-board";
+// Keep these projections in sync with AGENT_TEAM_PLUGIN_NAMES; the verifier is standalone.
+const PLUGIN_NAMES = ["agent-team", "rein1t--agent-team"];
+const MAX_TOOL_NAME_LENGTH = 64;
 const ENTRY = "dist/mcp-server/index.js";
 const HTML = "dist/ui/task-board.html";
 const UI_URI = "ui://task-board";
@@ -60,9 +63,11 @@ async function loadArtifact(rootArg) {
     packagedJSON(root, "mcp_config.json"), packagedFile(root, ENTRY), packagedFile(root, HTML, MAX_HTML_BYTES),
   ]);
   const servers = config?.mcpServers;
-  check(isObject(servers) && Object.keys(servers).length === 1 && Object.hasOwn(servers, SERVER_CONFIG),
+  const keys = isObject(servers) ? Object.keys(servers) : [];
+  const [serverKey] = keys;
+  check(keys.length === 1 && serverKey === SERVER_CONFIG,
     `mcp_config.json: expected only the ${SERVER_CONFIG} server`);
-  const server = servers[SERVER_CONFIG];
+  const server = servers[serverKey];
   check(isObject(server) && (server.transport === undefined || server.transport === "stdio") &&
     (server.type === undefined || server.type === "stdio") && !Object.hasOwn(server, "url") &&
     server.command === "node" && Array.isArray(server.args) && server.args.length === 1 &&
@@ -85,7 +90,10 @@ async function loadArtifact(rootArg) {
   }
   const uiName = plugin?.displayName;
   check(typeof uiName === "string" && uiName.trim() !== "", "plugin.json: missing displayName");
-  return { root, entry, version, tools, uiName, htmlPath, env };
+  // A valid manifest identity does not narrow the two release projections.
+  check(Object.hasOwn(plugin, "name"), "plugin.json: missing name");
+  check(PLUGIN_NAMES.includes(plugin.name), `plugin.json: unexpected name ${JSON.stringify(plugin.name).slice(0, 128)}`);
+  return { root, entry, version, tools, serverKey, uiName, htmlPath, env };
 }
 
 async function isolatedDirectories(root) {
@@ -313,7 +321,7 @@ async function list(client, method, field) {
   return all;
 }
 
-function verifyTools(tools, config, uiName) {
+function verifyTools(tools, { tools: config, serverKey, uiName }) {
   const seen = new Set();
   let appOnly = 0;
   for (const tool of tools) {
@@ -321,6 +329,11 @@ function verifyTools(tools, config, uiName) {
     check(typeof name === "string" && Object.hasOwn(config, name), `tools/list: unexpected tool ${JSON.stringify(name)}`);
     check(!seen.has(name), `tools/list: duplicate tool ${name}`);
     seen.add(name);
+    for (const plugin of PLUGIN_NAMES) {
+      const fullName = `mcp_${plugin}_${serverKey}_${name}`;
+      check(fullName.length <= MAX_TOOL_NAME_LENGTH,
+        `tools/list: full MCP tool name ${JSON.stringify(fullName)} is ${fullName.length} characters (limit ${MAX_TOOL_NAME_LENGTH})`);
+    }
     check(isObject(tool.inputSchema) && tool.inputSchema.type === "object", `${name}: missing input schema`);
     const ui = tool._meta?.ui;
     const isAppOnly = name.startsWith("team_ui_") && name !== UI_TOOL;
@@ -395,7 +408,7 @@ async function main() {
       "initialize: expected tools and resources capabilities");
     client.initialized();
     const tools = await list(client, "tools/list", "tools");
-    const appOnly = verifyTools(tools, artifact.tools, artifact.uiName);
+    const appOnly = verifyTools(tools, artifact);
     const resources = await verifyResources(client, artifact);
     await client.finish();
     console.log(`MCP verified: ${SERVER_NAME} ${artifact.version}; ${tools.length} tools (${appOnly} app-only); ` +

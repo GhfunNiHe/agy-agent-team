@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { deflateRawSync, deflateSync } from "node:zlib";
 
 const KiB = 1024;
-const rpc = step => `team_ui_avatar_pack_import_${step}`;
+const rpc = step => `team_ui_avatar_import_${step}`;
 const missing = null;
 const id = "synthetic-zip-skin";
 const alias = "synthetic-zip-model";

@@ -270,7 +270,7 @@ type SnapshotLike = { board_id: string; nodes: Array<Record<string, unknown>>; t
 type E4Views = {
   readSnapshot(data: unknown): SnapshotLike;
   createDrawerView(ctx: unknown, actions: unknown): { renderDrawer(force?: boolean): void };
-  createSettingsView(ctx: unknown, actions: unknown): unknown;
+  createSettingsView(ctx: unknown, actions: unknown): { updateAvatarSettings(): void };
   createAvatarSettingsPanel(options: unknown): { setContext(context: unknown): void; dispose(): void; isBusy(): boolean };
 };
 
@@ -359,7 +359,8 @@ function settingsFixture() {
   const elements = new Proxy({} as Record<string, unknown>, {
     get: (_target, key) => typeof key === "string" ? (lists[key] ?? control(key)) : undefined,
   });
-  const callServerTool = vi.fn(async (_name: string, _args?: Record<string, unknown>) => ({ structuredContent: {} }));
+  const callServerTool = vi.fn(async (_name: string, _args?: Record<string, unknown>, _options?: { timeout?: number }):
+    Promise<{ structuredContent: Record<string, unknown>; isError?: boolean }> => ({ structuredContent: {} }));
   const state: Record<string, any> = {
     token: "a", statusKind: "none", standaloneMember: null, sidecarBridge: null, availableModelAliases: [],
     showManualWorktreeMerge: false, boardId: "b", workspaceRoot: "/w",
@@ -595,17 +596,21 @@ describe("E4 P3-4 avatar ZIP import activates globally in the real panel", () =>
     return fixture.call.mock.calls.filter(([name]) => name === "team_ui_avatar_settings_get").length;
   }
 
-  async function startImport(fixture: ReturnType<typeof avatarFixture>) {
-    await waitFor(() => !fixture.element("avatar-zip-pick").disabled);
-    expect(settingsReads(fixture)).toBe(1);
-    fixture.element("avatar-zip-pick").click();
+  function chooseZip(element: (id: string) => FakeNode) {
+    element("avatar-zip-pick").click();
     const archive = storedZip([
       { name: "pack.json", data: new TextEncoder().encode(JSON.stringify(manifest)) },
       { name: "alice.png", data: AVATAR_PNG },
     ]);
     const file = new Blob([archive], { type: "application/zip" });
-    fixture.element("avatar-zip-file").files = [file];
-    fixture.element("avatar-zip-file").fire("change");
+    element("avatar-zip-file").files = [file];
+    element("avatar-zip-file").fire("change");
+  }
+
+  async function startImport(fixture: ReturnType<typeof avatarFixture>) {
+    await waitFor(() => !fixture.element("avatar-zip-pick").disabled);
+    expect(settingsReads(fixture)).toBe(1);
+    chooseZip(fixture.element);
     await waitFor(() => fixture.element("avatar-zip-status").textContent.startsWith("已导入「team-zip-pack」"));
   }
 
@@ -637,6 +642,49 @@ describe("E4 P3-4 avatar ZIP import activates globally in the real panel", () =>
       ["import_commit", "view-token", { scope: "global", import_id: importId, activate: true }]);
     expect(settingsReads(f)).toBe(2);
     expect(f.onChanged).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["commit error", "view change"] as const)("uses the short RPC names and aborts with the original token after %s", async (mode) => {
+    const f = settingsFixture();
+    f.state.surface = "settings";
+    f.state.settingsTab = "appearance";
+    f.callServerTool.mockImplementation(async (name) => {
+      switch (name) {
+        case "team_ui_avatar_settings_get":
+          return { structuredContent: { packs: [{ id: "chibi-doll", name: "内置头像", scope: "builtin" }], effectivePackId: "chibi-doll", models: [] } };
+        case "team_ui_avatar_import_begin":
+          return { structuredContent: { import_id: importId, pack_id: manifest.id, expected_files: ["alice.png"] } };
+        case "team_ui_avatar_import_files":
+          if (mode === "view change") {
+            f.state.token = "next";
+            f.view.updateAvatarSettings();
+          }
+          return { structuredContent: { ok: true } };
+        case "team_ui_avatar_import_commit":
+          return { structuredContent: { error: { code: "TEAM_INVALID_ARGUMENT" } }, isError: true };
+        case "team_ui_avatar_import_abort":
+          return { structuredContent: { ok: true } };
+        default:
+          throw new Error("unexpected tool " + name);
+      }
+    });
+    const element = (id: string) => f.control("avatarSettings").querySelector("#" + id)!;
+    f.view.updateAvatarSettings();
+    await waitFor(() => !element("avatar-zip-pick").disabled);
+    chooseZip(element);
+    const rpcCalls = () => f.callServerTool.mock.calls.filter(([name]) => name.includes("_import_"));
+    await waitFor(() => rpcCalls().at(-1)?.[0] === "team_ui_avatar_import_abort" && !element("avatar-zip-pick").disabled);
+    const owner = { scope: "global", view_token: "a" };
+    const handle = { ...owner, import_id: importId };
+    expect(rpcCalls()).toEqual([
+      ["team_ui_avatar_import_begin", { ...owner, manifest, overwrite: false }, { timeout: 15_000 }],
+      ["team_ui_avatar_import_files", { ...handle, files: [{ name: "alice.png", png: pngBase64 }] }, { timeout: 15_000 }],
+      ...(mode === "commit error" ? [["team_ui_avatar_import_commit", { ...handle, activate: true }, { timeout: 30_000 }]] : []),
+      ["team_ui_avatar_import_abort", handle, { timeout: 15_000 }],
+    ]);
+    expect(f.actions.restartAvatarRequest).not.toHaveBeenCalled();
+    expect(element("avatar-zip-status").textContent).toBe(mode === "commit error"
+      ? "未能确认提交。请重新读取头像设置，核对后再试。" : "");
   });
 });
 
