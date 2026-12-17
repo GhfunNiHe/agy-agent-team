@@ -148,7 +148,7 @@ export async function withSettingsFixture(exercise, { secrets = [], syntheticMod
       const params = JSON.parse(await readBody(request));
       assert(params.name.startsWith("team_ui_"), "Only app tools may use the fixture bridge");
       const trace = { name: params.name, scope: params.arguments?.scope, id: params.arguments?.draft?.id ?? params.arguments?.id, done: false, ok: false };
-      if (params.name === "team_ui_avatar_pack_import_files") {
+      if (params.name === "team_ui_avatar_import_files") {
         const files = params.arguments.files;
         // Keep only counts and byte sizes; the trace never records tokens or image contents.
         trace.fileCount = files.length;
@@ -162,7 +162,7 @@ export async function withSettingsFixture(exercise, { secrets = [], syntheticMod
       const reply = await invoke(params);
       if (gate?.phase === "after") { gate.start(); await gate.released; }
       trace.ok = !reply.isError;
-      if (reply.isError && params.name.startsWith("team_ui_avatar_pack_import_")) {
+      if (reply.isError && params.name.startsWith("team_ui_avatar_import_")) {
         trace.errorCode = (reply.structuredContent ?? JSON.parse(reply.content[0].text)).error?.code;
       }
       trace.done = true;

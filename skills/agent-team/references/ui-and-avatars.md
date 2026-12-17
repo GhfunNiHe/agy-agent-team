@@ -30,13 +30,20 @@ Lead contact or fallback to context updates. The relay draft stays editable
 and can be copied into a conversation manually. Live external member actions
 continue to use their existing runtime permissions.
 
-When the `agent-team/team-wake` Sidecar is enabled (`has_web_ui: true`,
-`SIDECAR_UI_ENTRYPOINT_AUX_PANE`), the same UI runs persistently in the right
-Aux Pane over loopback HTTP + SSE (`127.0.0.1:$ANTIGRAVITY_SIDECAR_WEB_PORT`),
+When the `agent-team/team-wake` Sidecar is enabled (`has_web_ui: true`;
+`ui_config.views[0]` declares `path: "/"`,
+`entrypoint: "SIDECAR_UI_ENTRYPOINT_AUX_PANE"` and `title: "Agent Team"`,
+with `ui_config.display_name: "Agent Team"`), the same UI runs persistently in
+the right Aux Pane over loopback HTTP + SSE
+(`127.0.0.1:$ANTIGRAVITY_SIDECAR_WEB_PORT`),
 auto-follows workspace/theme/conversation changes, and exposes read-only
 wide-screen member views (`/member/<boardId>/<memberId>`). Live runtime
 actions (`team_ui_member_action`, `team_ui_task_reassign_retry`,
 `team_ui_member_switch_model`) remain bound to the MCP process view or Lead.
+For the experimental install name `rein1t--agent-team`, the corresponding
+unique Sidecar key is `rein1t--agent-team/team-wake`; use it only when actually
+installed under that name and do not configure both keys. Marketplace URL
+rewriting does not rewrite literal config names.
 
 The hosted snapshot, avatar, and member-action tools require the view token.
 Invalid/expired/other-board tokens return compact `isError` text and no data.

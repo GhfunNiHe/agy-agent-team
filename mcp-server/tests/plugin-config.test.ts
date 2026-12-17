@@ -82,6 +82,22 @@ describe('Antigravity plugin configuration', () => {
     }
     expect(commandsFor('read_file')).toEqual(['node ./dist/hooks/track-activity.js --pre-tool-use']);
     expect(commandsFor('not_related_write_file')).toEqual([]);
+    expect(commandsFor('mcp_rein1t--agent-team_task-board_team_plan_decide')).toEqual(['node ./dist/hooks/check-write-scope.js']);
+    for (const plugin of ['agent-team', 'rein1t--agent-team']) {
+      for (const tool of ['team_task_update', 'team_external_message']) {
+        expect(commandsFor(`mcp_${plugin}_task-board_${tool}`)).toEqual(['node ./dist/hooks/track-activity.js --pre-tool-use']);
+      }
+    }
+    for (const server of ['domush--agent-team_task-board', 'rein1t--agent-team-extra_task-board',
+      'rein1t--rein1t--agent-team_task-board', 'rein1t--agent-team_task-board-test', 'Rein1t--agent-team_task-board']) {
+      for (const tool of ['team_plan_decide', 'team_task_update', 'team_external_message']) {
+        expect(commandsFor(`mcp_${server}_${tool}`)).toEqual([]);
+      }
+    }
+    for (const tool of ['team_plan_decide', 'team_task_update', 'team_external_message']) {
+      expect(commandsFor(`mcp_rein1t--agent-team_task-board_${tool}_like`)).toEqual([]);
+      expect(commandsFor(`prefix_mcp_rein1t--agent-team_task-board_${tool}`)).toEqual([]);
+    }
   });
 
   it('registers the App Sidecar without a shell and a Lead lifecycle hook', () => {

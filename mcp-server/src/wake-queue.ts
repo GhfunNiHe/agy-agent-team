@@ -35,14 +35,17 @@ import * as path from "node:path";
 
 import lockfile from "proper-lockfile";
 
+import { installedPluginName } from "./installed-plugin.js";
 import { TeamError } from "./types.js";
+import type { TeamWakeSidecarId } from "./ui/contract.js";
 
 /** File name of the wake queue inside the per-user agent-team directory. */
 export const WAKE_QUEUE_FILE_NAME = "wake-queue.jsonl";
 /** File name of the Sidecar enablement configuration, relative to the config home. */
 export const SIDECAR_CONFIG_FILE_NAME = "config.json";
 /** The Sidecar id Antigravity derives from the plugin name and the sidecar directory. */
-export const TEAM_WAKE_SIDECAR_ID = "agent-team/team-wake";
+export const TEAM_WAKE_SIDECAR_ID: TeamWakeSidecarId | null =
+  installedPluginName === null ? null : `${installedPluginName}/team-wake`;
 /** Maximum number of records kept in the wake queue. */
 export const MAX_QUEUE_EVENTS = 256;
 /** Maximum serialized size of the wake queue. */
@@ -169,14 +172,13 @@ export async function enqueueWake(
 }
 
 /**
- * Reports whether the team-wake Sidecar is enabled in the host configuration:
+ * Reports whether this install's team-wake Sidecar is enabled in the host configuration.
  *
- *   { "sidecars": { "agent-team/team-wake": { "enabled": true } } }
- *
- * A missing file, a malformed one, a link or an unreadable directory all mean
- * "not enabled"; this function never throws.
+ * An unknown install, missing/malformed file, link or unreadable directory all
+ * mean "not enabled"; this function never throws.
  */
-export function sidecarEnabled(home: string | undefined = systemHome()): boolean {
+export function sidecarEnabled(home?: string): boolean {
+  if (TEAM_WAKE_SIDECAR_ID === null) return false;
   try {
     const configHome = defaultWakeHome(home);
     if (configHome === null) return false;
@@ -190,6 +192,17 @@ export function sidecarEnabled(home: string | undefined = systemHome()): boolean
   } catch {
     return false;
   }
+}
+
+/** Supplies both UI transports with the same status and exact manual configuration key. */
+export function wakeSidecarSettings(home?: string): { sidecar_enabled: boolean; sidecar_id: TeamWakeSidecarId | null } {
+  return { sidecar_enabled: sidecarEnabled(home), sidecar_id: TEAM_WAKE_SIDECAR_ID };
+}
+
+/** Rejects an unknown installation before any host settings are accessed. */
+export function requireWakeSidecarId(): TeamWakeSidecarId {
+  if (TEAM_WAKE_SIDECAR_ID !== null) return TEAM_WAKE_SIDECAR_ID;
+  throw new TeamError("TEAM_UNAUTHORIZED", "Cannot identify the installed Agent Team Sidecar. Verify the plugin installation before enabling it.");
 }
 
 /** File name of the Sidecar consumer heartbeat, cursor and failure record. */
@@ -349,13 +362,13 @@ export async function readWakeConsumerHealth(
     degraded_reasons: [],
     delivered: 0,
   });
+  if (!sidecarEnabled(options.home)) return empty(false, "disabled");
   let directory: string;
   try {
     directory = options.home === undefined ? resolveWakeHome(undefined) : requireWakeHome(options.home);
   } catch {
     return empty(false, "disabled");
   }
-  if (!sidecarEnabled(options.home)) return empty(false, "disabled");
   let queue: WakeEvent[] = [];
   try {
     queue = await readQueue(path.join(directory, WAKE_QUEUE_FILE_NAME));
@@ -430,6 +443,7 @@ export async function readWakeConsumerHealth(
 /** Result of enabling the team-wake Sidecar in the host configuration. */
 export interface SidecarEnableResult {
   enabled: true;
+  sidecar_id: TeamWakeSidecarId;
   /** True when config.json was created from scratch. */
   created: boolean;
   /** Absolute path of the host config.json that was written. */
@@ -437,9 +451,7 @@ export interface SidecarEnableResult {
 }
 
 /**
- * Enables the team-wake Sidecar in the Antigravity host configuration:
- *
- *   { "sidecars": { "agent-team/team-wake": { "enabled": true } } }
+ * Enables only this install's team-wake Sidecar in the Antigravity host configuration.
  *
  * Every other key in `config.json` is preserved verbatim, because that file
  * belongs to the host and may hold unrelated Sidecar settings. The rules are:
@@ -452,9 +464,8 @@ export interface SidecarEnableResult {
  *     JSON must already be a plain object with compatible `sidecars` shapes —
  *     otherwise this REFUSES to overwrite it and the operator fixes it manually.
  */
-export async function enableSidecarConfig(
-  home: string | undefined = systemHome(),
-): Promise<SidecarEnableResult> {
+export async function enableSidecarConfig(home?: string): Promise<SidecarEnableResult> {
+  const sidecarId = requireWakeSidecarId();
   const directory = await ensureConfigDirectory(home);
   const target = path.join(directory, SIDECAR_CONFIG_FILE_NAME);
   let created = false;
@@ -462,22 +473,21 @@ export async function enableSidecarConfig(
     const existing = await readExistingSidecarConfig(target);
     if (existing === null) {
       await replaceSidecarConfig(target, serializeSidecarConfig({
-        sidecars: { [TEAM_WAKE_SIDECAR_ID]: { enabled: true } },
+        sidecars: { [sidecarId]: { enabled: true } },
       }));
       created = true;
       return;
     }
-    const document = parseSidecarConfig(existing);
+    const document = parseSidecarConfig(existing, sidecarId);
     const sidecars: Record<string, unknown> = isRecord(document.sidecars) ? document.sidecars : {};
-    const entry: Record<string, unknown> = isRecord(sidecars[TEAM_WAKE_SIDECAR_ID])
-      ? sidecars[TEAM_WAKE_SIDECAR_ID] as Record<string, unknown>
-      : {};
+    const current = sidecars[sidecarId];
+    const entry = isRecord(current) ? current : {};
     entry.enabled = true;
-    sidecars[TEAM_WAKE_SIDECAR_ID] = entry;
+    sidecars[sidecarId] = entry;
     document.sidecars = sidecars;
     await replaceSidecarConfig(target, serializeSidecarConfig(document));
   });
-  return { enabled: true, created, path: target };
+  return { enabled: true, sidecar_id: sidecarId, created, path: target };
 }
 
 /** Validates and normalizes the public input without stamping it. */
@@ -943,7 +953,7 @@ async function readExistingSidecarConfig(target: string): Promise<string | null>
  * level or an incompatible `sidecars` shape is refused with one fixed message so
  * the operator can fix the file by hand instead of losing host settings.
  */
-function parseSidecarConfig(text: string): Record<string, unknown> {
+function parseSidecarConfig(text: string, sidecarId: TeamWakeSidecarId): Record<string, unknown> {
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
@@ -955,7 +965,7 @@ function parseSidecarConfig(text: string): Record<string, unknown> {
     throw invalidArgument(INVALID_SIDECAR_CONFIG);
   }
   if (isRecord(parsed.sidecars)) {
-    const entry = parsed.sidecars[TEAM_WAKE_SIDECAR_ID];
+    const entry = parsed.sidecars[sidecarId];
     if (entry !== undefined && !isRecord(entry)) throw invalidArgument(INVALID_SIDECAR_CONFIG);
   }
   return parsed;

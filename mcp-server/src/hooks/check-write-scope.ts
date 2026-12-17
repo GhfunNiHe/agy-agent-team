@@ -7,29 +7,21 @@ import {
   canonicalExistingPath,
   classifyWriteTarget,
   emitHookJson,
-  isLazyToolCall,
   parseLazyArguments,
   readHookPayload,
   safeReason,
+  taskBoardToolOf,
   textField,
   toolCallOf,
   toolText,
   writablePathOf,
   writeTargetInScopes,
+  type HookToolCall,
 } from "./shared.js";
 
-/** Plugin MCP server runtime key from the official build-plugins docs. */
-const TASK_BOARD_SERVER = "agent-team_task-board";
-const PLAN_TOOL = "team_plan_decide";
-const EAGER_PLAN_TOOL = `mcp_${TASK_BOARD_SERVER}_${PLAN_TOOL}`;
 const OUT_OF_SCOPE_REASON =
   "This write is outside the write_scopes of your current task; confirm it with the user.";
 const ALLOW = { decision: "allow" } as const;
-
-interface NativeToolCall {
-  name: string;
-  args: Record<string, unknown>;
-}
 
 type ConfirmDecision = {
   decision: "force_ask";
@@ -37,10 +29,11 @@ type ConfirmDecision = {
 };
 
 /** Returns the team_plan_decide arguments for lazy or eager MCP routing. */
-function planArguments(toolCall: NativeToolCall): Record<string, unknown> | null {
-  if (toolCall.name === EAGER_PLAN_TOOL) return toolCall.args;
-  if (!isLazyToolCall(toolCall.name, toolCall.args, TASK_BOARD_SERVER, PLAN_TOOL)) return null;
-  return parseLazyArguments(toolCall.args.Arguments ?? toolCall.args.arguments);
+function planArguments(toolCall: HookToolCall): Record<string, unknown> | null {
+  if (taskBoardToolOf(toolCall) !== "team_plan_decide") return null;
+  return toolCall.name === "call_mcp_tool"
+    ? parseLazyArguments(toolCall.args.Arguments ?? toolCall.args.arguments)
+    : toolCall.args;
 }
 
 /**
@@ -51,7 +44,7 @@ function planArguments(toolCall: NativeToolCall): Record<string, unknown> | null
  * scope conflict. Every other board and every protected path still conflicts.
  */
 async function auditWrite(
-  toolCall: NativeToolCall,
+  toolCall: HookToolCall,
   input: Record<string, unknown>,
   workspace: HookWorkspace,
 ): Promise<string[] | null> {

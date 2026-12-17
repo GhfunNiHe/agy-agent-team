@@ -92,6 +92,18 @@ for (const entry of ignoredToolCalls) {
   });
 }
 
+it("keeps a foreign MCP tool failure as generic activity, not a task completion", async () => {
+  const harness = await setup();
+  const toolCall = lazyCall("rein1t--agent-team_task-board", "team_task_update", { action: "complete" });
+  const input = hookInput(harness, toolCall);
+  await trackActivity(input, "PreToolUse");
+  expect((await activityOf(harness)).member.state).toBe("idle");
+  await trackActivity({ ...input, toolResult: { isError: true } }, "PostToolUse");
+  const after = await activityOf(harness);
+  expect(after.member.logs.at(-1)).toMatchObject({ state: "error", tool: "team_task_update" });
+  expect(after.document.messages).toHaveLength(0);
+});
+
 const acceptedCompletions = [
   {
     label: "a lazy completion on the task-board server",

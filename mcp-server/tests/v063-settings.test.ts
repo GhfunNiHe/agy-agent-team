@@ -673,7 +673,7 @@ describe("E2-7 settings action lifetime", () => {
     const { ctx, state, views, control } = base;
     const lists: Record<string, Control[]> = { tabs: [], connectionTabs: [], themeModeButtons: [], appearanceButtons: [] };
     const elements = new Proxy({}, { get: (_, key: string) => lists[key] ?? control(key) });
-    state.approval = {};
+    state.approval = { settings: { sidecarId: "agent-team/team-wake" } };
     state.sidecarEnableArmed = true;
     control("doctorSummary").textContent = "检查环境";
     const recoverBoard = vi.fn();
@@ -2518,6 +2518,39 @@ function orchestrationPolicyFixture(options: EstimateFixtureOptions = {}) {
   });
   return { ...base, view, inputs, preview, scope, response };
 }
+
+describe("Sidecar configuration clipboard identity", () => {
+  const approval = (sidecar_id?: unknown) => ({
+    structuredContent: { mode: "follow-host", source: "default", sidecar_enabled: false, sidecar_id },
+  });
+
+  it.each(["agent-team/team-wake", "rein1t--agent-team/team-wake"])("copies only the active install key %s", async (id) => {
+    const f = orchestrationPolicyFixture();
+    f.callServerTool.mockResolvedValueOnce(approval(id));
+    await f.view.loadApproval();
+    expect(f.control("sidecarEnable").hidden).toBe(false);
+    f.control("sidecarCopyBtn").click();
+    await flush();
+    expect(f.copy).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(f.copy.mock.calls[0]![0])).toEqual({ sidecars: { [id]: { enabled: true } } });
+  });
+
+  it.each([undefined, null, "domush--agent-team/team-wake", "rein1t--agent-team/team-wake "])(
+    "does not copy or offer to enable an unknown Sidecar ID (%s)", async (id) => {
+      const f = orchestrationPolicyFixture();
+      f.callServerTool.mockResolvedValueOnce(approval(id));
+      await f.view.loadApproval();
+      expect(f.control("sidecarEnable").hidden).toBe(true);
+      expect(f.control("sidecarCopyBtn").disabled).toBe(true);
+      expect(f.control("sidecarEnableBtn").disabled).toBe(true);
+      f.control("sidecarCopyBtn").click();
+      f.control("sidecarEnableBtn").click();
+      await flush();
+      expect(f.copy).not.toHaveBeenCalled();
+      expect(f.callServerTool.mock.calls.some(([tool]) => tool === "team_ui_sidecar_enable")).toBe(false);
+    },
+  );
+});
 
 function previewText(preview: Control): string {
   return preview.text.replace(/\s+/gu, " ").trim();

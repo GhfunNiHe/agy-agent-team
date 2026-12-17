@@ -29,8 +29,8 @@ const connectionTools = [
 const avatarTools = [
   'team_ui_get_avatars', 'team_ui_avatar_settings_get', 'team_ui_avatar_pack_get',
   'team_ui_avatar_bindings_save', 'team_ui_avatar_upload', 'team_ui_avatar_portrait_get',
-  'team_ui_avatar_pack_import_begin', 'team_ui_avatar_pack_import_files', 'team_ui_avatar_pack_import_commit',
-  'team_ui_avatar_pack_import_abort', 'team_ui_avatar_pack_delete',
+  'team_ui_avatar_import_begin', 'team_ui_avatar_import_files', 'team_ui_avatar_import_commit',
+  'team_ui_avatar_import_abort', 'team_ui_avatar_pack_delete',
 ] as const;
 const uiToolNames = [
   ...connectionTools, ...avatarTools,
@@ -276,11 +276,16 @@ describe('Antigravity stdio MCP task board', () => {
   it('exposes all board, management and view tools and returns compact JSON', async () => {
     const { workspace } = await newSession();
     const client = await connect();
-    expect(client.getServerVersion()).toMatchObject({ name: 'agent-team-task-board', version: '0.7.5' });
+    expect(client.getServerVersion()).toMatchObject({ name: 'agent-team-task-board', version: '1.0.0' });
     const { tools } = await client.listTools();
     const config = JSON.parse(await readFile(new URL('../../mcp_config.json', import.meta.url), 'utf8'));
     expect(tools.map(({ name }) => name).sort()).toEqual(Object.keys(config.mcpServers['task-board'].tools).sort());
     expect(tools.map(({ name }) => name).sort()).toEqual([...externalToolNames, ...toolNames, ...managementToolNames, ...uiToolNames].sort());
+    expect(tools).toHaveLength(56);
+    expect(tools.filter((tool) => (tool._meta?.ui as { visibility?: string[] } | undefined)?.visibility?.join(',') === 'app')).toHaveLength(40);
+    for (const name of ['team_ui_avatar_import_begin', 'team_ui_avatar_import_files', 'team_ui_avatar_import_commit', 'team_ui_avatar_import_abort']) {
+      expect(config.mcpServers['task-board'].tools[name]).toEqual({ eager: false });
+    }
     for (const { name, inputSchema } of tools) {
       const boundOnly = [
         ...connectionTools, ...avatarTools,
@@ -802,10 +807,10 @@ describe('Antigravity stdio MCP task board', () => {
       avatars: { test: { src: 'test.png' } }, modelBindings: { roles: { lead: 'test' } } };
     const beginArgs = { view_token, scope: 'workspace', manifest };
     const invalid = (code: string) => ({ error: true, body: { error: { code } } });
-    const begin = 'team_ui_avatar_pack_import_begin' as const;
-    const files = 'team_ui_avatar_pack_import_files' as const;
-    const commit = 'team_ui_avatar_pack_import_commit' as const;
-    const abort = 'team_ui_avatar_pack_import_abort' as const;
+    const begin = 'team_ui_avatar_import_begin' as const;
+    const files = 'team_ui_avatar_import_files' as const;
+    const commit = 'team_ui_avatar_import_commit' as const;
+    const abort = 'team_ui_avatar_import_abort' as const;
     const remove = 'team_ui_avatar_pack_delete' as const;
     const stateDir = join(workspace, '.agent-team');
     const packDir = join(stateDir, 'avatar-packs');
@@ -839,6 +844,20 @@ describe('Antigravity stdio MCP task board', () => {
     expect(await call(hosted, files, { ...handle, view_token: otherView, files: pngFiles })).toMatchObject(invalid('TEAM_UNAUTHORIZED'));
     expect(await call(hosted, commit, { ...handle, scope: 'global' })).toMatchObject(invalid('TEAM_UNAUTHORIZED'));
     expect(await call(hosted, abort, { ...handle, overwrite: true })).toMatchObject(invalid('TEAM_INVALID_ARGUMENT'));
+    for (const [name, args] of [
+      ['team_ui_avatar_pack_import_begin', { ...beginArgs, manifest: { ...manifest, id: 'old-rpc' } }],
+      ['team_ui_avatar_pack_import_files', { ...handle, files: pngFiles }],
+      ['team_ui_avatar_pack_import_commit', { ...handle, activate: true }],
+      ['team_ui_avatar_pack_import_abort', handle],
+      ['team_ui_avatar_import_abort_extra', handle],
+    ] as const) {
+      const result = await hosted.callTool({ name, arguments: args });
+      expect(result, name).toMatchObject({ isError: true, content: [{ type: 'text', text: JSON.stringify({
+        error: { code: 'TEAM_INVALID_ARGUMENT', message: 'Unknown task board tool.', details: { tool: name } },
+      }) }] });
+    }
+    expect(await readdir(packDir)).toEqual(['.staging-' + import_id]);
+    expect(await readdir(join(packDir, '.staging-' + import_id))).toEqual([]);
     expect(await call(hosted, files, { ...handle, files: pngFiles })).toEqual({ error: false, body: { ok: true } });
     expect(await call(hosted, commit, { ...handle, activate: true })).toEqual({ error: false, body: { ok: true, pack_id: 'rpc-art' } });
     expect(await readdir(packDir)).toEqual(['rpc-art']);

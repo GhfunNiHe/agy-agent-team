@@ -19,6 +19,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   rmSync,
   unlinkSync,
@@ -565,10 +566,14 @@ describe('POST /api/tool', () => {
       theme: 'dark',
       sidecars: {
         'other/plugin': { enabled: false },
+        'rein1t--agent-team/team-wake': { enabled: true },
         'agent-team/team-wake': { custom: 42 },
       },
     }));
 
+    const before = await postTool('team_ui_approval_get', { workspace_root: workspaceSnap }, {});
+    expect(before.body.ok).toBe(true);
+    expect(resultOf(before.body)).toMatchObject({ sidecar_enabled: false, sidecar_id: 'agent-team/team-wake' });
     const response = await postTool('team_ui_sidecar_enable', {}, {});
     expect(response.status).toBe(200);
     expect(response.body.ok).toBe(true);
@@ -576,14 +581,19 @@ describe('POST /api/tool', () => {
     expect(result.enabled).toBe(true);
     expect(result.created).toBe(false);
     expect(result.path).toBe(configFile);
+    expect(result.sidecar_id).toBe('agent-team/team-wake');
     const document: unknown = JSON.parse(readFileSync(configFile, 'utf8'));
     expect(document).toEqual({
       theme: 'dark',
       sidecars: {
         'other/plugin': { enabled: false },
+        'rein1t--agent-team/team-wake': { enabled: true },
         'agent-team/team-wake': { custom: 42, enabled: true },
       },
     });
+    const after = await postTool('team_ui_approval_get', { workspace_root: workspaceSnap }, {});
+    expect(after.body.ok).toBe(true);
+    expect(resultOf(after.body)).toMatchObject({ sidecar_enabled: true, sidecar_id: 'agent-team/team-wake' });
   });
 
   it('returns a snapshot with native activity', async () => {
@@ -610,6 +620,73 @@ describe('POST /api/tool', () => {
     expect(response.status).toBe(200);
     expect(response.body.ok).toBe(false);
     expect(response.body.error).toMatchObject({ code: 'TEAM_INVALID_ARGUMENT' });
+  });
+
+  it('dispatches only exact avatar import RPC names without releasing an active stage on invalid calls', async () => {
+    const scope = { workspace_root: workspaceSnap, scope: 'workspace' };
+    const context = { workspace_roots: [workspaceSnap] };
+    const packRoot = join(workspaceSnap, STATE_DIR, 'avatar-packs');
+    const manifest = { schemaVersion: 2, id: 'sidecar-art', name: 'Sidecar art', avatars: { test: { src: 'test.png' } } };
+    async function invoke(name: string, args: Record<string, unknown>) {
+      const response = await postTool(name, args, context);
+      expect(response.status).toBe(200);
+      return response.body;
+    }
+    const failure = (code: string) => ({ ok: false, error: { code } });
+    const begin = 'team_ui_avatar_import_begin';
+    const files = 'team_ui_avatar_import_files';
+    const commit = 'team_ui_avatar_import_commit';
+    const abort = 'team_ui_avatar_import_abort';
+    const untrustedRoot = makeTemp('untrusted-import-');
+    expect(await invoke(begin, { ...scope, workspace_root: untrustedRoot, manifest }))
+      .toMatchObject(failure('TEAM_UNAUTHORIZED'));
+    expect(existsSync(join(untrustedRoot, STATE_DIR))).toBe(false);
+
+    const started = await invoke(begin, { ...scope, manifest });
+    expect(started.ok).toBe(true);
+    const { import_id } = resultOf(started);
+    expect(resultOf(started)).toEqual({
+      import_id: expect.stringMatching(/^[a-f0-9]{32}$/u), pack_id: 'sidecar-art', expected_files: ['test.png'],
+    });
+    const handle = { ...scope, import_id };
+    const stage = '.staging-' + import_id;
+    const png = readFileSync(resolve('mcp-server/src/assets/avatar-packs/chibi-doll/kimi.png')).toString('base64');
+    const batch = { ...handle, files: [{ name: 'test.png', png }] };
+    for (const [name, args] of [
+      ['team_ui_avatar_pack_import_begin', { ...scope, manifest: { ...manifest, id: 'old-sidecar' } }],
+      ['team_ui_avatar_pack_import_files', batch],
+      ['team_ui_avatar_pack_import_commit', { ...handle, activate: true }],
+      ['team_ui_avatar_pack_import_abort', handle],
+      ['team_ui_avatar_pack_import_misspelled', handle],
+      ['team_ui_avatar_import_abort_extra', handle],
+    ] as const) {
+      expect(await invoke(name, args), name).toMatchObject(failure('TEAM_INVALID_ARGUMENT'));
+    }
+    expect(await invoke(abort, { ...handle, scope: 'global' })).toMatchObject(failure('TEAM_UNAUTHORIZED'));
+    expect(await invoke(abort, { ...handle, workspace_root: workspaceSse })).toMatchObject(failure('TEAM_UNAUTHORIZED'));
+    expect(await invoke(files, { ...handle, files: [] })).toMatchObject(failure('TEAM_INVALID_ARGUMENT'));
+    expect(readdirSync(packRoot)).toEqual([stage]);
+    expect(readdirSync(join(packRoot, stage))).toEqual([]);
+
+    expect(await invoke(files, batch)).toEqual({ ok: true, result: { ok: true } });
+    expect(await invoke(commit, { ...handle, activate: true })).toEqual({
+      ok: true, result: { ok: true, pack_id: 'sidecar-art' },
+    });
+    expect(readFileSync(join(packRoot, 'sidecar-art', 'test.png')).toString('base64')).toBe(png);
+    expect(await invoke('team_ui_avatar_pack_get', { ...scope, pack_scope: 'workspace', pack_id: 'sidecar-art' })).toMatchObject({
+      ok: true, result: { avatars: { test: { src: 'data:image/png;base64,' + png } } },
+    });
+    const replacement = await invoke(begin, { ...scope, manifest, overwrite: true });
+    expect(replacement.ok).toBe(true);
+    const replacementId = resultOf(replacement).import_id;
+    expect(replacementId).toEqual(expect.stringMatching(/^[a-f0-9]{32}$/u));
+    expect(readdirSync(packRoot).sort()).toEqual(['.staging-' + replacementId, 'sidecar-art']);
+    expect(await invoke(abort, { ...handle, import_id: replacementId })).toEqual({ ok: true, result: { ok: true } });
+    expect(readdirSync(packRoot)).toEqual(['sidecar-art']);
+    expect(await invoke('team_ui_avatar_pack_delete', { ...scope, pack_id: 'sidecar-art' })).toEqual({
+      ok: true, result: { ok: true, pack_id: 'sidecar-art' },
+    });
+    expect(readdirSync(packRoot)).toEqual([]);
   });
 
   it('enforces strict per-project isolation in Sidecar without mixing other projects', async () => {

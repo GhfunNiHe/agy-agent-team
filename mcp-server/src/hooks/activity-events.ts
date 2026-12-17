@@ -7,64 +7,35 @@ import {
 import type { ActivityState, HookWorkspace } from "../activity.js";
 import { rememberActiveWorkspace } from "../ui/board-recovery.js";
 import {
-  isLazyToolCall,
   parseLazyArguments,
+  taskBoardToolOf,
   textField,
   toolCallOf,
   toolText,
+  type HookToolCall,
 } from "./shared.js";
 
-/** Plugin MCP server runtime key from the official build-plugins docs. */
-const TASK_BOARD_SERVER = "agent-team_task-board";
-const PLAN_TOOL = "team_plan_decide";
-const EAGER_PLAN_TOOL = `mcp_${TASK_BOARD_SERVER}_${PLAN_TOOL}`;
-
-interface NativeToolCall {
-  name: string;
-  args: Record<string, unknown>;
-}
-
-/** Reads a server/tool pair from lazy call_mcp_tool or eager mcp_<server>_<tool>. */
-function mcpToolOf(toolCall: NativeToolCall): { server: string; tool: string } | null {
+/** Keeps generic MCP error labels without treating a foreign server as ours. */
+function activityToolName(toolCall: HookToolCall, boardTool: string | null): string {
+  if (boardTool !== null) return boardTool;
   if (toolCall.name === "call_mcp_tool") {
     const server = toolText(toolCall.args.ServerName ?? toolCall.args.serverName);
     const tool = toolText(toolCall.args.ToolName ?? toolCall.args.toolName);
-    return server === null || tool === null ? null : { server, tool };
+    return server === null || tool === null ? toolCall.name : tool;
   }
-  if (!toolCall.name.startsWith("mcp_")) return null;
-  const prefix = `mcp_${TASK_BOARD_SERVER}_`;
-  if (!toolCall.name.startsWith(prefix)) return { server: "", tool: toolCall.name.slice(4) };
-  return { server: TASK_BOARD_SERVER, tool: toolCall.name.slice(prefix.length) };
+  return toolCall.name.startsWith("mcp_") ? toolCall.name.slice(4) : toolCall.name;
 }
 
 /** Parses lazy Arguments for a task board tool, or returns eager args. */
-function nestedArguments(toolCall: NativeToolCall): Record<string, unknown> | null {
+function nestedArguments(toolCall: HookToolCall): Record<string, unknown> | null {
   if (toolCall.name === "call_mcp_tool") return parseLazyArguments(toolCall.args.Arguments ?? toolCall.args.arguments);
   return toolCall.args;
 }
 
-function isPlanDecision(toolCall: NativeToolCall): boolean {
-  if (toolCall.name === EAGER_PLAN_TOOL) return true;
-  return isLazyToolCall(toolCall.name, toolCall.args, TASK_BOARD_SERVER, PLAN_TOOL);
-}
-
-/** A completed task board update is the only successful "completed" tool event. */
-function isTaskCompletion(toolCall: NativeToolCall): boolean {
-  const target = mcpToolOf(toolCall);
-  if (target === null || target.server !== TASK_BOARD_SERVER || target.tool !== "team_task_update") return false;
-  const args = nestedArguments(toolCall);
-  return args !== null && toolText(args.action) === "complete";
-}
-
-function isExternalMessage(toolCall: NativeToolCall): boolean {
-  const target = mcpToolOf(toolCall);
-  if (target === null || target.server !== TASK_BOARD_SERVER || target.tool !== "team_external_message") return false;
-  return nestedArguments(toolCall) !== null;
-}
-
 /** Records the message edge only after a successful tool call, with known ids. */
 async function recordMessageEdge(
-  toolCall: NativeToolCall,
+  toolCall: HookToolCall,
+  externalMessage: Record<string, unknown> | null,
   workspace: HookWorkspace,
   conversationId: string,
   at: string,
@@ -80,10 +51,7 @@ async function recordMessageEdge(
     }
     return;
   }
-  if (!isExternalMessage(toolCall)) return;
-  const args = nestedArguments(toolCall);
-  const memberId =
-    args === null ? null : textField(args.member_id) ?? textField(args.memberId);
+  const memberId = toolText(externalMessage?.member_id) ?? toolText(externalMessage?.memberId);
   if (memberId !== null) {
     await recordNativeMessage(workspace.workspaceRoot, workspace.stateDir, conversationId, {
       toMemberId: memberId,
@@ -93,10 +61,8 @@ async function recordMessageEdge(
 }
 
 /** Maps selected native tools to the nine activity states; unknown tools are skipped. */
-function stateForPreTool(toolCall: NativeToolCall): ActivityState | null {
-  if (isPlanDecision(toolCall)) return "thinking";
-  if (isTaskCompletion(toolCall) || isExternalMessage(toolCall)) return "messaging";
-  switch (toolCall.name) {
+function stateForNativeTool(name: string): ActivityState | null {
+  switch (name) {
     case "read_file":
     case "list_dir":
     case "grep_search":
@@ -180,10 +146,16 @@ export async function trackActivity(
 
   const toolCall = toolCallOf(input);
   if (toolCall === null) return;
-  const toolName = mcpToolOf(toolCall)?.tool ?? toolCall.name;
+  const boardTool = taskBoardToolOf(toolCall);
+  const toolName = activityToolName(toolCall, boardTool);
+  // Only this install's task completion or message can create those board events.
+  const completion = boardTool === "team_task_update" && toolText(nestedArguments(toolCall)?.action) === "complete";
+  const externalMessage = boardTool === "team_external_message" ? nestedArguments(toolCall) : null;
+  const toolState = boardTool === "team_plan_decide" ? "thinking"
+    : completion || externalMessage !== null ? "messaging" : stateForNativeTool(toolCall.name);
 
   if (eventName === "PreToolUse") {
-    const state = preToolState ?? stateForPreTool(toolCall);
+    const state = preToolState ?? toolState;
     if (state === null) return;
     await recordNativeActivity(workspace.workspaceRoot, workspace.stateDir, conversationId, {
       state,
@@ -204,7 +176,7 @@ export async function trackActivity(
       });
       return;
     }
-    if (isTaskCompletion(toolCall)) {
+    if (completion) {
       await recordNativeActivity(workspace.workspaceRoot, workspace.stateDir, conversationId, {
         state: "completed",
         tool: toolName,
@@ -212,8 +184,8 @@ export async function trackActivity(
       });
       return;
     }
-    if (!isPlanDecision(toolCall) && stateForPreTool(toolCall) === null) return;
-    await recordMessageEdge(toolCall, workspace, conversationId, now);
+    if (toolState === null) return;
+    await recordMessageEdge(toolCall, externalMessage, workspace, conversationId, now);
     await recordNativeActivity(workspace.workspaceRoot, workspace.stateDir, conversationId, {
       state: "idle",
       at: now,

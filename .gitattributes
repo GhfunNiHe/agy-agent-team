@@ -1,0 +1,3 @@
+# Windows core.autocrlf=true 检出会把换行转成 CRLF：本文件从 35,521 字节涨到 35,906，
+# 超过 v051-ux 的 35 KiB（35,840 字节）预算。仅固定此文件为 LF，其他路径保持原策略。
+mcp-server/ui/liquid-glass.css text eol=lf

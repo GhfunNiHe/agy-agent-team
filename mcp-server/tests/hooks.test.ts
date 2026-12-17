@@ -1,13 +1,13 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as esbuild from "esbuild";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
-import { bindNativeMember, boardLeadConversation } from "../src/activity";
+import { bindNativeMember, boardLeadConversation, readBoardActivity } from "../src/activity";
 import { buildUiSnapshot } from "../src/ui/snapshot";
 import type { ApprovalMode } from "../src/approval";
 import { TaskBoard } from "../src/task-board";
@@ -28,6 +28,8 @@ interface HookOptions {
   stateDir: string;
   args?: readonly string[];
   approvalMode?: ApprovalMode;
+  processCwd?: string;
+  env?: NodeJS.ProcessEnv;
 }
 
 interface ToolCall {
@@ -49,12 +51,22 @@ const trackConversationId = randomUUID();
 const scopeConversationId = randomUUID();
 /** The confirmation reason the write-scope hook emits for an outside target. */
 const OUT_OF_SCOPE_REASON = "This write is outside the write_scopes of your current task; confirm it with the user.";
+const installs = ["agent-team", "rein1t--agent-team"] as const;
+const scopeScript = "dist/hooks/check-write-scope.js";
+const trackScript = "dist/hooks/track-activity.js";
+type ToolEvent = "PreToolUse" | "PostToolUse";
+type HookManifest = Record<string, Partial<Record<ToolEvent, {
+  matcher: string;
+  hooks: { command: string }[];
+}[]>>>;
+let hookManifest: HookManifest;
+let pluginManifest: { name: string };
 
 function runHook(hookPath: string, stdin: HookStdin, options: HookOptions): Promise<HookResult> {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [hookPath, ...(options.args ?? [])], {
-      cwd: options.workspace,
-      env: { ...process.env, HOME: artifactRoot, USERPROFILE: artifactRoot,
+      cwd: options.processCwd ?? options.workspace,
+      env: { ...process.env, ...options.env, HOME: artifactRoot, USERPROFILE: artifactRoot,
         AGENT_TEAM_STATE_DIR: options.stateDir, AGENT_TEAM_APPROVAL_MODE: options.approvalMode ?? "" },
       stdio: [stdin === "ignored" ? "ignore" : "pipe", "pipe", "pipe"],
       windowsHide: true,
@@ -153,16 +165,35 @@ async function buildHook(entry: string, outfile: string): Promise<void> {
   });
 }
 
+function installRoot(fixture: string): string {
+  return path.join(artifactRoot, "installs", fixture);
+}
+
+async function copyHookInstall(fixture: string, manifest?: string): Promise<string> {
+  const root = installRoot(fixture);
+  await mkdir(path.join(root, "dist", "hooks"), { recursive: true });
+  await Promise.all([copyFile(scopeHookPath, path.join(root, scopeScript)), copyFile(trackHookPath, path.join(root, trackScript))]);
+  if (manifest !== undefined) await writeFile(path.join(root, "plugin.json"), manifest);
+  return root;
+}
+
 beforeAll(async () => {
   artifactRoot = await mkdtemp(path.join(tmpdir(), "agent-team-hook-artifacts-"));
   trackWorkspace = await mkdtemp(path.join(tmpdir(), "agent-team-hook-track-"));
   scopeWorkspace = await mkdtemp(path.join(tmpdir(), "agent-team-hook-scope-"));
   trackStateDir = path.join(trackWorkspace, ".agent-team");
   scopeStateDir = path.join(scopeWorkspace, ".agent-team");
-  trackHookPath = path.join(artifactRoot, "track-activity.cjs");
-  scopeHookPath = path.join(artifactRoot, "check-write-scope.cjs");
+  // Recreate the production CJS entrypoint layout without requiring a pre-existing dist/.
+  const shortRoot = installRoot("short");
+  trackHookPath = path.join(shortRoot, trackScript);
+  scopeHookPath = path.join(shortRoot, scopeScript);
   await buildHook("mcp-server/src/hooks/track-activity.ts", trackHookPath);
   await buildHook("mcp-server/src/hooks/check-write-scope.ts", scopeHookPath);
+  await copyFile(path.join(repoRoot, "plugin.json"), path.join(shortRoot, "plugin.json"));
+  hookManifest = JSON.parse(await readFile(path.join(repoRoot, "hooks.json"), "utf8"));
+  pluginManifest = JSON.parse(await readFile(path.join(shortRoot, "plugin.json"), "utf8"));
+  // The market installer changes plugin.json.name, not the hook binaries or matchers.
+  await copyHookInstall("scoped", JSON.stringify({ ...pluginManifest, name: installs[1] }));
   await mkdir(path.join(scopeWorkspace, "src", "allowed"), { recursive: true });
   await mkdir(path.join(scopeWorkspace, "src", "other"), { recursive: true });
   scopeOutsideRoot = await mkdtemp(path.join(tmpdir(), "agent-team-outside-"));
@@ -572,4 +603,146 @@ describe("check-write-scope hook decisions", () => {
     const result = await runScope(input);
     expect(decisionOf(result.stdout)).toEqual({ decision: "allow" });
   });
+});
+
+describe("built hooks route by their own installation identity", () => {
+  function mcpCall(plugin: string, route: "eager" | "lazy", tool: string, args: Record<string, unknown>): ToolCall {
+    const server = `${plugin}_task-board`;
+    return route === "eager" ? { name: `mcp_${server}_${tool}`, args } : {
+      name: "call_mcp_tool",
+      args: { ServerName: wireText(server), ToolName: wireText(tool), Arguments: JSON.stringify(args) },
+    };
+  }
+
+  async function routeHarness(root: string, spoof: string) {
+    const workspace = await mkdtemp(path.join(artifactRoot, "route-workspace-"));
+    const stateDir = path.join(workspace, ".agent-team");
+    const conversationId = randomUUID();
+    // Decoy identity in the working directory, environment and payload.
+    await writeFile(path.join(workspace, "plugin.json"), JSON.stringify({ name: spoof }));
+    const board = new TaskBoard({ workspaceRoot: workspace, stateDir });
+    try {
+      await bindNativeMember(board, { conversationId, memberId: "worker", role: "worker" });
+    } finally {
+      await board.close();
+    }
+    const input = (event: ToolEvent, toolCall: ToolCall) => JSON.stringify({
+      ...JSON.parse(payload(workspace, conversationId, event, toolCall)),
+      pluginRoot: workspace, pluginName: spoof,
+    });
+    const options: HookOptions = {
+      workspace, stateDir, approvalMode: "strict",
+      env: { PLUGIN_ROOT: workspace, AGENT_TEAM_PLUGIN_NAME: spoof },
+    };
+    const dispatch = async (event: ToolEvent, toolCall: ToolCall, processCwd = root) => {
+      const routes = Object.values(hookManifest).flatMap((group) => group[event] ?? [])
+        .filter(({ matcher }) => new RegExp(matcher).test(toolCall.name))
+        .flatMap(({ hooks }) => hooks);
+      expect(routes).toHaveLength(1);
+      const [node, entry, ...args] = routes[0]!.command.split(" ");
+      expect(node).toBe("node");
+      const result = await runHook(path.resolve(root, entry!), input(event, toolCall), { ...options, args, processCwd });
+      expect(result.code).toBe(0);
+      expect(result.stderr).toBe("");
+      return decisionOf(result.stdout);
+    };
+    const activity = async () => {
+      const document = await readBoardActivity(workspace, stateDir, "default");
+      expect(document).not.toBeNull();
+      const member = document!.members.find((item) => item.member_id === "worker");
+      expect(member).toBeDefined();
+      return { document: document!, member: member! };
+    };
+    return { workspace, dispatch, activity };
+  }
+
+  const routeCases = [
+    ["short", installs[0], installs[1], "eager"],
+    ["short", installs[0], installs[1], "lazy"],
+    ["scoped", installs[1], installs[0], "eager"],
+    ["scoped", installs[1], installs[0], "lazy"],
+  ] as const;
+
+  it.each(routeCases)("tracks all three %s install actions for %s (other: %s, %s)", async (fixture, own, other, route) => {
+    const { dispatch, activity } = await routeHarness(installRoot(fixture), other);
+    const plan = mcpCall(own, route, "team_plan_decide", { decision: "approve" });
+    expect(await dispatch("PreToolUse", plan)).toEqual({ decision: "force_ask" });
+    expect((await activity()).member.logs.at(-1)).toMatchObject({ state: "blocked", tool: "team_plan_decide" });
+    expect(await dispatch("PostToolUse", plan)).toEqual({});
+    expect((await activity()).member.state).toBe("idle");
+
+    const completion = mcpCall(own, route, "team_task_update", { action: "complete" });
+    expect(await dispatch("PreToolUse", completion)).toEqual({ decision: "allow" });
+    expect((await activity()).member.logs.at(-1)).toMatchObject({ state: "messaging", tool: "team_task_update" });
+    expect(await dispatch("PostToolUse", completion)).toEqual({});
+    expect((await activity()).member.logs.at(-1)).toMatchObject({ state: "completed", tool: "team_task_update" });
+
+    const message = mcpCall(own, route, "team_external_message", { member_id: "ext:receiver" });
+    expect(await dispatch("PreToolUse", message)).toEqual({ decision: "allow" });
+    expect((await activity()).member.logs.at(-1)).toMatchObject({ state: "messaging", tool: "team_external_message" });
+    expect(await dispatch("PostToolUse", message)).toEqual({});
+    const after = await activity();
+    expect(after.member.state).toBe("idle");
+    expect(after.document.messages).toEqual([expect.objectContaining({ from: "worker", to: "ext:receiver" })]);
+  }, HOOK_TIMEOUT_MS);
+
+  it.each(routeCases.filter(([, , , route]) => route === "eager"))(
+    "decodes an eager wire member id only for the %s install (%s, not %s)",
+    async (fixture, own, other, route) => {
+      const { workspace, dispatch, activity } = await routeHarness(installRoot(fixture), other);
+      const before = await activity();
+      const foreign = mcpCall(other, route, "team_external_message", { member_id: wireText("ext:foreign") });
+      expect(await dispatch("PreToolUse", foreign, workspace)).toEqual({ decision: "allow" });
+      expect(await dispatch("PostToolUse", foreign, workspace)).toEqual({});
+      expect(await activity()).toEqual(before);
+      const local = mcpCall(own, route, "team_external_message", { member_id: wireText("ext:wire") });
+      expect(await dispatch("PreToolUse", local)).toEqual({ decision: "allow" });
+      expect((await activity()).member.logs.at(-1)).toMatchObject({ state: "messaging", tool: "team_external_message" });
+      expect(await dispatch("PostToolUse", local)).toEqual({});
+      const after = await activity();
+      expect(after.member.state).toBe("idle");
+      expect(after.document.messages).toEqual([expect.objectContaining({ from: "worker", to: "ext:wire" })]);
+    }, HOOK_TIMEOUT_MS,
+  );
+
+  it.each(routeCases)("ignores cross-install actions in %s for %s (other: %s, %s)", async (fixture, _own, other, route) => {
+    const { workspace, dispatch, activity } = await routeHarness(installRoot(fixture), other);
+    const before = await activity();
+    const calls = [
+      mcpCall(other, route, "team_plan_decide", { decision: "reject" }),
+      mcpCall(other, route, "team_task_update", { action: "complete" }),
+      mcpCall(other, route, "team_external_message", { member_id: "ext:receiver" }),
+    ];
+    for (const call of calls) {
+      expect(await dispatch("PreToolUse", call, workspace)).toEqual({ decision: "allow" });
+      expect(await dispatch("PostToolUse", call, workspace)).toEqual({});
+      expect(await activity()).toEqual(before);
+    }
+  }, HOOK_TIMEOUT_MS);
+
+  it.each([
+    ["missing", undefined],
+    ["malformed", "{oops"],
+    ["wrong owner", '{"name":"domush--agent-team"}'],
+    ["non-exact name", '{"name":"agent-team "}'],
+  ] as const)("does not infer a server with a %s manifest", async (fixture, manifest) => {
+    const root = await copyHookInstall(fixture, manifest);
+    const { workspace, dispatch, activity } = await routeHarness(root, installs[1]);
+    const before = await activity();
+    for (const candidate of [...installs, "domush--agent-team"]) {
+      const call = mcpCall(candidate, "lazy", "team_plan_decide", { decision: "approve" });
+      expect(await dispatch("PreToolUse", call, workspace)).toEqual({ decision: "allow" });
+      expect(await activity()).toEqual(before);
+    }
+  }, HOOK_TIMEOUT_MS);
+
+  it.each(["domush--agent-team", "rein1t--agent-team-other", "rein1t--rein1t--agent-team", "Rein1t--agent-team", " rein1t--agent-team"] as const)(
+    "ignores the foreign or non-exact lazy identity %s", async (candidate) => {
+      const { dispatch, activity } = await routeHarness(installRoot("scoped"), candidate);
+      const before = await activity();
+      const call = mcpCall(candidate, "lazy", "team_plan_decide", { decision: "approve" });
+      expect(await dispatch("PreToolUse", call)).toEqual({ decision: "allow" });
+      expect(await activity()).toEqual(before);
+    }, HOOK_TIMEOUT_MS,
+  );
 });

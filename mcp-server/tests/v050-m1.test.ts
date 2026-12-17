@@ -922,6 +922,7 @@ describe("v0.5.0 M1 — One-Click Environment Doctor", () => {
     // Apply all 3 safe fixes
     const fix1 = await applyDoctorFix("enable_sidecar", { workspaceRoot: ws, home, env: {}, runningVersion: "0.5.0" });
     expect(fix1.fixed).toBe(true);
+    expect(fix1.message).toBe("已在全局配置中启用 agent-team/team-wake Sidecar。");
     expect(fix1.report.checks.find((c) => c.id === "sidecar_readiness")?.details?.sidecar_enabled).toBe(true);
 
     const fix2 = await applyDoctorFix("enable_proxy_fake_ip_web_fetch", {

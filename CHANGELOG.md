@@ -1,0 +1,61 @@
+# 更新日志
+
+<p><strong>简体中文</strong> &nbsp;·&nbsp; <a href="CHANGELOG.en.md">English</a> &nbsp;·&nbsp; <a href="README.md">返回首页</a></p>
+
+本文件记录 Agent Team 的重要变化，风格参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
+
+## 1.0.0
+
+以下为 1.0.0 的变更。发布日期、正式状态与最终附件以 [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) 的 `v1.0.0` 条目为准。
+
+### 新增
+
+- 重写[中文首页](README.md)并新增完整的[英文版](README.en.md)，两页顶部可互相切换；加入三张 Skyglass 离线示例截图（深色合屏、两轮复核、浅色窄屏，均使用模拟数据）。新增中英文更新日志，顶部互链并可返回同语言首页。
+- 新增本地版本检查、打包与独立 MCP 校验：按同一白名单载荷生成 ZIP 与通用 `agent-team.tar.gz`，分别独立解包、校验内容并各自执行一次独立 MCP 握手；四件附件固定为 `agent-team-v1.0.0.zip`、`agent-team-v1.0.0.zip.sha256`、`agent-team.tar.gz`、`agent-team.tar.gz.sha256`。手动安装首选 ZIP；`agent-team.tar.gz` 供要求 `.tar.gz` 附件的市场渠道使用，不是 GitHub 自动生成的源码压缩包。
+- 新增源码仓库贡献指南 `CONTRIBUTING.md` 和只读 CI：在 Windows 与 Ubuntu 上检查版本、安装、类型、构建、测试、打包和 MCP。
+- 新增 Release 草稿工作流定义：发布需单独授权；只有通过验证的新标签事件才会创建草稿并绑定四件资产及其各自的 SHA-256，手动演练只读，不会自动正式发布。
+
+### 改进
+
+- 预构建 ZIP 与 tar.gz 内的 `package.json` 投影为最小运行时元数据，只保留 `name`、`version`、`type`、`license`、`engines`、`private`、`description`，不含 `scripts` 或 `dependencies`、`devDependencies`、`optionalDependencies` 等声明；打包不改写源码清单，其余文件逐字节保持原样。
+- 安装说明与贡献指南改为四件资产与双握手契约：手动安装首选 ZIP，两包同一载荷、各自独立校验并执行独立 MCP 握手，两个校验文件各自对应；说明可选 `sharp` 不随预构建包分发（缺少时仅可选 PNG 像素化不可用，内置头像与常规运行不依赖它），TypeScript、esbuild、Vitest 等构建测试依赖只在源码安装。
+- 测试只收集根目录 `mcp-server/tests`，并忽略根目录下的本地隔离目录；液态玻璃样式统一使用 LF 换行，避免 Windows 检出差异。
+- 当前版本声明同步至 `1.0.0`。
+
+### 修复
+
+- 将 Aux Pane 入口声明移至 `sidecars/team-wake/sidecar.json` 的 `ui_config.views`，修正官方 CLI 1.5.32 会忽略旧顶层 `entrypoint` 字段的问题。
+- 修复 390px 窄视口下活动栏底部实时动态按钮右端被裁切的问题。
+- 唤醒 Sidecar 的配置读取、写入与手动复制示例均只使用当前插件清单身份对应的 `sidecars` 键：正式安装为 `agent-team/team-wake`，实验安装 `rein1t--agent-team` 为 `rein1t--agent-team/team-wake`；不向另一个名字回退，不要混用两套键。
+- 修正头像 ZIP 导入对 raw Deflate 流后完整尾随字节的拒绝，使不同解压实现保持一致；仅在当前测试范围内验证，不代表所有环境均已验证。
+- 兼容实验安装名：本插件以 `rein1t--agent-team` 安装时，Hook 按自身 `plugin.json` 清单精确绑定作用域名 `rein1t--agent-team_task-board`，`agent-team` 安装继续使用短名 `agent-team_task-board`；两者均兼容 lazy `call_mcp_tool` 与 eager `mcp_…` 调用，覆盖计划批准/拒绝、任务完成与成员外部消息识别。这只是安装名兼容，不代表已上架或收录于任何市场。已知限制：
+  - 命名与校验：AGY Market 是社区目录，并非 Google 官方市场，其命名规则用双连字符连接命名空间与插件名；Google 官方严格 kebab-case 要求不允许双连字符。官方 CLI 1.5.32 对短名 `agent-team` 校验零警告；实验名默认安装成功，但 `--strict` 就双连字符和工具名前缀长度给出两条告警并非零退出。
+  - 工具名与前缀：本版将四个仅供应用调用的头像包导入工具由 `team_ui_avatar_pack_import_*` 改为 `team_ui_avatar_import_*`，实验名下最长完整名 62/64，已不超单名上限；但由安装名与服务键组成的 34 字符前缀 `mcp_rein1t--agent-team_task-board_` 仍触发通用长度预算告警，真实桌面能否加载该作用域也未验证。
+  - 使用与升级：优先使用规范短名 `agent-team`，不要自行修改插件名来规避这些限制；从旧版升级请整包同步更新并重载界面，勿混用新旧文件。
+
+## [0.7.5](https://github.com/rein1t/agy-agent-team/releases/tag/v0.7.5) - 2026-12-17
+
+发布：Agent Team v0.7.5｜全页看板与跨项目恢复
+
+### 新增
+
+- 在 Antigravity 左侧「插件」菜单提供独立的全页看板：无需先发送聊天消息即可查看已有任务看板，右侧 Aux Pane 继续保留。
+- 新增项目 MIT 许可证与第三方图标声明，并统一显示名称和图标。
+
+### 改进
+
+- 手动打开看板时只恢复已有看板，不自动创建默认看板。
+- Worker 与 Reviewer 默认沿用宿主模型设置，并优先遵循用户明确指定的模型；更新自动唤醒与降级等待指引，避免重复设置兜底计时器。
+
+### 修复
+
+- 宿主工作区查询失败时可以重试，不会误选上次使用的项目。
+- 在同一视图中快速切换同名的跨项目看板时，保留各自未发送的直发和转达草稿；全页没有聊天能力时仍可编辑和复制草稿。
+
+## [0.7.4](https://github.com/rein1t/agy-agent-team/tree/v0.7.4) - 2026-12-16
+
+起始标签 `v0.7.4`（Agent Team v0.7.4）对应初始提交 `1c03672`。
+
+- 提供原生子代理与可选外部模型成员共享的持久化任务板：Lead 提交计划、分配任务并核对结果，成员按依赖与写入范围并行工作；只用原生成员时无需配置第三方模型。
+- 已包含审批、任务版本、验收与独立审阅、隔离工作树与手动合入、外部模型授权与预算、排障和本地验证等说明。
+- 按职责拆分外部成员运行时，原有公开入口和配置保持不变，无需调整现有配置。

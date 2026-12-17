@@ -1,0 +1,75 @@
+name: CI
+
+# 只读持续集成：pull_request、push main 与手动触发均验证两个平台。
+# Windows 是主要目标；Ubuntu 是结果同样可见、不软失败的兼容验证。
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: CI (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # 顺序即主次：windows-latest 先列为主要目标。
+        os:
+          - windows-latest
+          - ubuntu-latest
+    steps:
+      - name: 检出代码（不保留凭据）
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: 配置 Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22.19.0'
+
+      - name: 为 Windows 检查设置独立的长路径临时目录
+        if: runner.os == 'Windows'
+        run: node scripts/ci-temp.mjs
+
+      - name: 配置 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 检查版本一致性
+        run: python -B scripts/package_release.py --check-version
+
+      - name: 安装依赖
+        run: npm ci
+
+      - name: 类型检查
+        run: npm run typecheck
+
+      - name: 构建
+        run: npm run build
+
+      - name: 运行全量测试
+        run: npm test
+
+      - name: 运行流程测试
+        run: python -B -m unittest discover -s scripts/tests -p "test_*.py"
+
+      - name: 打包、分别解压并独立握手验证 MCP
+        run: python -B scripts/package_release.py --output artifacts/release
+
+      - name: 核对四件资产的摘要与双包载荷
+        run: python -B scripts/verify_release.py --assets artifacts/release
+
+      - name: 留档当前平台已核验的四件资产
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-release-${{ matrix.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/release/
+          if-no-files-found: error

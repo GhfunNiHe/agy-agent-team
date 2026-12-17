@@ -1,0 +1,195 @@
+name: Release draft
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing vX.Y.Z tag (read-only rehearsal from main)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  validate:
+    name: Verify approved tag and build release
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    outputs:
+      tag: ${{ steps.preflight.outputs.tag }}
+      commit: ${{ steps.preflight.outputs.commit }}
+      tag_oid: ${{ steps.preflight.outputs.tag_oid }}
+      zip_sha256: ${{ steps.assets.outputs.zip_sha256 }}
+      tar_sha256: ${{ steps.assets.outputs.tar_sha256 }}
+    steps:
+      # Tag events load workflow YAML from the tagged revision. Restrict tag writers
+      # and protect main and release tags before relying on this workflow.
+      - name: Check out trusted main, not event code
+        uses: actions/checkout@v4
+        with:
+          ref: refs/heads/main
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Preflight event, exact tag, main and approval
+        id: preflight
+        env:
+          APPROVED_RELEASE_SHA: ${{ vars.APPROVED_RELEASE_SHA }}
+        run: |
+          if [[ ! "$APPROVED_RELEASE_SHA" =~ ^[0-9a-f]{40}$ ||
+                "$(git rev-parse --verify 'HEAD^{commit}')" != "$APPROVED_RELEASE_SHA" ]]; then
+            echo "Release preflight requires the explicitly approved main checkout." >&2
+            exit 1
+          fi
+          python -B scripts/verify_release.py
+      - name: Check tag against repository versions
+        env:
+          TAG: ${{ steps.preflight.outputs.tag }}
+        run: python -B scripts/package_release.py --check-version --tag "$TAG"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.19.0"
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+      - run: npm test
+      - name: Run workflow tests
+        run: python -B -m unittest discover -s scripts/tests -p "test_*.py"
+      - name: Package both archives, extract and verify standalone MCP
+        env:
+          TAG: ${{ steps.preflight.outputs.tag }}
+        run: python -B scripts/package_release.py --tag "$TAG" --output "$RUNNER_TEMP/release"
+      - name: Cross-check both archives and bind their SHA-256 digests
+        id: assets
+        env:
+          TAG: ${{ steps.preflight.outputs.tag }}
+        run: python -B scripts/verify_release.py --assets "$RUNNER_TEMP/release" --tag "$TAG" --github-output "$GITHUB_OUTPUT"
+      - name: Retain verified files for this run and attempt
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/release/agent-team-${{ steps.preflight.outputs.tag }}.zip
+            ${{ runner.temp }}/release/agent-team-${{ steps.preflight.outputs.tag }}.zip.sha256
+            ${{ runner.temp }}/release/agent-team.tar.gz
+            ${{ runner.temp }}/release/agent-team.tar.gz.sha256
+          if-no-files-found: error
+
+  draft:
+    name: Create draft only
+    needs: validate
+    if: >-
+      github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
+      github.event.created == true && github.event.deleted == false && github.event.forced == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    concurrency:
+      group: release-draft-${{ needs.validate.outputs.tag }}
+      cancel-in-progress: false
+    steps:
+      - name: Download only this run and attempt
+        uses: actions/download-artifact@v4
+        with:
+          name: release-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release
+      # No checkout, no unpacking or execution of either release archive, and no repository script.
+      - name: Verify the four files and live refs; create a new draft
+        working-directory: ${{ runner.temp }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_PROMPT_DISABLED: "1"
+          TAG: ${{ needs.validate.outputs.tag }}
+          COMMIT: ${{ needs.validate.outputs.commit }}
+          TAG_OID: ${{ needs.validate.outputs.tag_oid }}
+          ZIP_SHA256: ${{ needs.validate.outputs.zip_sha256 }}
+          TAR_SHA256: ${{ needs.validate.outputs.tar_sha256 }}
+          APPROVED_RELEASE_SHA: ${{ vars.APPROVED_RELEASE_SHA }}
+        run: |
+          python3 -I -B - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import stat
+          import subprocess
+          import zipfile
+          from pathlib import Path
+
+          def get(*args):
+              return subprocess.check_output(["gh", "api", "--method", "GET", *args], text=True)
+
+          def verify_ref(repo, ref, object_type, sha):
+              result = json.loads(get(f"repos/{repo}/git/ref/{ref}"))
+              if (result["ref"] != f"refs/{ref}" or result["object"]["type"] != object_type
+                      or result["object"]["sha"] != sha):
+                  raise SystemExit(f"Remote ref no longer matches verified release: {ref}")
+
+          def verify_assets(directory, tag, digests):
+              zip_path = directory / f"agent-team-{tag}.zip"
+              tar_path = directory / "agent-team.tar.gz"
+              pairs = [(archive, directory / f"{archive.name}.sha256") for archive in (zip_path, tar_path)]
+              files = [path for pair in pairs for path in pair]
+              if (directory.is_symlink() or not directory.is_dir()
+                      or {p.name for p in directory.iterdir()} != {p.name for p in files}
+                      or any(not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                             for info in (p.lstat() for p in files))):
+                  raise SystemExit("Expected exactly the four verified release files, without links")
+              for (archive, checksum), expected in zip(pairs, digests):
+                  digest = hashlib.sha256()
+                  line = f"{expected}  {archive.name}\n".encode("ascii")
+                  with checksum.open("rb") as sidecar:
+                      recorded = sidecar.read(len(line) + 1)
+                  with archive.open("rb") as binary:
+                      for chunk in iter(lambda: binary.read(1024 * 1024), b""):
+                          digest.update(chunk)
+                      if digest.hexdigest() != expected or recorded != line:
+                          raise SystemExit(f"{archive.name} or its SHA-256 does not match the verified build")
+                      # Inspect only container format. The read-only job checked the inner USTAR, CRCs,
+                      # identical payload and handshakes; the approved digests bind those same bytes.
+                      binary.seek(0)
+                      header = binary.read(20)
+                      if archive == zip_path:
+                          valid_format = header.startswith(b"PK\x03\x04") and zipfile.is_zipfile(binary)
+                      else:
+                          valid_format = (len(header) == 20 and header[:3] == b"\x1f\x8b\x08"
+                                          and (header[3] & 0xE0) == 0)
+                      if not valid_format:
+                          raise SystemExit(f"Invalid container format for {archive.name}")
+              return files
+
+          def create_draft(env):
+              tag, commit, tag_oid = (env[key] for key in ("TAG", "COMMIT", "TAG_OID"))
+              digests = (env["ZIP_SHA256"], env["TAR_SHA256"])
+              if (not re.fullmatch(r"v(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", tag)
+                      or any(not re.fullmatch(r"[0-9a-f]{40}", sha) or sha == "0" * 40 for sha in (commit, tag_oid))
+                      or any(not re.fullmatch(r"[0-9a-f]{64}", digest) for digest in digests)
+                      or env["GITHUB_EVENT_NAME"] != "push" or env["GITHUB_REF"] != f"refs/tags/{tag}"
+                      or env["GITHUB_SHA"] not in (commit, tag_oid) or env["APPROVED_RELEASE_SHA"] != commit):
+                  raise SystemExit("Draft requires the approved tag push and verified build outputs")
+              repo = env["GITHUB_REPOSITORY"]
+              files = verify_assets(Path(env["RUNNER_TEMP"]) / "release", tag, digests)
+              existing = get("--paginate", f"repos/{repo}/releases?per_page=100", "--jq", ".[].tag_name")
+              if tag in existing.splitlines():
+                  raise SystemExit("A release already exists for this tag; refusing to overwrite it")
+              verify_ref(repo, "heads/main", "commit", commit)
+              # The already verified raw tag object is immutable and binds annotated tags to their commit.
+              verify_ref(repo, f"tags/{tag}", "commit" if tag_oid == commit else "tag", tag_oid)
+              # Ref checks and creation are not atomic; release refs must be protected.
+              subprocess.run(["gh", "release", "create", "--draft", "--verify-tag", "--repo", repo,
+                              "--title", tag, "--notes", f"Verified origin/main commit {commit}.",
+                              "--", tag, *map(str, files)], check=True)
+
+          if __name__ == "__main__":
+              create_draft(os.environ)
+          PY

@@ -1474,6 +1474,7 @@ beforeAll(async () => {
   await cp(resolve('mcp-server/src/assets/avatar-packs'), join(SESSION_ROOT, 'dist', 'assets', 'avatar-packs'), {
     recursive: true,
   });
+  await cp(resolve('plugin.json'), join(SESSION_ROOT, 'plugin.json'));
 }, 60_000);
 
 interface Session {

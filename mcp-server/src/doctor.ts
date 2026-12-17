@@ -24,7 +24,7 @@ import { isTempWorkspacePath } from "./ui/board-recovery.js";
 import {
   enableSidecarConfig,
   readWakeConsumerHealth,
-  sidecarEnabled,
+  wakeSidecarSettings,
   type WakeConsumerHealth,
   type WakeConsumerStatus,
 } from "./wake-queue.js";
@@ -222,7 +222,8 @@ export async function runTeamDoctor(options: DoctorOptions): Promise<DoctorRepor
   // proves nothing about consumption, so the doctor must explain the same
   // heartbeat, backlog, ack and failure numbers that gate uses before it
   // short-circuits a wait.
-  const wakeEnabled = sidecarEnabled(home);
+  const wakeSettings = wakeSidecarSettings(home);
+  const wakeEnabled = wakeSettings.sidecar_enabled;
   const leadBinding = options.workspaceRoot && options.boardId
     ? await boardLeadConversation({ workspaceRoot: options.workspaceRoot, stateDir, boardId: options.boardId }).catch(() => null)
     : null;
@@ -237,13 +238,15 @@ export async function runTeamDoctor(options: DoctorOptions): Promise<DoctorRepor
     : runtimeHealth.connected && wakeHealth.ready
       ? "ok"
       : "warn";
-  const sidecarSummary = !wakeEnabled
-    ? "team-wake Sidecar 尚未在全局配置中启用，无法自动唤醒 Lead 或启用 Aux Pane 常驻面板"
-    : `${
-      runtimeHealth.connected
-        ? `Sidecar 已启用，MCP 控制通道在线${leadBound ? "，已绑定当前 Lead 对话" : "（尚未绑定 Lead 对话）"}`
-        : "Sidecar 已启用，但当前未检测到活跃 MCP 运行时（可在对话中调用任一看板工具拉起）"
-    }；${describeWakeConsumer(wakeHealth)}`;
+  const sidecarSummary = wakeSettings.sidecar_id === null
+    ? "无法识别当前插件的 team-wake Sidecar，不能修改宿主启用配置。请检查插件安装。"
+    : !wakeEnabled
+      ? "team-wake Sidecar 尚未在全局配置中启用，无法自动唤醒 Lead 或启用 Aux Pane 常驻面板"
+      : `${
+        runtimeHealth.connected
+          ? `Sidecar 已启用，MCP 控制通道在线${leadBound ? "，已绑定当前 Lead 对话" : "（尚未绑定 Lead 对话）"}`
+          : "Sidecar 已启用，但当前未检测到活跃 MCP 运行时（可在对话中调用任一看板工具拉起）"
+      }；${describeWakeConsumer(wakeHealth)}`;
 
   checks.push({
     id: "sidecar_readiness",
@@ -252,7 +255,7 @@ export async function runTeamDoctor(options: DoctorOptions): Promise<DoctorRepor
     status: sidecarStatus,
     summary: sidecarSummary,
     details: {
-      sidecar_enabled: wakeEnabled,
+      ...wakeSettings,
       runtime_connected: runtimeHealth.connected,
       mcp_pid: runtimeHealth.pid ?? null,
       lead_bound: leadBound,
@@ -272,7 +275,7 @@ export async function runTeamDoctor(options: DoctorOptions): Promise<DoctorRepor
       // report can render an ack as a read receipt.
       wake_ack_meaning: WAKE_ACK_CAVEAT,
     },
-    ...(!wakeEnabled
+    ...(!wakeEnabled && wakeSettings.sidecar_id !== null
       ? { fix_action: { id: "enable_sidecar", label: "一键启用 Sidecar" } }
       : {}),
   });
@@ -429,8 +432,8 @@ export async function applyDoctorFix(
 
   switch (fixId) {
     case "enable_sidecar": {
-      await enableSidecarConfig(home);
-      message = "已在全局配置中启用 agent-team/team-wake Sidecar。";
+      const { sidecar_id } = await enableSidecarConfig(home);
+      message = `已在全局配置中启用 ${sidecar_id} Sidecar。`;
       break;
     }
     case "enable_proxy_fake_ip_web_fetch": {
