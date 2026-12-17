@@ -58,7 +58,7 @@ import {
 } from "./runtime-policy.js";
 import { resolveStateDir, TaskBoard } from "./task-board.js";
 import { normalizeBoardId, TeamError } from "./types.js";
-import { enableSidecarConfig, sidecarEnabled } from "./wake-queue.js";
+import { enableSidecarConfig, requireWakeSidecarId, wakeSidecarSettings } from "./wake-queue.js";
 import {
   archiveBoard,
   cleanupCompletedBoards,
@@ -881,7 +881,7 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
 
   function approvalOf(workspaceRoot: unknown): Record<string, unknown> {
     const root = requireRoot(workspaceRoot);
-    return { ...approvalSettings(root, home), sidecar_enabled: sidecarEnabled(home) };
+    return { ...approvalSettings(root, home), ...wakeSidecarSettings(home) };
   }
 
   async function avatarTool(
@@ -1192,6 +1192,10 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
       const values = isRecord(args) ? args : {};
       signalOf(context).throwIfAborted();
       if (!name.startsWith("team_ui_")) throw invalid("Unknown UI tool: " + name, { tool: name });
+      if (name === "team_ui_sidecar_enable" ||
+          (name === "team_ui_doctor_fix" && typeof values.action === "string" && values.action.trim() === "enable_sidecar")) {
+        requireWakeSidecarId();
+      }
       const roots = knownRoots();
       if (values.workspace_root !== undefined) assertAuthorized(values.workspace_root, roots);
       if (values.switch_workspace_root !== undefined) assertAuthorized(values.switch_workspace_root, roots);
@@ -1215,7 +1219,7 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
             throw invalid("mode must be a supported approval mode", { field: "mode" });
           }
           await setApprovalMode(scope, mode as typeof APPROVAL_MODES[number], root, home);
-          return { ...approvalSettings(root, home), sidecar_enabled: sidecarEnabled(home) };
+          return approvalOf(root);
         }
         case "team_ui_sidecar_enable":
           return plain(await enableSidecarConfig(home));

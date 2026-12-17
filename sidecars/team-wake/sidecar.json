@@ -7,5 +7,14 @@
   ],
   "restart_policy": "always",
   "has_web_ui": true,
-  "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE"
+  "ui_config": {
+    "display_name": "Agent Team",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "Agent Team"
+      }
+    ]
+  }
 }

@@ -565,10 +565,14 @@ describe('POST /api/tool', () => {
       theme: 'dark',
       sidecars: {
         'other/plugin': { enabled: false },
+        'rein1t--agent-team/team-wake': { enabled: true },
         'agent-team/team-wake': { custom: 42 },
       },
     }));
 
+    const before = await postTool('team_ui_approval_get', { workspace_root: workspaceSnap }, {});
+    expect(before.body.ok).toBe(true);
+    expect(resultOf(before.body)).toMatchObject({ sidecar_enabled: false, sidecar_id: 'agent-team/team-wake' });
     const response = await postTool('team_ui_sidecar_enable', {}, {});
     expect(response.status).toBe(200);
     expect(response.body.ok).toBe(true);
@@ -576,14 +580,19 @@ describe('POST /api/tool', () => {
     expect(result.enabled).toBe(true);
     expect(result.created).toBe(false);
     expect(result.path).toBe(configFile);
+    expect(result.sidecar_id).toBe('agent-team/team-wake');
     const document: unknown = JSON.parse(readFileSync(configFile, 'utf8'));
     expect(document).toEqual({
       theme: 'dark',
       sidecars: {
         'other/plugin': { enabled: false },
+        'rein1t--agent-team/team-wake': { enabled: true },
         'agent-team/team-wake': { custom: 42, enabled: true },
       },
     });
+    const after = await postTool('team_ui_approval_get', { workspace_root: workspaceSnap }, {});
+    expect(after.body.ok).toBe(true);
+    expect(resultOf(after.body)).toMatchObject({ sidecar_enabled: true, sidecar_id: 'agent-team/team-wake' });
   });
 
   it('returns a snapshot with native activity', async () => {

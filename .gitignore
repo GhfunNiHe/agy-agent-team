@@ -6,6 +6,9 @@ coverage/
 artifacts/
 .tmp/
 .tmp-*
+# 仅忽略仓库根目录下的本地隔离目录
+/.local/
+/.worktrees/
 # Electron/Chromium 在 cwd 留下的空壳目录
 %SystemDrive%/
 

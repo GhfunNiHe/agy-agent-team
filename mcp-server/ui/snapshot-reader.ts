@@ -1,6 +1,8 @@
 import {
   ACTIVITY_STATES,
+  isTeamWakeSidecarId,
   type ActivityState,
+  type TeamWakeSidecarId,
   type UiEdge,
   type UiEvent,
   type UiLog,
@@ -68,6 +70,7 @@ interface ApprovalSettings {
   globalMode: ApprovalMode | null;
   source: string;
   sidecarEnabled: boolean;
+  sidecarId?: TeamWakeSidecarId;
 }
 
 export interface ApprovalState {
@@ -135,12 +138,14 @@ function readApprovalMode(value: unknown): ApprovalMode | null {
 export function readApprovalSettings(value: unknown): ApprovalSettings | null {
   const record = readRecord(value);
   if (!record) return null;
+  const sidecarId = isTeamWakeSidecarId(record.sidecar_id) ? record.sidecar_id : undefined;
   return {
     mode: readApprovalMode(record.mode) ?? "follow-host",
     workspaceMode: readApprovalMode(record.workspace_mode),
     globalMode: readApprovalMode(record.global_mode),
     source: readString(record.source) || "unknown",
-    sidecarEnabled: record.sidecar_enabled === true,
+    sidecarEnabled: sidecarId !== undefined && record.sidecar_enabled === true,
+    ...(sidecarId === undefined ? {} : { sidecarId }),
   };
 }
 

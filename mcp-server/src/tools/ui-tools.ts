@@ -10,7 +10,7 @@ import type { TaskBoard } from '../task-board.js';
 import { normalizeBoardId, TeamError } from '../types.js';
 import { MAX_MODEL_ALIAS_LENGTH, WORKSPACE_TOOL_NAMES } from '../external/config.js';
 import { memberCapability, replaceMemberContinuationEvidence, replaceMemberRuntimeEvidence, type MemberCapabilitySource } from '../external/member-capabilities.js';
-import { sidecarEnabled } from '../wake-queue.js';
+import { wakeSidecarSettings } from '../wake-queue.js';
 import { applyDoctorFix, runTeamDoctor, type DoctorFixActionId } from '../doctor.js';
 import { listRuntimeControlDescriptors } from '../runtime-control.js';
 import {
@@ -758,13 +758,13 @@ export function registerUiTools(context: ToolContext) {
       }
       case 'team_ui_approval_get': {
         const { view_token } = validateExternal(uiBoundArgs, rawArgs);
-        return uiResult({ ...approvalSettings(requireView(view_token).workspaceRoot), sidecar_enabled: sidecarEnabled() });
+        return uiResult({ ...approvalSettings(requireView(view_token).workspaceRoot), ...wakeSidecarSettings() });
       }
       case 'team_ui_approval_save': {
         const args = validateExternal(uiApprovalSaveArgs, rawArgs);
         const board = requireView(args.view_token);
         await setApprovalMode(args.scope, args.mode, board.workspaceRoot);
-        return uiResult({ ...approvalSettings(board.workspaceRoot), sidecar_enabled: sidecarEnabled() });
+        return uiResult({ ...approvalSettings(board.workspaceRoot), ...wakeSidecarSettings() });
       }
       case 'team_ui_get_snapshot': {
         const args = validateExternal(uiSnapshotArgs, rawArgs);

@@ -6,6 +6,7 @@ import {
   writeSync,
 } from "node:fs";
 import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import { installedPluginName } from "../installed-plugin.js";
 
 /** Upper bound for one hook input payload; oversized input fails open. */
 const MAX_HOOK_INPUT_BYTES = 1024 * 1024;
@@ -35,11 +36,16 @@ export function textField(value: unknown): string | null {
 
 /** Accepts decoded text or the host's one JSON-string encoding of a tool argument. */
 export function toolText(value: unknown): string | null {
-  const text = textField(value);
-  if (text === null || text.length > 64 * 1024) return null;
-  if (!text.startsWith('"')) return text;
+  return textField(decodeToolText(textField(value)));
+}
+
+/** Unwraps wire text without normalizing identifiers. */
+function decodeToolText(value: unknown): string | null {
+  if (typeof value !== "string" || value.length === 0 || value.length > 64 * 1024) return null;
+  if (!value.startsWith('"')) return value;
   try {
-    return textField(JSON.parse(text) as unknown);
+    const decoded: unknown = JSON.parse(value);
+    return typeof decoded === "string" && decoded.length > 0 ? decoded : null;
   } catch {
     return null;
   }
@@ -273,18 +279,17 @@ export function safeReason(reason: string): string {
   return text.length <= 240 ? text : text.slice(0, 240);
 }
 
-/** True when the lazy call_mcp_tool envelope targets one tool. */
-export function isLazyToolCall(
-  toolName: string,
-  args: Record<string, unknown>,
-  serverName: string,
-  innerToolName: string,
-): boolean {
-  if (toolName !== "call_mcp_tool") return false;
-  const server = toolText(args.ServerName ?? args.serverName);
-  if (server !== serverName) return false;
-  const inner = toolText(args.ToolName ?? args.toolName);
-  return inner === innerToolName;
+const TASK_BOARD_SERVER = installedPluginName === null ? null : `${installedPluginName}_task-board`;
+
+/** Reads a tool name only if the exact eager or lazy server identity is ours. */
+export function taskBoardToolOf({ name, args }: HookToolCall): string | null {
+  if (TASK_BOARD_SERVER === null) return null;
+  if (name === "call_mcp_tool") {
+    if (decodeToolText(args.ServerName ?? args.serverName) !== TASK_BOARD_SERVER) return null;
+    return decodeToolText(args.ToolName ?? args.toolName);
+  }
+  const prefix = `mcp_${TASK_BOARD_SERVER}_`;
+  return name.startsWith(prefix) && name.length > prefix.length ? name.slice(prefix.length) : null;
 }
 
 /** Parses the lazy call_mcp_tool Arguments field, which is an object or JSON string. */
@@ -299,12 +304,17 @@ export function parseLazyArguments(value: unknown): Record<string, unknown> | nu
   }
 }
 
+export interface HookToolCall {
+  name: string;
+  args: Record<string, unknown>;
+}
+
 /** Reads toolCall from a hook payload without trusting its shape. */
-export function toolCallOf(input: Record<string, unknown>): { name: string; args: Record<string, unknown> } | null {
+export function toolCallOf(input: Record<string, unknown>): HookToolCall | null {
   const toolCall = input.toolCall;
   if (!isRecord(toolCall)) return null;
-  const name = textField(toolCall.name);
-  if (name === null) return null;
+  const name = toolCall.name;
+  if (typeof name !== "string" || name.trim().length === 0) return null;
   const args: unknown = toolCall.args;
   return { name, args: isRecord(args) ? args : {} };
 }

@@ -231,9 +231,9 @@ function indexZip(bytes: Uint8Array): Entry[] {
 }
 
 async function readBounded(
-  stream: ReturnType<Blob["stream"]>, output: Uint8Array<ArrayBuffer>,
-  overflow: "corrupt" | "entryLimit" | "totalLimit", signal?: AbortSignal,
-): Promise<Uint8Array<ArrayBuffer>> {
+  stream: ReturnType<Blob["stream"]>, limit: number,
+  overflow: "corrupt" | "entryLimit" | "totalLimit", signal?: AbortSignal, output?: Uint8Array<ArrayBuffer>,
+): Promise<number> {
   const reader = stream.getReader();
   const cancel = () => { void reader.cancel().catch(() => {}); };
   signal?.addEventListener("abort", cancel, { once: true });
@@ -245,10 +245,10 @@ async function readBounded(
       checkAbort(signal);
       if (result.done) {
         done = true;
-        return output.subarray(0, length);
+        return length;
       }
-      if (length + result.value.byteLength > output.length) fail(overflow);
-      output.set(result.value, length);
+      if (length + result.value.byteLength > limit) fail(overflow);
+      output?.set(result.value, length);
       length += result.value.byteLength;
     }
   } finally {
@@ -258,12 +258,7 @@ async function readBounded(
   }
 }
 
-async function unpack(bytes: Uint8Array<ArrayBuffer>, entry: Entry, remaining: number, signal?: AbortSignal): Promise<Uint8Array> {
-  const compressed = bytes.subarray(entry.data, entry.data + entry.packed);
-  if (entry.method === 0) {
-    if (compressed.length > remaining) fail("totalLimit");
-    return compressed;
-  }
+function inflateRaw(compressed: Uint8Array<ArrayBuffer>): ReturnType<Blob["stream"]> {
   let decoder: DecompressionStream;
   try { decoder = new DecompressionStream("deflate-raw"); } catch { return fail("browser"); }
   let pos = 0;
@@ -271,21 +266,64 @@ async function unpack(bytes: Uint8Array<ArrayBuffer>, entry: Entry, remaining: n
     pull(controller) {
       // Limit how much output the native inflater can produce in one input write.
       const next = Math.min(pos + 512, compressed.length);
-      controller.enqueue(compressed.subarray(pos, next));
+      if (next > pos) controller.enqueue(compressed.subarray(pos, next));
       pos = next;
       if (pos === compressed.length) controller.close();
     },
   });
+  return input.pipeThrough(decoder);
+}
+
+async function truncatedDeflateError(signal?: AbortSignal): Promise<TypeError> {
+  // 03 00 is a final empty fixed-Huffman block; 03 alone lacks the full end marker.
+  const truncated = inflateRaw(Uint8Array.of(0x03));
+  try { await readBounded(truncated, 0, "corrupt", signal); } catch (error) {
+    checkAbort(signal);
+    if (error instanceof TypeError) return error;
+    throw error;
+  }
+  return fail("corrupt");
+}
+
+function decoderCode(error: TypeError): unknown {
+  return "code" in error ? error.code : undefined;
+}
+
+async function unpack(
+  bytes: Uint8Array<ArrayBuffer>, entry: Entry, remaining: number, eof: { error?: TypeError }, signal?: AbortSignal,
+): Promise<Uint8Array> {
+  const compressed = bytes.subarray(entry.data, entry.data + entry.packed);
+  if (entry.method === 0) {
+    if (compressed.length > remaining) fail("totalLimit");
+    return compressed;
+  }
   const limit = Math.min(remaining, MAX_ENTRY);
-  return readBounded(input.pipeThrough(decoder), new Uint8Array(limit), limit < MAX_ENTRY ? "totalLimit" : "entryLimit", signal);
+  const overflow = limit < MAX_ENTRY ? "totalLimit" : "entryLimit";
+  const output = new Uint8Array(limit);
+  const length = await readBounded(inflateRaw(compressed), limit, overflow, signal, output);
+  checkAbort(signal);
+  // Some native inflaters ignore whole bytes after BFINAL's end of block. If
+  // there are any, dropping just the last byte still leaves a complete stream.
+  // Count the prefix's output under the same limits, without retaining it.
+  const prefix = inflateRaw(compressed.subarray(0, -1));
+  try { await readBounded(prefix, limit, overflow, signal); } catch (error) {
+    checkAbort(signal);
+    if (!(error instanceof TypeError)) throw error;
+    // Identify this engine's incomplete-input error once per ZIP, without
+    // interpreting unrelated errors as proof that the last byte was necessary.
+    const truncated = (eof.error ??= await truncatedDeflateError(signal));
+    if (error.message !== truncated.message || decoderCode(error) !== decoderCode(truncated)) throw error;
+    return output.subarray(0, length);
+  }
+  return fail("corrupt");
 }
 
 export async function readAvatarZip(file: Blob, signal?: AbortSignal): Promise<{ manifest: Record<string, unknown>; files: Map<string, Uint8Array> }> {
   try {
     checkAbort(signal);
     if (file.size > MAX_ARCHIVE) fail("archiveLimit");
-    const bytes = await readBounded(file.stream(), new Uint8Array(file.size), "corrupt", signal);
-    if (bytes.length !== file.size) fail("corrupt");
+    const stream = file.stream(), bytes = new Uint8Array(file.size);
+    if (await readBounded(stream, bytes.length, "corrupt", signal, bytes) !== file.size) fail("corrupt");
     const entries = indexZip(bytes);
     const rootEntries = entries.filter(({ parts, directory }) => !metadata(parts, directory, 0));
     const manifests = rootEntries.filter(({ parts, directory }) => !directory && parts.at(-1) === "pack.json"
@@ -299,11 +337,12 @@ export async function readAvatarZip(file: Blob, signal?: AbortSignal): Promise<{
     if (included.some((entry) => parent(entry) !== folder || (!folder && entry.directory))) fail("layout");
     const images = new Set(included.filter(({ parts, directory }) => !directory && parts.at(-1)!.toLowerCase().endsWith(".png")));
     const files = new Map<string, Uint8Array>();
+    const eof: { error?: TypeError } = {};
     let manifest: Record<string, unknown> | undefined;
     let total = 0;
     for (const entry of entries) {
       checkAbort(signal);
-      const data = await unpack(bytes, entry, MAX_TOTAL - total, signal);
+      const data = await unpack(bytes, entry, MAX_TOTAL - total, eof, signal);
       checkAbort(signal);
       if (data.length !== entry.size || crc32(data) !== entry.crc) fail("corrupt");
       total += data.length;

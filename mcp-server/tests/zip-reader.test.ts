@@ -1,4 +1,4 @@
-import { crc32, deflateRawSync } from "node:zlib";
+import { constants, crc32, deflateRawSync } from "node:zlib";
 import { describe, expect, it, vi } from "vitest";
 import { AvatarZipError, readAvatarZip } from "../ui/zip-reader.js";
 
@@ -89,6 +89,16 @@ function blobOf(bytes: Buffer): Blob {
 
 function parse(members: Member[]) {
   return readAvatarZip(blobOf(zip(members).bytes));
+}
+
+function replacePrefixDecoder(replacement: Pick<DecompressionStream, "readable" | "writable">) {
+  const Native = DecompressionStream;
+  let calls = 0;
+  vi.stubGlobal("DecompressionStream", class {
+    constructor(format: ConstructorParameters<typeof Native>[0]) {
+      return ++calls === 2 ? replacement : new Native(format);
+    }
+  });
 }
 
 function extra(id: number, data: Buffer): Buffer {
@@ -266,6 +276,54 @@ describe("browser avatar ZIP reader", () => {
     await expect(readAvatarZip(blobOf(archive.bytes))).rejects.toMatchObject({ code: "corrupt" });
   });
 
+  const varied = Buffer.from("various characters at different frequencies: aaaa bb ccc d ".repeat(200));
+  const fixed = Buffer.from("a fixed Huffman block");
+  const packedFixed = deflateRawSync(fixed, { strategy: constants.Z_FIXED });
+  const empty = Buffer.from([0x03, 0x00]);
+  // One non-final stored block containing 0x41, followed by a final fixed block.
+  const firstBlock = Buffer.from([0x00, 0x01, 0x00, 0xfe, 0xff, 0x41]);
+  it.each([
+    { kind: "empty fixed block with nonzero padding bits", data: Buffer.alloc(0), packed: Buffer.from([0x03, 0xfc]), header: 3 },
+    { kind: "single stored block", data: varied, packed: deflateRawSync(varied, { level: 0 }), header: 1 },
+    { kind: "single fixed block", data: fixed, packed: packedFixed, header: 3 },
+    { kind: "single dynamic block", data: varied, packed: deflateRawSync(varied), header: 5 },
+    { kind: "multiple blocks", data: Buffer.concat([Buffer.from("A"), fixed]), packed: Buffer.concat([firstBlock, packedFixed]), header: 0 },
+  ])("accepts a complete $kind, but not truncation or trailing whole bytes", async ({ data, packed, header }) => {
+    expect(packed[0]! & 7).toBe(header);
+    const decode = (bytes: Buffer) => parse([manifest(), { name: "Avatar.PNG", data, method: 8, packed: bytes }]);
+    await expect(decode(packed)).resolves.toEqual({ manifest: PACK, files: new Map([["Avatar.PNG", Uint8Array.from(data)]]) });
+    for (const suffix of [Buffer.from([0]), Buffer.from([0xff, 0, 0xff]), Buffer.alloc(513, 0xff), empty, packedFixed]) {
+      await expect(decode(Buffer.concat([packed, suffix]))).rejects.toMatchObject({ code: "corrupt" });
+    }
+    await expect(decode(packed.subarray(0, -1))).rejects.toMatchObject({ code: "corrupt" });
+  });
+
+  it("does not accept a different decoder error as evidence of a truncated prefix", async () => {
+    const unrelated = Object.assign(new TypeError(""), { code: "E_UNRELATED" });
+    const prefix = new TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>>({ flush() { throw unrelated; } });
+    replacePrefixDecoder(prefix);
+    try {
+      await expect(parse([manifest(), { ...picture(), method: 8 }])).rejects.toMatchObject({ code: "corrupt" });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each(["entryLimit", "totalLimit"] as const)("applies %s even while discarding prefix output", async (code) => {
+    const members = code === "entryLimit" ? [] : Array.from({ length: 31 }, (_, i) => ({
+      name: `img-${i}.png`, data: Buffer.alloc(128 * KIB),
+    }));
+    const prefix = new TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>>({
+      transform(_chunk, controller) { controller.enqueue(new Uint8Array(128 * KIB + Number(code === "entryLimit"))); },
+    });
+    replacePrefixDecoder(prefix);
+    try {
+      await expect(parse([manifest(), ...members, { ...picture(), method: 8 }])).rejects.toMatchObject({ code });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("cancels both a pending archive read and a running decompression pipeline", async () => {
     const abort = new AbortController(), cancel = vi.fn();
     const file = new Blob([new Uint8Array([0])]);
@@ -296,6 +354,24 @@ describe("browser avatar ZIP reader", () => {
       await expect(run).rejects.toMatchObject({ code: "aborted" });
       expect(inflateCancel).toHaveBeenCalledOnce();
       expect(inflated.locked).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("cancels and unlocks a pending prefix check instead of treating it as successful validation", async () => {
+    const abort = new AbortController(), cancel = vi.fn();
+    const readable = new ReadableStream<Uint8Array<ArrayBuffer>>({ cancel });
+    let entered!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    replacePrefixDecoder({ readable, writable: new WritableStream<Uint8Array>({ write() { entered(); } }) });
+    try {
+      const run = readAvatarZip(blobOf(zip([manifest(), { ...picture(), method: 8 }]).bytes), abort.signal);
+      await started;
+      abort.abort(new Error("unsafe custom abort reason"));
+      await expect(run).rejects.toMatchObject({ code: "aborted", message: "已取消读取 ZIP。" });
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(readable.locked).toBe(false);
     } finally {
       vi.unstubAllGlobals();
     }

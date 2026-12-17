@@ -11,8 +11,6 @@ import { actionButton, el, setText } from "./view-utils.js";
 import { animateSection } from "./shared-transition.js";
 import { glideChoice } from "./interaction-motion.js";
 
-const SIDECAR_CONFIG_SNIPPET = '{\n  "sidecars": {\n    "agent-team/team-wake": {\n      "enabled": true\n    }\n  }\n}';
-
 interface ConnectionPanel {
   update(scope: ConnectionScope, active: boolean, contextKey: string): void;
   isDirty(): boolean;
@@ -241,12 +239,16 @@ export function createSettingsView(ctx: ViewContext, actions: {
     const block = elements.approvalBlock;
     block.hidden = !token || !settings;
     elements.sidecarNote.hidden = !settings;
-    elements.sidecarEnable.hidden = !settings || settings.sidecarEnabled;
+    const sidecarId = settings?.sidecarId;
+    elements.sidecarEnable.hidden = sidecarId === undefined || settings?.sidecarEnabled === true;
     elements.sidecarEnableBtn.textContent = state.sidecarEnableArmed ? "再次点击确认写入 config.json" : "一键写入配置启用";
-    elements.sidecarEnableBtn.disabled = state.sidecarEnabling || !token;
-    setText(elements.sidecarNote, settings?.sidecarEnabled
-      ? "Sidecar 已在 Antigravity 配置中启用；只有宿主正在运行时才能唤醒已绑定的 Lead。"
-      : 'Sidecar 未启用。可点击下方按钮自动安全合并到 ~/.gemini/config/config.json，或手动复制 JSON 配置后重启 Antigravity。');
+    elements.sidecarEnableBtn.disabled = state.sidecarEnabling || !token || sidecarId === undefined;
+    elements.sidecarCopyBtn.disabled = !token || sidecarId === undefined;
+    setText(elements.sidecarNote, sidecarId === undefined
+      ? "无法识别当前安装的 Sidecar，不能生成启用配置。请检查插件安装。"
+      : settings?.sidecarEnabled
+        ? "Sidecar 已在 Antigravity 配置中启用；只有宿主正在运行时才能唤醒已绑定的 Lead。"
+        : "Sidecar 未启用。可点击下方按钮自动安全合并到 ~/.gemini/config/config.json，或手动复制 JSON 配置后重启 Antigravity。");
     setText(elements.approvalNote, message || (!token ? "先选择看板，再修改审批设置。"
       : status === "loading" || !settings ? "正在读取审批设置…" : "选择设置范围与审批模式。"));
     elements.approvalNote.querySelector("button")?.remove();
@@ -551,7 +553,7 @@ export function createSettingsView(ctx: ViewContext, actions: {
 
   async function enableSidecarOneClick(): Promise<void> {
     const token = state.token;
-    if (!token || state.destroyed || state.sidecarEnabling) return;
+    if (!token || state.destroyed || state.sidecarEnabling || !state.approval.settings?.sidecarId) return;
     const isCurrent = settingsActionGuard(token);
     if (!state.sidecarEnableArmed) {
       state.sidecarEnableArmed = true;
@@ -682,11 +684,13 @@ export function createSettingsView(ctx: ViewContext, actions: {
 
   elements.sidecarEnableBtn.addEventListener("click", () => void enableSidecarOneClick());
   elements.sidecarCopyBtn.addEventListener("click", async () => {
+    const sidecarId = state.approval.settings?.sidecarId;
+    if (!state.token || state.destroyed || sidecarId === undefined) return;
     try {
-      await navigator.clipboard.writeText(SIDECAR_CONFIG_SNIPPET);
+      await navigator.clipboard.writeText(JSON.stringify({ sidecars: { [sidecarId]: { enabled: true } } }, null, 2));
       showToast("已复制 Sidecar JSON 配置片段。", "ok");
     } catch {
-      showToast("复制失败，请手动复制提示中的配置。", "error");
+      showToast("复制失败，可使用一键启用或重试。", "error");
     }
   });
   elements.boardArchiveBtn.addEventListener("click", () => void toggleArchiveCurrentBoard());

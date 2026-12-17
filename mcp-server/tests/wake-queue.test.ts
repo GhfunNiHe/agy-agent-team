@@ -37,6 +37,7 @@ let root: string;
 const CONVERSATION_ID = "3f1c2b9e-7d4a-4c61-9b2e-5a6f70819243";
 const HEX_CONVERSATION_ID = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
 const STAMP = "2026-12-01T10:00:00.000Z";
+const SHORT_SIDECAR_ID = "agent-team/team-wake";
 
 function event(overrides: Partial<WakeInput> = {}): WakeInput {
   return {
@@ -431,20 +432,23 @@ describe("sidecarEnabled", () => {
 
   it("is true only when the team-wake sidecar is explicitly enabled", async () => {
     const home = await makeHome("enabled");
-    expect(TEAM_WAKE_SIDECAR_ID).toBe("agent-team/team-wake");
-    await writeConfig(home, { sidecars: { [TEAM_WAKE_SIDECAR_ID]: { enabled: true } } });
+    expect(TEAM_WAKE_SIDECAR_ID).toBe(SHORT_SIDECAR_ID);
+    await writeConfig(home, { sidecars: { [SHORT_SIDECAR_ID]: { enabled: true } } });
     expect(sidecarEnabled(home)).toBe(true);
   });
 
   it("is false for a disabled, another or a non-boolean sidecar entry", async () => {
     const disabled = await makeHome("disabled");
-    await writeConfig(disabled, { sidecars: { [TEAM_WAKE_SIDECAR_ID]: { enabled: false } } });
+    await writeConfig(disabled, { sidecars: { [SHORT_SIDECAR_ID]: { enabled: false } } });
     expect(sidecarEnabled(disabled)).toBe(false);
     const other = await makeHome("other");
     await writeConfig(other, { sidecars: { "agent-team/other": { enabled: true } } });
     expect(sidecarEnabled(other)).toBe(false);
+    const scoped = await makeHome("scoped-only");
+    await writeConfig(scoped, { sidecars: { "rein1t--agent-team/team-wake": { enabled: true } } });
+    expect(sidecarEnabled(scoped)).toBe(false);
     const truthy = await makeHome("truthy");
-    await writeConfig(truthy, { sidecars: { [TEAM_WAKE_SIDECAR_ID]: { enabled: "yes" } } });
+    await writeConfig(truthy, { sidecars: { [SHORT_SIDECAR_ID]: { enabled: "yes" } } });
     expect(sidecarEnabled(truthy)).toBe(false);
   });
 
@@ -461,7 +465,7 @@ describe("sidecarEnabled", () => {
   it("is false when the configuration is a symbolic link", async () => {
     const home = await makeHome("link");
     const real = path.join(home, "real-config.json");
-    await writeFile(real, JSON.stringify({ sidecars: { [TEAM_WAKE_SIDECAR_ID]: { enabled: true } } }), "utf8");
+    await writeFile(real, JSON.stringify({ sidecars: { [SHORT_SIDECAR_ID]: { enabled: true } } }), "utf8");
     try {
       await symlink(real, path.join(home, ".gemini", "config", "config.json"), "file");
     } catch {
@@ -486,7 +490,7 @@ describe("readWakeConsumerHealth", () => {
   async function enable(home: string): Promise<void> {
     await writeFile(
       path.join(home, ".gemini", "config", "config.json"),
-      JSON.stringify({ sidecars: { [TEAM_WAKE_SIDECAR_ID]: { enabled: true } } }),
+      JSON.stringify({ sidecars: { [SHORT_SIDECAR_ID]: { enabled: true } } }),
       "utf8",
     );
   }

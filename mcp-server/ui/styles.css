@@ -563,7 +563,7 @@ span.task-owner { display: block; line-height: 22px; }
 .activity-shell {
   position: absolute; z-index: 30; bottom: calc(var(--safe-bottom) + 12px);
   left: calc(var(--safe-left) + var(--chrome-inset)); right: calc(var(--safe-right) + var(--chrome-inset));
-  display: grid; justify-items: center; pointer-events: none;
+  display: grid; grid-template-columns: minmax(0, 1fr); justify-items: center; pointer-events: none;
 }
 .app.has-drawer .activity-shell { right: calc(var(--safe-right) + var(--chrome-inset) + var(--drawer-width) + 16px); }
 .activity-toggle {
