@@ -34,6 +34,10 @@ jobs:
         with:
           node-version: '22.19.0'
 
+      - name: 为 Windows 检查设置独立的长路径临时目录
+        if: runner.os == 'Windows'
+        run: node scripts/ci-temp.mjs
+
       - name: 配置 Python
         uses: actions/setup-python@v5
         with:

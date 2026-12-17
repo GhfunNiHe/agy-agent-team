@@ -153,10 +153,10 @@ npm run build
 
 - **计划、任务与交接。** 新计划只提交到没有任务历史的看板；同一项目固定使用绝对路径 `workspace_root` 与稳定 `board_id`，继续工作沿用原板。任务含唯一 `key`、`subject`、`description`，可选无环 `blocked_by`、`write_scopes`、`verify_cmd`、`review_model`、`max_review_rounds`；最多 256 项 / 400 KiB。
 - 提案失败先用只读的 `team_plan_get` 看草稿和实际 `revision`；有草稿时不要再提案。草稿或被拒计划会阻止任务变更、外部派发与原生绑定；被拒后可改稿。Lead 用最新 `expected_revision` 调 `team_plan_decide`；批准会原子创建 `pending` 任务后结束，不启动成员。
-- 只领已就绪的 `pending` 任务；`claim` / `progress` / `complete` 都带最新 `expected_revision`。过期版本或持久化未确认先重读，不盲重试。`release` 放回任务池，Lead-only `reassign` 带 `handoff` 交接，`set_dependencies` 改 DAG，已删除 ID 不复用；上游 `reopen` 后，下游恢复或完成前须重新满足依赖。
+- 只领已就绪的 `pending` 任务；`claim` / `edit` / `complete` 都带最新 `expected_revision`（CLI `--board progress` 映射到 MCP `edit`）。过期版本或持久化未确认先重读，不盲重试。`release` 放回任务池，Lead-only `reassign` 带 `handoff` 交接，`set_dependencies` 改 DAG，已删除 ID 不复用；上游 `reopen` 后，下游恢复或完成前须重新满足依赖。
 - `write_scopes` 是告警边界，不是文件锁。只在范围内改；需越界、发现重叠或接口缺失时先联系负责人或 Lead。`output` 最多 16,384 字符；长内容放 `.agent-team/artifacts/<board_id>/` 并登记到 `artifact_paths`（去重，最多 8 条、每条 1–240 字符、工作区相对路径；禁绝对路径、`..`、控制字符与工作区外链接）。CLI 的 `progress` / `complete` 可重复 `--artifact <路径>`。
 - Lead 绑定原生成员的真实会话 UUID（`team_native_bind`）后才发消息；不编造 UUID 或挖会话文件；模型不可用或未确认时问用户，不静默替换；同模型的施工与复核也要分开成员。无 MCP 的成员可在现有沙箱内使用 `--board` 命令行（见 [Hooks 与 CLI](skills/agent-team/references/hooks-and-cli.md)）。输出被明确标记为截断时，重读目标与状态后小段续写并核对，不要用提高预算“解决”截断。
-- **审批、验证与历史补审。** 只有 Lead 能 `team_plan_decide`：`strict` 仅在用户明确确认当前修订后才传 `confirmed_by_user: true`；`follow-host` 遵循宿主；`auto` 提案即通过。审批前展示当前 `revision` 和计划内容；不要绕过用户要求的审阅或擅自改审批模式。Hooks 可在 `strict` 下对计划决定或已知越界原生写入触发人工询问；Hooks 不会自动批准计划、写 `confirmed_by_user`、修改日志或改变宿主权限。
+- **审批、验证与历史补审。** 只有 Lead 能 `team_plan_decide`：`strict` 仅在用户明确确认当前修订后才传 `confirmed_by_user: true`；`follow-host` 遵循宿主；`auto` 提案即通过。审批前展示当前 `revision` 和计划内容；不要绕过用户要求的审阅或擅自改审批模式。Hooks 可在 `strict` 下对计划决定或已知越界原生写入触发人工询问；Hooks 不会自动批准计划、写 `confirmed_by_user`、修改 `journal.jsonl` 或改变宿主权限，但活动事件会写 `activity.json`。
 - 验证失败先重读最新修订并修复；`reopen` 后旧结论失效，必须重新验证与审阅。`review_model` 有效且审阅轮数非零才要求独立复核；审阅者全新、只读，拿到目标、产物、范围内 Diff 与验证结果，不改被审阅文件；人工复核用单独任务。
 - `TEAM_REVIEW_EXECUTOR_UNAVAILABLE`：任务保持进行中；成员只补存一次未登记进展与产物路径（`edit` 或 `--board progress`），保存失败也停；随后向 Lead 报任务 ID、最新版本、路径与错误。不要重复 `complete`、换入口重试、冒充 Lead 或关闭审阅；Lead 核实证据后使用已授权且能执行审阅的路径，或报告阻塞。
 - 历史待审且确认无人审阅：Lead 先独立核对文件与验证结果，再以 `team_task_update` 的 `action: "review"`、最新 `expected_revision`、`review_verdict`（`approved` / `changes_requested`）和 `review_output` 记录。

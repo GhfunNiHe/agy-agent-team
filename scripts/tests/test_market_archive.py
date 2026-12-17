@@ -84,7 +84,9 @@ def tar_gz(entries: list[tuple[tarfile.TarInfo, bytes]], *, fmt: int = tarfile.U
 
 class MarketArchiveTests(unittest.TestCase):
     def setUp(self) -> None:
-        self._temp = tempfile.TemporaryDirectory(prefix="market-archive-test-")
+        project_tmp = REPO / ".tmp"
+        project_tmp.mkdir(exist_ok=True)
+        self._temp = tempfile.TemporaryDirectory(prefix="market-archive-test-", dir=project_tmp)
         self.addCleanup(self._temp.cleanup)
         self.scratch = Path(self._temp.name)
         self.fresh_site("default")
