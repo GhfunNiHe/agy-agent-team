@@ -445,6 +445,39 @@ describe('HTML shell and health probe', () => {
 /* -------------------------------------------------------------------------- */
 
 describe('POST /api/tool', () => {
+  it('keeps legacy Web settings editable without allowing global credential registration', async () => {
+    const state = { workspace_root: workspaceSnap };
+    const globalFile = join(home, '.gemini', 'config', 'agent-team', 'web-tools.json');
+    const workspaceFile = join(workspaceSnap, STATE_DIR, 'web-tools.json');
+    const original = '  {"routes": {"fallback":true}}\n';
+    const draft = { kind: 'search', id: 'legacy-web', displayName: 'Legacy web', endpoint: 'https://legacy.invalid/search',
+      method: 'POST', authType: 'bearer', apiKeyEnv: 'AGY_SIDECAR_WEB_FIXTURE', resultsPath: 'items' };
+    expect(existsSync(globalFile)).toBe(false);
+    expect(existsSync(workspaceFile)).toBe(false);
+    writeFileSync(globalFile, original, { mode: 0o600 });
+    writeFileSync(workspaceFile, JSON.stringify({ search: [draft] }), { mode: 0o600 });
+    try {
+      const denied = await postTool('team_ui_web_config_save', { ...state, scope: 'global', change: { provider: draft } }, {});
+      expect(denied.status).toBe(200);
+      expect(denied.body).toMatchObject({ ok: false, error: { code: 'TEAM_INVALID_ARGUMENT',
+        message: expect.stringMatching(/protected global Web settings/iu) } });
+      expect(JSON.stringify(denied.body)).not.toContain(draft.apiKeyEnv);
+      expect(readFileSync(globalFile, 'utf8')).toBe(original);
+      const listed = await postTool('team_ui_web_config_get', { ...state, scope: 'workspace' }, {});
+      expect(listed.status).toBe(200);
+      expect(resultOf(listed.body)).toMatchObject({ search: expect.arrayContaining([expect.objectContaining({ id: draft.id,
+        configOrigin: 'workspace', credential: { configured: false, envDetected: false, literalSaved: false,
+          envVar: draft.apiKeyEnv, authorizationRequired: true } })]) });
+      const deleted = await postTool('team_ui_web_config_delete', { ...state, scope: 'workspace', kind: draft.kind, id: draft.id }, {});
+      expect(deleted.body).toMatchObject({ ok: true });
+      expect(JSON.stringify(resultOf(deleted.body))).not.toContain(draft.id);
+      expect(readFileSync(globalFile, 'utf8')).toBe(original);
+    } finally {
+      unlinkSync(globalFile);
+      unlinkSync(workspaceFile);
+    }
+  });
+
   it('requires the instance token, matching loopback authority and JSON media type', async () => {
     const valid = { origin: baseUrl, 'content-type': 'Application/JSON; charset=utf-8', 'x-agent-team-token': sessionToken };
     const body = JSON.stringify({ name: 'team_ui_bootstrap' });

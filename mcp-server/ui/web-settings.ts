@@ -40,6 +40,8 @@ interface Provider {
   literalSaved: boolean;
   envDetected: boolean;
   envVar: string;
+  authorizationRequired: boolean;
+  protectedBinding: boolean;
 }
 
 interface Routes { search: string; fetch: string; fallback: boolean; allowProxyFakeIpWebFetch: boolean }
@@ -53,7 +55,8 @@ const RESERVED_ID = new Set(["auto", "http", "__proto__", "prototype", "construc
 const BAD_PATH = new Set(["__proto__", "prototype", "constructor"]);
 const SECRET_PARAM = /^(?:api[-_.]?key|access[-_.]?token|client[-_.]?secret|token|authorization|auth|password|secret|signature|key)$/iu;
 const ENV = /^[a-zA-Z_][a-zA-Z0-9_]*$/u;
-const DEEPSEEK_ORIGIN = "https://api.deepseek.com";
+const DEEPSEEK_ENDPOINTS = { search: "https://api.deepseek.com/v1/tools/search", fetch: "https://api.deepseek.com/v1/tools/fetch" };
+const CONFIRM_BINDING = "需要在受保护的全局 Web 设置文件中确认；不能通过当前界面授权。";
 const PATHS = ["resultsPath", "titleField", "urlField", "snippetField", "publishedField", "contentPath"] as const;
 
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -89,7 +92,8 @@ function readRows(raw: unknown[], kind: Kind): Provider[] {
     const origin = row.configOrigin;
     const configOrigin = origin === "builtin" || origin === "global" || origin === "workspace" ? origin : undefined;
     rows.push({ draft, preset: row.preset === true, configOrigin, configured: credential?.configured === true,
-      literalSaved: credential?.literalSaved === true, envDetected: credential?.envDetected === true, envVar: ENV.test(envVar) ? envVar : "" });
+      literalSaved: credential?.literalSaved === true, envDetected: credential?.envDetected === true, envVar: ENV.test(envVar) ? envVar : "",
+      authorizationRequired: credential?.authorizationRequired === true, protectedBinding: credential?.protectedBinding === true });
   }
   return rows;
 }
@@ -177,16 +181,19 @@ function loopback(url: URL | undefined): boolean {
 function direct(draft: Provider["draft"]): boolean { return draft.kind === "fetch" && draft.id === "http"; }
 
 function ready(provider: Provider): boolean {
-  return direct(provider.draft) || (provider.draft.enabled === true && (provider.draft.authType === "none" || provider.configured));
+  return !provider.authorizationRequired && (direct(provider.draft) || (provider.draft.enabled === true && (provider.draft.authType === "none" || provider.configured)));
 }
 
 function routedProvider(data: Configuration, kind: Kind, id: string): Provider | undefined {
   if (id !== "auto") return data[kind].find((provider) => provider.draft.id === id);
-  return data[kind].find((provider) => !direct(provider.draft) && ready(provider)) ?? data[kind].find(ready);
+  return data[kind].find((provider) => !direct(provider.draft) && ready(provider))
+    ?? data[kind].find((provider) => provider.draft.enabled && provider.authorizationRequired) ?? data[kind].find(ready);
 }
 
 function credentialLabel(provider: Provider): string {
   const { draft } = provider;
+  if (provider.authorizationRequired) return CONFIRM_BINDING;
+  if (provider.protectedBinding) return "此凭据绑定受全局 Web 设置文件保护；仅可在文件中更改或撤销。";
   if (direct(draft) || draft.authType === "none") return "免鉴权";
   if (draft.reuseDeepSeekKey) return provider.configured ? "优先复用 DeepSeek 模型 Key" : "未找到可用 Key，请检查 DeepSeek 模型配置";
   if (provider.envDetected && provider.envVar) return `已检测到 ${provider.envVar}`;
@@ -440,19 +447,21 @@ export function createWebSettingsPanel(root: HTMLElement, call: ToolCall, onStat
       save.disabled = !dirty;
       status.dataset.tone = "info";
       status.textContent = dirty ? "路由有未保存的更改" : "";
-      const unavailable = KINDS.filter((kind) => {
+      availability.textContent = KINDS.flatMap((kind) => {
         const selected = routedProvider(data, kind, draft[kind]);
-        return !selected || !ready(selected);
-      });
-      availability.textContent = unavailable.map((kind) => kind === "fetch" && draft.fallback
-        ? "所选抓取路由未就绪，将使用内置 HTTP。" : `${LABELS[kind]}路由未就绪，请启用可用供应商。`).join(" ");
+        if (selected?.authorizationRequired) return [`${LABELS[kind]}路由未获授权，不会发送请求或回退。${CONFIRM_BINDING}`];
+        if (selected && ready(selected)) return [];
+        return [kind === "fetch" && draft.fallback
+          ? "所选抓取路由未就绪，将使用内置 HTTP。" : `${LABELS[kind]}路由未就绪，请启用可用供应商。`];
+      }).join(" ");
     };
     for (const kind of KINDS) {
       const options: [string, string][] = [["auto", "自动选择"]];
       for (const provider of data[kind]) {
         const p = provider.draft;
         if (p.id === "auto") continue;
-        const label = ready(provider) ? p.displayName : `${p.displayName}（${p.enabled ? "缺少凭据" : "未启用"}）`;
+        const label = ready(provider) ? p.displayName
+          : `${p.displayName}（${provider.authorizationRequired ? "需要全局确认" : p.enabled ? "缺少凭据" : "未启用"}）`;
         options.push([p.id, label]);
       }
       if (!options.some(([id]) => id === draft[kind])) options.push([draft[kind], `${draft[kind]}（不可用）`]);
@@ -482,7 +491,8 @@ export function createWebSettingsPanel(root: HTMLElement, call: ToolCall, onStat
     return section;
   }
 
-  async function test(draft: WebDraft, status: HTMLParagraphElement, trigger: HTMLButtonElement, isDraft = false): Promise<void> {
+  async function test(draft: WebDraft, status: HTMLParagraphElement, trigger: HTMLButtonElement, isDraft = false,
+    authorizationHint = false): Promise<void> {
     if (!active || disposed || writing || confirmation || !trigger.isConnected || probe?.trigger === trigger) return;
     stopProbe();
     const started = generation;
@@ -501,7 +511,8 @@ export function createWebSettingsPanel(root: HTMLElement, call: ToolCall, onStat
     } catch (error) {
       if (current(started) && probe === pending && status.isConnected) {
         feedback(status, direct(draft) ? "连接测试失败，请检查网络后重试。"
-          : (connectionDiagnosticFeedback(error) ?? `${title}失败，请检查 API 地址、鉴权和响应路径后重试。`), "error");
+          : (connectionDiagnosticFeedback(error) ?? (authorizationHint ? `${title}失败。${CONFIRM_BINDING}`
+            : `${title}失败，请检查 API 地址、鉴权和响应路径后重试。`)), "error");
       }
     } finally {
       if (current(started) && probe === pending) {
@@ -563,7 +574,8 @@ export function createWebSettingsPanel(root: HTMLElement, call: ToolCall, onStat
       if (origin) title.append(node("span", "web-settings-badge web-settings-origin", origin === "builtin" ? "内置"
         : origin === "workspace" ? "当前项目" : scope === "workspace" ? "继承全局" : "全局"));
       if (provider === defaultProvider) title.append(node("span", "web-settings-badge web-settings-default", "默认"));
-      const state = node("span", "web-settings-state", direct(draft) || draft.enabled ? ready(provider) ? "可用" : "缺少 Key" : "未启用");
+      const state = node("span", "web-settings-state", provider.authorizationRequired ? "待全局确认"
+        : direct(draft) || draft.enabled ? ready(provider) ? "可用" : "缺少 Key" : "未启用");
       state.dataset.ready = String(ready(provider));
       title.append(state);
       info.append(title, node("p", "web-settings-note", credentialLabel(provider)));
@@ -582,7 +594,7 @@ export function createWebSettingsPanel(root: HTMLElement, call: ToolCall, onStat
         anchors.set(identity, { trigger: edit, slot });
         edit.addEventListener("click", () => toggleEditor(identity, edit, provider));
         actions.append(edit);
-        if (origin === scope) {
+        if (origin === scope && !provider.protectedBinding) {
           const remove = button("删除", "web-settings-danger web-settings-row-action");
           remove.setAttribute("aria-label", `删除 ${draft.displayName}`);
           remove.addEventListener("click", () => deleteProvider(provider, remove, status));
@@ -750,6 +762,7 @@ export function createWebSettingsPanel(root: HTMLElement, call: ToolCall, onStat
     const initialOrigin = httpEndpoint(draft?.endpoint ?? "")?.origin;
     const inherited = scope === "workspace" && provider?.configOrigin === "global";
     const localLiteral = provider?.configOrigin === scope && provider.literalSaved;
+    const protectedGlobal = scope === "global" && provider?.protectedBinding === true;
     let lastOrigin = initialOrigin;
     let sourceChanged = false;
     function updateAuth(): void {
@@ -767,19 +780,20 @@ export function createWebSettingsPanel(root: HTMLElement, call: ToolCall, onStat
       }
       const sameOrigin = origin !== undefined && origin === initialOrigin;
       authNameField.hidden = !usesAuth || (auth.value !== "header" && auth.value !== "query");
-      reuse.row.hidden = !usesAuth || auth.value !== "bearer" || draft?.id !== "deepseek" || !provider?.preset || origin !== DEEPSEEK_ORIGIN;
+      reuse.row.hidden = !usesAuth || auth.value !== "bearer" || draft?.id !== "deepseek" || !provider?.preset
+        || method.value !== "POST" || address?.href !== DEEPSEEK_ENDPOINTS[selectedKind()];
       if (reuse.row.hidden) reuse.input.checked = false;
       const showKey = usesAuth && !reuse.input.checked;
       envField.hidden = !showKey;
-      clear.row.hidden = !showKey || !sameOrigin || !localLiteral;
+      clear.row.hidden = !showKey || !sameOrigin || !localLiteral || protectedGlobal;
       if (clear.row.hidden) clear.input.checked = false;
       key.disabled = !showKey || clear.input.checked;
       // Toggling clear only suppresses the typed Key in the explicit request.
       if (!showKey) key.value = "";
       const envMatch = sameOrigin && env.value.trim() !== "" && env.value.trim() === provider?.envVar;
       const envHint = envMatch && provider?.envDetected ? `已检测到 ${provider.envVar}。`
-        : envMatch ? `未检测到 ${provider?.envVar}；可填写 Key 或调整环境变量。`
-        : env.value.trim() && showKey ? "保存或测试时使用指定环境变量。" : "";
+        : provider?.authorizationRequired || (!envMatch && env.value.trim() && showKey) ? CONFIRM_BINDING
+        : envMatch ? `未检测到 ${provider?.envVar}；可检查已授权的环境变量。` : "";
       const keyHint = local ? "本地回环接口不发送 Key。" : !usesAuth ? "当前鉴权方式不需要 Key。"
         : reuse.input.checked ? "仅对官方 DeepSeek 地址优先复用模型 Key。"
         : clear.input.checked ? "保存后移除当前范围的手填 Key；环境变量不受影响。"
@@ -787,9 +801,10 @@ export function createWebSettingsPanel(root: HTMLElement, call: ToolCall, onStat
         : sameOrigin && localLiteral ? "同源留空保留当前范围已保存的手填 Key。"
         : "可填写 Key，或在高级设置中指定环境变量。";
       const inheritedHint = !inherited ? "" : usesAuth && provider?.literalSaved
-        ? "保存会创建当前项目的覆盖，不会复制全局手填 Key。即使草稿测试通过，保存后也需要重新填写 Key 或使用可用的替代凭据。"
+        ? "保存会创建当前项目的覆盖，不会复制全局手填 Key。只有接口与鉴权配置不变时，草稿才可沿用它。"
         : "保存会创建当前项目的覆盖，不会修改全局配置。";
-      credentialHint.textContent = [keyHint, showKey ? envHint : "", inheritedHint].filter(Boolean).join(" ");
+      const scopeHint = scope === "global" && usesAuth ? "新增、更改或撤销受保护的全局凭据绑定，须直接编辑受保护的全局 Web 设置文件。" : "";
+      credentialHint.textContent = [keyHint, showKey ? envHint : "", inheritedHint, scopeHint].filter(Boolean).join(" ");
     }
 
     function updatePaths(): void {
@@ -884,6 +899,7 @@ export function createWebSettingsPanel(root: HTMLElement, call: ToolCall, onStat
     }
 
     endpoint.addEventListener("input", updateAuth);
+    method.addEventListener("change", updateAuth);
     auth.addEventListener("change", updateAuth);
     env.addEventListener("input", updateAuth);
     reuse.input.addEventListener("change", updateAuth);
@@ -911,7 +927,9 @@ export function createWebSettingsPanel(root: HTMLElement, call: ToolCall, onStat
         const destination = rowStatuses.get(identity) ?? listStatuses.get(change.kind);
         if (destination) feedback(destination, "供应商已保存。", "ok");
         if (restoreFocus) (anchors.get(identity) ?? anchors.get(addAnchor))?.trigger.focus({ preventScroll: true });
-      }, () => feedback(status, "无法保存供应商。请检查接口、凭据和响应路径后重试；草稿已保留。", "error"),
+      }, () => feedback(status, protectedGlobal || provider?.authorizationRequired || change.apiKeyEnv || change.reuseDeepSeekKey || (scope === "global" && key.value.trim())
+        ? `无法保存供应商，草稿已保留。若更改涉及受保护的凭据绑定，${CONFIRM_BINDING}`
+        : "无法保存供应商。请检查接口、凭据和响应路径后重试；草稿已保留。", "error"),
       { keepRoutes: true });
     }
     save.addEventListener("click", () => {
@@ -924,7 +942,7 @@ export function createWebSettingsPanel(root: HTMLElement, call: ToolCall, onStat
       if (inherited && provider?.literalSaved && change.enabled && change.authType !== "none" && !change.reuseDeepSeekKey
           && !key.value.trim() && noEnvAlternative) {
         stopProbe();
-        confirmAction("保存未配置 Key 的项目覆盖？", "草稿测试可以使用同源的全局手填 Key，但保存不会复制它。继续后，该项目的供应商在配置可用凭据前无法连接；全局设置不变。",
+        confirmAction("保存未配置 Key 的项目覆盖？", "草稿仅在接口和鉴权配置不变时可沿用全局手填 Key，但保存不会复制它。继续后，该项目的供应商在配置可用凭据前无法连接；全局设置不变。",
           "仍然保存", save, () => saveProvider(change), "返回编辑");
         return;
       }
@@ -933,7 +951,7 @@ export function createWebSettingsPanel(root: HTMLElement, call: ToolCall, onStat
     tryButton.addEventListener("click", () => {
       if (writing || editor?.form !== form || probe?.trigger === tryButton) return;
       const change = collect();
-      if (change) void test(withKey(change), status, tryButton, true);
+      if (change) void test(withKey(change), status, tryButton, true, Boolean(protectedGlobal || provider?.authorizationRequired || change.apiKeyEnv || change.reuseDeepSeekKey));
     });
     cancel.addEventListener("click", () => {
       if (!writing && editor?.form === form) guardEditor(cancel, () => closeEditor(true));

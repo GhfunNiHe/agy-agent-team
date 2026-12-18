@@ -2,16 +2,16 @@
  * One-Click Environment Doctor (`team_ui_doctor`, v0.5.0 M1).
  *
  * Fast (<1s), read-only diagnostic check covering 4 categories:
- * 1. Plugin version consistency (running server/sidecar vs workspace package.json & plugin.json)
+ * 1. Plugin version consistency (running server/sidecar vs their own manifests and the live MCP runtime)
  * 2. Sidecar readiness (team-wake enabled, MCP runtime control channel, Lead conversation binding)
  * 3. Network & proxy readiness (redacted proxy env, allowProxyFakeIpWebFetch, model/web routes)
  * 4. Config & board health (corrupt JSON configs, SKILL.md byte budget, stale temp recent boards)
  *
  * Also provides explicit safe one-click fixes (`applyDoctorFix`).
  */
-import { existsSync, lstatSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 
 import { boardLeadConversation } from "./activity.js";
 import { loadModelRegistry } from "./external/config.js";
@@ -123,6 +123,22 @@ export interface DoctorOptions {
   readonly signal?: AbortSignal;
 }
 
+/** Only the running module layout can locate the plugin's manifests. */
+function ownPluginRoot(): string | null {
+  try {
+    if (typeof __filename !== "string" || !isAbsolute(__filename)) return null;
+    const moduleDir = dirname(realpathSync.native(__filename));
+    const parent = dirname(moduleDir);
+    const leaf = basename(moduleDir);
+    const source = basename(parent) === "mcp-server" && leaf === "src";
+    const bundled = basename(parent) === "dist" && (leaf === "mcp-server" || leaf === "sidecar");
+    // No ancestor search, workspace fallback, or environment override.
+    return source || bundled ? dirname(parent) : null;
+  } catch {
+    return null;
+  }
+}
+
 function readJsonVersion(filePath: string): string | null {
   try {
     const stat = lstatSync(filePath);
@@ -186,8 +202,9 @@ export async function runTeamDoctor(options: DoctorOptions): Promise<DoctorRepor
     ? { connected: true, pid: process.pid, version: options.runningVersion }
     : await probeRuntimeControl(options.workspaceRoot, home, options.signal);
 
-  const pkgVersion = options.workspaceRoot ? readJsonVersion(join(options.workspaceRoot, "package.json")) : null;
-  const pluginVersion = options.workspaceRoot ? readJsonVersion(join(options.workspaceRoot, "plugin.json")) : null;
+  const pluginRoot = ownPluginRoot();
+  const pkgVersion = pluginRoot === null ? null : readJsonVersion(join(pluginRoot, "package.json"));
+  const pluginVersion = pluginRoot === null ? null : readJsonVersion(join(pluginRoot, "plugin.json"));
   const mismatches: string[] = [];
   if (pkgVersion && pkgVersion !== options.runningVersion) {
     mismatches.push(`package.json=${pkgVersion}`);
@@ -205,7 +222,7 @@ export async function runTeamDoctor(options: DoctorOptions): Promise<DoctorRepor
     title: "插件版本一致性",
     status: mismatches.length === 0 ? "ok" : "warn",
     summary: mismatches.length === 0
-      ? `运行版本 v${options.runningVersion}${pkgVersion ? " 与工作区清单一致" : ""}`
+      ? `运行版本 v${options.runningVersion}${pkgVersion || pluginVersion ? " 与插件清单一致" : ""}`
       : `运行版本 v${options.runningVersion} 与 ${mismatches.join("、")} 不一致，建议重新构建或重启宿主`,
     details: {
       running_version: options.runningVersion,

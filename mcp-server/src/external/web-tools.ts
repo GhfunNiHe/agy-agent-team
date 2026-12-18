@@ -119,6 +119,8 @@ function createFetchTool(options: WebToolsOptions, dependencies?: PublicFetchDep
         const input = parameter(params, "url");
         const route = resolveWebFetch(options, redact, options.requestConfiguredJson);
         redact = route.redact;
+        if (route.authorizationRequired) throw new WebFetchError("web_fetch_authorization_required",
+          "The selected Web fetch route requires confirmation in protected global Web settings.");
         if (typeof input === "string" && input.length <= MAX_WEB_URL_LENGTH && hasWebUrlCredential(input, redact)) {
           throw new WebFetchError("web_fetch_credentials", "web_fetch will not send a URL containing credentials.");
         }
@@ -134,9 +136,11 @@ function createFetchTool(options: WebToolsOptions, dependencies?: PublicFetchDep
             const { output, truncated } = boundedOutput(body);
             return { content: [{ type: "text", text: output }],
               details: { url, provider: route.provider, content_type: "text/plain", truncated } };
-          } catch {
+          } catch (error) {
             if (signal?.aborted) throw aborted();
+            if (error instanceof WebFetchError && error.code === "web_fetch_authorization_required") throw error;
             if (!route.fallback) throw new WebFetchError("web_fetch_provider_error", "The configured Web fetch provider could not return content.");
+            route.assertCurrent?.();
           }
         } else if (!route.direct && !route.fallback) {
           throw new WebFetchError("web_fetch_unconfigured", "web_fetch is unavailable: the chosen fetch provider is not enabled or configured.");
@@ -167,6 +171,8 @@ function createSearchTool(options: WebToolsOptions): AgentTool<typeof SEARCH_PAR
         if (signal?.aborted) throw aborted();
         const route = resolveWebSearch(options, redact, options.requestConfiguredJson);
         redact = route.redact;
+        if (route.authorizationRequired) throw new WebFetchError("web_search_authorization_required",
+          "The selected Web search route requires confirmation in protected global Web settings.");
         if (!route.search) throw new WebFetchError("web_search_unconfigured", "web_search is unavailable: no search provider route is configured.");
         const query = parameter(params, "query");
         const count = parameter(params, "count") ?? 5;
