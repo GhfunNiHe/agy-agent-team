@@ -5,7 +5,7 @@ import { type TranscriptTab } from "./transcript.js";
 import { type LiquidGlassEngine, type UiSurfaceStyle } from "./liquid-glass.js";
 import { resolveCrewCompact, type ActivityFilterMode } from "./attention.js";
 import { type ApprovalState, type BoardSummary, type UiSnapshotView, type WorkspaceOption } from "./snapshot-reader.js";
-import type { UiNode, UiTask } from "../src/ui/contract.js";
+import { PLUGIN_VERSION, type UiNode, type UiTask } from "../src/ui/contract.js";
 import { must, clamp, actionButton } from "./view-utils.js";
 import { readManualWorktreePreference } from "./worktree-preference.js";
 
@@ -131,7 +131,7 @@ export function createViewContext() {
     topSize: clamp(Number(readStored(TOP_SIZE_KEY)) || DEFAULT_TOP_SIZE, MIN_TOP_SIZE, MAX_TOP_SIZE),
   };
 
-  const app = new App({ name: "agent-team-task-board", version: "1.0.0" });
+  const app = new App({ name: "agent-team-task-board", version: PLUGIN_VERSION });
 
   const elements = {
     app: must(document, "#app"),

@@ -10,7 +10,7 @@
 <sub>给 API 客户端加重试时，成员分头写实现和回归测试，验证通过后再更新文档。</sub></p>
 
 <p>
-  <a href="https://github.com/rein1t/agy-agent-team/releases"><img src="https://img.shields.io/badge/version-v1.0.0-f59e0b?style=flat-square" alt="版本 v1.0.0" /></a>
+  <a href="https://github.com/rein1t/agy-agent-team/releases"><img src="https://img.shields.io/badge/version-v1.0.1-f59e0b?style=flat-square" alt="版本 v1.0.1" /></a>
   <a href="https://antigravity.google/"><img src="https://img.shields.io/badge/Antigravity-Plugin%20%2B%20MCP%20App-4285f4?style=flat-square" alt="Antigravity Plugin + MCP App" /></a>
   <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/Node.js-%3E%3D22.19.0-339933?style=flat-square&amp;logo=nodedotjs&amp;logoColor=white" alt="Node.js >= 22.19.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-3da639?style=flat-square" alt="MIT 许可证" /></a>
@@ -20,9 +20,9 @@
 
 </div>
 
-版本 `1.0.0`。Lead 先提交计划，获批后创建任务。成员在同一块持久化任务板上按依赖、任务版本和写入范围协作；验证与必要的独立复核通过后才放行下游。原生成员无需额外 API Key；外部模型须经项目级明确授权。1.0.0 的正式状态与最终附件以 [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) 的 `v1.0.0` 条目为准。
+版本 `1.0.1`。Lead 先提交计划，获批后创建任务。成员在同一块持久化任务板上按依赖、任务版本和写入范围协作；验证与必要的独立复核通过后才放行下游。原生成员无需额外 API Key；外部模型须经项目级明确授权。1.0.1 的正式状态与最终附件以 [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) 的 `v1.0.1` 条目为准。
 
-> **最快上手**：从 [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) 的 `v1.0.0` 条目下载 `agent-team-v1.0.0.zip`（手动安装首选，不要选 Source code）→ 解压到直接包含 `plugin.json` 和 `dist/` 的目录 → 在该目录运行 `agy plugin validate . --strict` 与 `agy plugin install .` → 重启 MCP 并新开对话。详细步骤见[安装](#安装)，随后可直接复制[示例提示词](#一次协作示例)发起首次协作。
+> **最快上手**：从 [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) 的 `v1.0.1` 条目下载 `agent-team-v1.0.1.zip`（手动安装首选，不要选 Source code）→ 解压到直接包含 `plugin.json` 和 `dist/` 的目录 → 在该目录运行 `agy plugin validate . --strict` 与 `agy plugin install .` → 重启 MCP 并新开对话。详细步骤见[安装](#安装)，随后可直接复制[示例提示词](#一次协作示例)发起首次协作。
 
 <p align="center">
   <img src="assets/screenshots/board.png" alt="深色协作看板：团队拓扑和任务分列" width="100%" />
@@ -36,8 +36,8 @@
 
 ### 预构建 ZIP（手动安装首选）
 
-1. 从 [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) 的 `v1.0.0` 条目的 **Assets** 下下载 `agent-team-v1.0.0.zip`；**不要选 GitHub 自动生成的 `Source code (zip)` / `Source code (tar.gz)`**（二者只是未构建的源码快照，不含 `dist/`）。1.0.0 的四件附件固定为 `agent-team-v1.0.0.zip`、`agent-team-v1.0.0.zip.sha256`、`agent-team.tar.gz`、`agent-team.tar.gz.sha256`。
-2. 建议先校验：用 `Get-FileHash .\agent-team-v1.0.0.zip -Algorithm SHA256`（或 `sha256sum -c agent-team-v1.0.0.zip.sha256`）比对同目录的 `agent-team-v1.0.0.zip.sha256`；tar.gz 使用 `agent-team.tar.gz.sha256`。每个校验文件只对应自己的归档。
+1. 从 [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) 的 `v1.0.1` 条目的 **Assets** 下下载 `agent-team-v1.0.1.zip`；**不要选 GitHub 自动生成的 `Source code (zip)` / `Source code (tar.gz)`**（二者只是未构建的源码快照，不含 `dist/`）。1.0.1 的四件附件固定为 `agent-team-v1.0.1.zip`、`agent-team-v1.0.1.zip.sha256`、`agent-team.tar.gz`、`agent-team.tar.gz.sha256`。
+2. 建议先校验：用 `Get-FileHash .\agent-team-v1.0.1.zip -Algorithm SHA256`（或 `sha256sum -c agent-team-v1.0.1.zip.sha256`）比对同目录的 `agent-team-v1.0.1.zip.sha256`；tar.gz 使用 `agent-team.tar.gz.sha256`。每个校验文件只对应自己的归档。
 3. 解压到独立目录，确认该目录**直接包含** `plugin.json`、`mcp_config.json` 与 `dist/`。若解压多出一层目录，进入里层再执行命令。
 4. 在该目录运行：
 
@@ -50,7 +50,7 @@
 5. 在 Antigravity 中打开 **Customizations → Installed → Agent Team → MCP** 重启服务，然后**新开对话**。看板可从左侧栏 **Plugins → Agent Team** 或右侧 **Aux Pane** 打开；也可让 Lead 调用 `team_ui_open` 指定 `workspace_root` 和 `board_id`。首次手动打开仅恢复已发现的看板，请先在对话中发起一次协作。
 6. **更新插件**：下载新版 ZIP、解压重装，再重启 MCP 并新开对话。
 
-`agent-team.tar.gz` 与 `agent-team-v1.0.0.zip` 是**同一载荷**的两种归档：解包后的文件集合与逐文件字节一致，供要求 `.tar.gz` 附件的市场渠道使用（手动安装首选 ZIP）；`tar -xzf agent-team.tar.gz` 解压后按同样步骤安装。它不是 GitHub 自动生成的 `Source code (tar.gz)` 源码快照。生成时两包分别独立解包校验，并各自执行一次独立 MCP 握手；全部通过后才写入四件，任一校验或握手失败均不产出，且不覆盖已有同名输出。
+`agent-team.tar.gz` 与 `agent-team-v1.0.1.zip` 是**同一载荷**的两种归档：解包后的文件集合与逐文件字节一致，供要求 `.tar.gz` 附件的市场渠道使用（手动安装首选 ZIP）；`tar -xzf agent-team.tar.gz` 解压后按同样步骤安装。它不是 GitHub 自动生成的 `Source code (tar.gz)` 源码快照。生成时两包分别独立解包校验，并各自执行一次独立 MCP 握手；全部通过后才写入四件，任一校验或握手失败均不产出，且不覆盖已有同名输出。
 
 > [!NOTE]
 > 预构建 ZIP 与 tar.gz 都包含完整 `dist/`，**不要**在解压目录执行 `npm ci`、`npm run build` 或 `npm test`：包内没有 `mcp-server/src`、测试、`node_modules` 或构建依赖，不是源码 checkout；也不要只单独替换 `dist/ui/task-board.html`。
@@ -126,10 +126,11 @@ npm run build
 | 设置页签 | 主要配置项 |
 | --- | --- |
 | **外观与头像** | 材质可选液态玻璃（默认）或极简实色；主题默认跟随宿主，也可锁定浅色或深色；内置头像包 `chibi-doll`（默认）、「原厂商 Logo（社区测试包）」1.0.0 或全局 ZIP 导入（切换不改已有成员绑定）；「显示手动 Worktree 合入控件」默认关闭。 |
-| **模型与联网** | 「模型供应商」与「搜索与抓取」，支持保存至全局或当前项目。 |
+| **模型与联网** | 「模型供应商」与「搜索与抓取」，支持保存至全局或当前项目；受保护的 Web 自定义凭证绑定只能在用户控制且工作区不可改写的全局 `~/.gemini/config/agent-team/web-tools.json` 中管理。 |
 | **编排与策略** | 审批模式与作用域、启用 `team-wake` Sidecar、运行策略。 |
-| **诊断与维护** | 一键体检（版本、Sidecar / 运行时控制通道、代理与配置）、归档当前看板、清理已完成看板、清理残留 Worktree。 |
+| **诊断与维护** | 一键体检（比较运行中插件自身的 `plugin.json`、`package.json` 与独立 MCP 运行时版本，以及 Sidecar / 运行时控制通道、代理与配置）、归档当前看板、清理已完成看板、清理残留 Worktree。 |
 
+- **受保护的搜索与抓取凭证**：设置界面不能新增、改绑、清除或删除这类全局绑定，也不能改动全局复用授权；保存项目不会复制全局手填凭证。「待全局确认」表示该绑定未获全局授权，并非缺少 Key。启用或保留受保护凭证前，先核实已有全局配置的来源与授权；未获准的旧项目项不会自动迁移或复制凭据，可在原条目上修正为受支持的绑定或删除。
 - **审批优先级**：`AGENT_TEAM_APPROVAL_MODE` > 项目 > 全局 > 默认。除非用户明确要求，不要自行修改模式；三种模式差异见[一次协作示例](#一次协作示例)。
 - **运行策略**：自动续跑参考护栏为最多 2 次 / 累计 120 轮。全局表单不展示项目覆盖，项目表单在全局值之上展示覆盖；勾选自动续跑仅更新草稿，点「保存策略」才会提交；编辑期间暂缓自动跟随看板。
 - **手动合入控件**：该开关仅控制界面显示，本身不触发合入。开启后，外部成员及其任务详情中会出现「冲突预检」与「合入主工作区」，可选择 Squash 或 Merge 并确认执行。
@@ -175,7 +176,7 @@ npm run build
 | 现象 | 优先排查步骤 |
 | --- | --- |
 | 更新后工具或页面没变 | 重启 MCP 并新开对话。只有 4 个任务工具常驻：`team_task_create`、`team_task_get`、`team_task_list`、`team_task_update`，其余按需加载。 |
-| 右侧 Aux Pane 不显示 | 官方 CLI 1.5.32 会忽略旧的顶层 Sidecar `entrypoint`；1.0.0 已将入口声明改为 `sidecars/team-wake/sidecar.json` 的 `ui_config.views`。确认使用 1.0.0 包，重启 MCP 并新开对话。 |
+| 右侧 Aux Pane 不显示 | 官方 CLI 1.5.32 会忽略旧的顶层 Sidecar `entrypoint`；1.0.0 已将入口声明改为 `sidecars/team-wake/sidecar.json` 的 `ui_config.views`。确认使用 1.0.1 包，重启 MCP 并新开对话。 |
 | 成员暂停或中断 | 用 `team_external_status` 检查 `prompt_usage`、`usage`、`budget.exhausted`；追加轮数不能解除 Token、费用、验证或审阅阻塞；经授权才追加 `continue_tokens` / `continue_cost_usd`。 |
 | 自动摘要失败 | `compaction_failed` 不等于轮数耗尽；按上文传 `retry_compaction: true` + `continue_turns` 重试。 |
 | 自动唤醒不可用 | 仅在消费者健康、Lead 已绑定、提醒/缺口已处理且只剩等待时才结束回合等唤醒；否则改用 `team_external_wait`，不要轮询。 |
@@ -216,7 +217,7 @@ node scripts/smoke-reading.mjs             # 速览、全屏、Diff、排版和�
 
 </details>
 
-贡献指南、分支与工作树规范、CI、打包与发布流程见源码仓库中的 `CONTRIBUTING.md`；1.0.0 发行说明见 `RELEASE-NOTES-v1.0.0.md`（两者仅保存在源码仓库，不随预构建 ZIP 或 tar.gz 分发）；正式发布需单独授权。
+贡献指南、分支与工作树规范、CI、打包与发布流程见源码仓库中的 `CONTRIBUTING.md`；1.0.1 发行说明见 `RELEASE-NOTES-v1.0.1.md`，1.0.0 发行说明见 `RELEASE-NOTES-v1.0.0.md`（这些文件仅保存在源码仓库，不随预构建 ZIP 或 tar.gz 分发）；正式发布需单独授权。
 
 ## 文档与许可
 

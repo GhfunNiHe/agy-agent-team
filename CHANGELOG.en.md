@@ -4,6 +4,17 @@
 
 This file records notable changes to Agent Team, in the style of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## 1.0.1
+
+These are the changes in 1.0.1. See [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) for the release date and official status.
+
+### Fixed
+
+- **Web search and fetch**: Projects and drafts can no longer authorize host-environment access for protected bindings. Protected custom bindings can be managed only in the global `~/.gemini/config/agent-team/web-tools.json` that you control and workspaces cannot modify; fixed official combinations remain available under the existing rules. The settings UI cannot add, rebind, clear, or delete these global bindings or change global credential-reuse authorizations, and saving a project does not copy keys entered directly in the global file. Authorization is rechecked before every request; fetch also rechecks after resolving the target and before fallback. Auto-selection skips denied providers; a denied route sends no request and does not fall back to direct fetch. 「待全局确认」 (Awaiting global confirmation) means the binding lacks global authorization; it does not mean a key is missing. Before enabling or keeping protected credentials, verify the source and authorization of any existing global configuration. Unapproved legacy project entries are not migrated and their credentials are not copied; change the original entry to a supported binding or delete it.
+- **One-click diagnostics**: Compares the running version with each readable version from the plugin's own `plugin.json` and `package.json`, without falling back to manifests in the project workspace. The check warns if any manifest version differs or if a connected MCP runtime reports a different version. With no such mismatch and at least one readable manifest version, the summary reports agreement; this does not mean both manifests were verified.
+
+Approval and review are process aids, not a substitute for permission isolation; this patch does not fix identity or approval-authorization issues. Once the release is published, see the [v1.0.1 release page on GitHub](https://github.com/rein1t/agy-agent-team/releases/tag/v1.0.1) for upgrade and verification steps, the release date, and final assets.
+
 ## 1.0.0
 
 These are the changes in 1.0.0. See the `v1.0.0` entry on [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) for the release date, status, and final assets.
