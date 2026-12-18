@@ -1,13 +1,16 @@
 /**
  * OBS-11: the three quick "send to Lead" buttons share sendHostMessage().
  * The real browser modules run from an esbuild in-memory bundle in a vm with a tiny DOM.
- * Only the MCP Apps SDK boundary (App) is simulated and forwards to the test host;
- * nothing touches a browser, real host, network, filesystem or Git.
+ * Button tests simulate the SDK boundary; the initialize test uses the real MCP Apps
+ * SDK over an in-memory transport. Neither uses a browser, real host, network, or Git.
  * host-transport's parent-frame fallback is already covered by v063-transcript.test.ts:576-648.
  */
 import { resolve } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { Script } from "node:vm";
+import { App, PostMessageTransport } from "@modelcontextprotocol/ext-apps";
+import { AppBridge } from "@modelcontextprotocol/ext-apps/app-bridge";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { build } from "esbuild";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import type { UiNode, UiTask } from "../src/ui/contract.js";
@@ -60,6 +63,7 @@ class Control {
 }
 
 type ViewContext = {
+  app: unknown;
   state: {
     statusKind: "none" | "loading" | "needs_selection" | "error";
     drawerOpen: boolean;
@@ -88,22 +92,23 @@ beforeAll(async () => {
       ].join("\n"),
     },
     bundle: true, write: false, platform: "browser", target: "es2022", format: "iife", globalName: "BoardViews",
-    plugins: [{ name: "simulated-mcp-app-host", setup(plugin) {
+    plugins: [{ name: "mcp-app-fixture", setup(plugin) {
       plugin.onResolve({ filter: /^@modelcontextprotocol\/ext-apps$/ }, () => ({ path: "host-app", namespace: "host-app" }));
       plugin.onLoad({ filter: /.*/, namespace: "host-app" }, () => ({ contents: [
-        "export class App {",
+        "class SimulatedApp {",
         "  getHostCapabilities() { return globalThis.__host.capabilities; }",
         "  sendMessage(params) { return globalThis.__host.sendMessage(params); }",
         "  updateModelContext(params) { return globalThis.__host.updateModelContext(params); }",
         "}",
-        "export class PostMessageTransport {}",
+        "export const App = globalThis.__appsSdk?.App ?? SimulatedApp;",
+        "export const PostMessageTransport = globalThis.__appsSdk?.PostMessageTransport ?? class {};",
       ].join("\n") }));
     } }],
   });
   boardViews = new Script(outputFiles[0]!.text + "\nBoardViews;");
 });
 
-function mount(capabilities: Record<string, unknown> | null = { message: { text: {} } }) {
+function mount(capabilities: Record<string, unknown> | null = { message: { text: {} } }, useRealSdk = false) {
   const nodes = new Map<string, Control>();
   const document = {
     documentElement: new Control("html"),
@@ -125,6 +130,7 @@ function mount(capabilities: Record<string, unknown> | null = { message: { text:
       setTimeout: () => 1, clearTimeout() {},
     },
     __host: host,
+    __appsSdk: useRealSdk ? { App, PostMessageTransport } : undefined,
     HTMLElement: Control,
     localStorage: { getItem: () => null },
   }) as Views;
@@ -133,6 +139,25 @@ function mount(capabilities: Record<string, unknown> | null = { message: { text:
   return { views, ctx, host };
 }
 type Fixture = ReturnType<typeof mount>;
+
+it("advertises the board App version in the real MCP Apps initialize handshake", async () => {
+  const { ctx: { app } } = mount(null, true);
+  if (!(app instanceof App)) throw new Error("expected the real MCP Apps SDK App");
+  // The minimal DOM has no layout; only the SDK's post-handshake resize hook is stubbed.
+  vi.spyOn(app, "setupSizeChangedNotifications").mockReturnValue(() => {});
+  const hostInfo = { name: "test-mcp-app-host", version: "0.0.0" };
+  const host = new AppBridge(null, hostInfo, {});
+  const [appWire, hostWire] = InMemoryTransport.createLinkedPair();
+  await host.connect(hostWire);
+  try {
+    await app.connect(appWire);
+    // ui/initialize sends appInfo to the host; the response carries separate hostInfo.
+    expect(host.getAppVersion()).toMatchObject({ name: "agent-team-task-board", version: "1.0.1" });
+    expect(app.getHostVersion()).toEqual(hostInfo);
+  } finally {
+    await host.close();
+  }
+});
 
 function clickButton(root: Control, label: string): void {
   const buttons = root.querySelectorAll("button").filter(node => node.textContent === label);

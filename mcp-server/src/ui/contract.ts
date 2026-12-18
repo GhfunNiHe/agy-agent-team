@@ -1,7 +1,7 @@
 import type { MemberContinuationEvidence, MemberRuntimeEvidence } from "../external/member-capabilities.js";
 
 /** Shared plugin version constant used across MCP Server and Sidecar Web Bridge. */
-export const PLUGIN_VERSION = "1.0.0";
+export const PLUGIN_VERSION = "1.0.1";
 
 /** The canonical and experimental names of this plugin, not arbitrary owner prefixes. */
 export const AGENT_TEAM_PLUGIN_NAMES = ["agent-team", "rein1t--agent-team"] as const;
