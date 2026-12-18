@@ -5,7 +5,7 @@ import type { Redactor } from './config.js';
 import { isLoopbackHost, parseConfiguredEndpoint, requestConfiguredJson, type ConfiguredJsonRequest } from './configured-json.js';
 import { ConfiguredJsonError } from './provider-diagnostic.js';
 import { createModelSettingsRedactor, resolveModelProviderCredential } from './provider-settings.js';
-import { fetchPublicPage, isPublicAddress, MAX_WEB_URL_LENGTH, type PublicFetchDependencies } from './public-fetch.js';
+import { fetchPublicPage, isPublicAddress, MAX_WEB_URL_LENGTH, WebFetchError, type PublicFetchDependencies } from './public-fetch.js';
 
 export interface WebContext { workspaceRoot: string; env?: NodeJS.ProcessEnv; home?: string }
 export type WebKind = 'search' | 'fetch';
@@ -18,7 +18,8 @@ export interface WebDraft {
 export interface WebRoutes { search: string; fetch: string; fallback: boolean; allowProxyFakeIpWebFetch: boolean }
 export interface WebConfigChange { provider?: WebDraft; routes?: Partial<WebRoutes> }
 export interface WebProviderSummary extends Omit<WebDraft, 'apiKey' | 'clearKey'> {
-  credential: { configured: boolean; keyPreview?: string; envVar?: string; envDetected: boolean; readonly literalSaved: boolean };
+  credential: { configured: boolean; keyPreview?: string; envVar?: string; envDetected: boolean; readonly literalSaved: boolean;
+    readonly authorizationRequired?: true; readonly protectedBinding?: true };
   /** The layer supplying the effective row, independent of whether its ID has a preset. */
   readonly configOrigin: ConfigScope | 'builtin';
   preset?: boolean;
@@ -27,8 +28,11 @@ export interface WebConfig { search: WebProviderSummary[]; fetch: WebProviderSum
 
 type Provider = Omit<WebDraft, 'clearKey' | 'enabled'> & { enabled: boolean };
 type TemplateData = null | boolean | number | string | TemplateData[] | { [key: string]: TemplateData };
-type CredentialFields = Pick<Provider, 'apiKey' | 'apiKeyEnv'>;
-interface Layer { search: Map<string, Provider>; fetch: Map<string, Provider>; routes: Partial<WebRoutes>; discarded: CredentialFields[] }
+interface Layer {
+  search: Map<string, Provider>; fetch: Map<string, Provider>; routes: Partial<WebRoutes>;
+  /** Preserve untouched rows, and distinguish user-written ENV bindings from inferred preset defaults. */
+  originals: Map<Provider, JsonObject>;
+}
 interface InputValues { query?: string; count?: number; url?: string }
 type PathField = 'resultsPath' | 'titleField' | 'urlField' | 'snippetField' | 'publishedField' | 'contentPath';
 const PATH_FIELDS: readonly PathField[] = ['resultsPath', 'titleField', 'urlField', 'snippetField', 'publishedField', 'contentPath'];
@@ -58,6 +62,7 @@ const FORBIDDEN_HEADERS = new Set([
 const CREDENTIAL_PARAM = /^(?:x[-_.]api[-_.]key|api[-_.]?key|(?:access|auth|id|refresh)[-_.]?token|client[-_.]?secret|token|authorization|auth|password|secret|credential|signature|key|x-amz-(?:signature|credential|security-token))$/iu;
 const REDACTED = '[redacted]';
 const MASK = '••••••••';
+const AUTHORIZATION_REQUIRED = 'This Web credential binding requires confirmation in protected global Web settings.';
 const EXAMPLE_URL = 'https://example.com/';
 const EXAMPLE_QUERY = 'Example Domain';
 
@@ -197,20 +202,22 @@ function readKey(value: unknown): string | undefined {
   }
   return value.trim() || undefined;
 }
+function envName(name: string): string { return process.platform === 'win32' ? name.toLowerCase() : name; }
+function envDescriptor(context: WebContext, name: string): PropertyDescriptor | undefined {
+  const env = context.env ?? process.env;
+  const exact = Object.getOwnPropertyDescriptor(env, name);
+  if (exact !== undefined || process.platform !== 'win32') return exact;
+  // Unlike Object.keys, enumerating names never inspects unrelated descriptors.
+  const match = Object.getOwnPropertyNames(env).find((candidate) => envName(candidate) === envName(name));
+  return match === undefined ? undefined : Object.getOwnPropertyDescriptor(env, match);
+}
 function readEnvKey(context: WebContext, name: string | undefined): string | undefined {
   if (!name) return undefined;
-  const env = context.env ?? process.env;
-  const resolvedName = Object.hasOwn(env, name) || process.platform !== 'win32' ? name
-    : Object.keys(env).find((candidate) => candidate.toLowerCase() === name.toLowerCase());
-  const value = resolvedName === undefined ? undefined : own(env, resolvedName);
-  try { return readKey(value); } catch { return undefined; }
+  try { return readKey(envDescriptor(context, name)?.value); } catch { return undefined; }
 }
-
-function privateFields(value: unknown): CredentialFields {
-  const apiKey = own(value, 'apiKey');
-  const apiKeyEnv = own(value, 'apiKeyEnv');
-  return { apiKey: typeof apiKey === 'string' && apiKey.length <= MAX_KEY_LENGTH ? apiKey.trim() || undefined : undefined,
-    apiKeyEnv: typeof apiKeyEnv === 'string' && ENV.test(apiKeyEnv) ? apiKeyEnv : undefined };
+function suppliedLiteral(value: unknown): string | undefined {
+  const key = own(value, 'apiKey');
+  return typeof key === 'string' && key.length <= MAX_KEY_LENGTH ? key.trim() || undefined : undefined;
 }
 function normalizeProvider(value: unknown): Provider {
   if (!isRecord(value)) invalid('Web provider must be an object.');
@@ -299,7 +306,7 @@ function parseRoutes(value: unknown): Partial<WebRoutes> {
   if (allowProxyFakeIpWebFetch !== undefined) result.allowProxyFakeIpWebFetch = allowProxyFakeIpWebFetch;
   return result;
 }
-function emptyLayer(): Layer { return { search: new Map(), fetch: new Map(), routes: {}, discarded: [] }; }
+function emptyLayer(): Layer { return { search: new Map(), fetch: new Map(), routes: {}, originals: new Map() }; }
 function readDocument(value: JsonObject | null): Layer {
   const layer = emptyLayer();
   if (value === null) return layer;
@@ -313,7 +320,7 @@ function readDocument(value: JsonObject | null): Layer {
       const row = normalizeProvider(item);
       if (row.kind !== kind || layer[kind].has(row.id)) invalid('Web settings contain duplicate or mismatched provider rows.');
       layer[kind].set(row.id, row);
-      if (row.authType === 'none') layer.discarded.push(privateFields(item));
+      layer.originals.set(row, item as JsonObject);
     }
   }
   return layer;
@@ -332,7 +339,7 @@ function readLayer(context: WebContext, scope: ConfigScope, allowMissingRoot = f
 }
 function mergeLayers(global: Layer, project: Layer): Layer {
   return { search: new Map([...global.search, ...project.search]), fetch: new Map([...global.fetch, ...project.fetch]),
-    routes: { ...global.routes, ...project.routes }, discarded: [...global.discarded, ...project.discarded] };
+    routes: { ...global.routes, ...project.routes }, originals: new Map() };
 }
 function rowsOf(layer: Layer): Provider[] { return [...layer.search.values(), ...layer.fetch.values()]; }
 function allProviders(kind: WebKind, layer: Layer): Provider[] {
@@ -340,12 +347,80 @@ function allProviders(kind: WebKind, layer: Layer): Provider[] {
   for (const row of layer[kind].values()) rows.set(row.id, row);
   return [...rows.values()];
 }
-function providerKey(context: WebContext, row: Provider, modelKey: string | undefined): string | undefined {
-  if (row.authType === 'none') return undefined;
-  return (row.reuseDeepSeekKey ? modelKey : undefined) ?? row.apiKey ?? readEnvKey(context, row.apiKeyEnv);
+/** Built-in auth placement is part of the same binding comparison as the endpoint and auth field. */
+function tavilyBodyAuth(row: Provider): boolean {
+  return row.kind === 'search' && row.id === 'tavily' && row.method === 'POST' && !row.requestTemplate &&
+    new URL(row.endpoint).origin === 'https://api.tavily.com' && row.authName === 'api_key';
 }
-function deepSeekCredential(context: WebContext): string | undefined {
-  try { return readKey(resolveModelProviderCredential(context, 'deepseek')); } catch { return undefined; }
+function getQueryBinding(row: Provider): string {
+  if (row.method !== 'GET') return '';
+  const params = new URL(row.endpoint).searchParams;
+  if (!params.size) return '';
+  // Match callProvider: a GET template replaces named URL parameters; defaults
+  // only do so if the endpoint itself has no placeholders. Ignore newly added
+  // query names here; they are request inputs, not part of the configured URL.
+  const values = row.requestTemplate ? parseTemplate(row.requestTemplate, row.kind, 'GET') as JsonObject
+    : [...params.values()].some((value) => value.includes('{{')) ? {}
+      : defaultInput(row, { query: '{{query}}', count: '{{count}}', url: '{{url}}' });
+  return JSON.stringify([...new Set(params.keys())].filter((key) => Object.hasOwn(values, key)).map((key) => [key, String(values[key])]));
+}
+function sameTarget(row: Provider, other: Provider | undefined): boolean {
+  if (!other || row.kind !== other.kind || row.id !== other.id || row.endpoint !== other.endpoint ||
+    row.method !== other.method || row.authType !== other.authType || tavilyBodyAuth(row) !== tavilyBodyAuth(other) ||
+    getQueryBinding(row) !== getQueryBinding(other)) return false;
+  return row.authType === 'header' ? row.authName?.toLowerCase() === other.authName?.toLowerCase() : row.authName === other.authName;
+}
+function presetTarget(row: Provider): Provider | undefined {
+  const fixed = findPreset(row.kind, row.id);
+  return sameTarget(row, fixed) ? fixed : undefined;
+}
+function sameEnv(left: string | undefined, right: string | undefined): boolean {
+  return Boolean(left && right && envName(left) === envName(right));
+}
+function globalEnvBinding(global: Layer, row: Provider): string | undefined {
+  const bound = global[row.kind].get(row.id);
+  if (bound && sameTarget(row, bound) && own(global.originals.get(bound), 'apiKeyEnv') === bound.apiKeyEnv) return bound.apiKeyEnv;
+  return undefined;
+}
+function envAuthorized(global: Layer, row: Provider, env: string): boolean {
+  return sameEnv(env, presetTarget(row)?.apiKeyEnv) || sameEnv(env, globalEnvBinding(global, row));
+}
+function bindingAllowed(global: Layer, row: Provider): boolean {
+  if (row.authType === 'none') return true;
+  if (row.reuseDeepSeekKey && (row.id !== 'deepseek' || !presetTarget(row))) return false;
+  return !row.apiKeyEnv || envAuthorized(global, row, row.apiKeyEnv);
+}
+
+// Model helpers look up names, not a Web credential allowance. A targeted ENV view
+// keeps their case-insensitive fallback from inspecting unrelated Web descriptors.
+function modelEnvView(context: WebContext, allowed: (name: string) => boolean): NodeJS.ProcessEnv {
+  const lookup = (name: PropertyKey): PropertyDescriptor | undefined => {
+    if (typeof name !== 'string' || !allowed(name)) return undefined;
+    const descriptor = envDescriptor(context, name);
+    return descriptor && 'value' in descriptor ? { configurable: true, enumerable: true, value: descriptor.value } : undefined;
+  };
+  return new Proxy(Object.create(null) as NodeJS.ProcessEnv, {
+    getOwnPropertyDescriptor: (_target, name) => lookup(name),
+    get: (_target, name) => lookup(name)?.value,
+  });
+}
+interface ProviderCredential { key?: string; envDetected: boolean; authorizationRequired?: true }
+function providerCredential(context: WebContext, global: Layer, row: Provider): ProviderCredential {
+  if (!bindingAllowed(global, row)) return { envDetected: false, authorizationRequired: true };
+  if (row.authType === 'none') return { envDetected: false };
+  let blockedReuse = false;
+  let modelKey: string | undefined;
+  if (row.reuseDeepSeekKey) {
+    const env = modelEnvView(context, (name) => {
+      if (envAuthorized(global, row, name)) return true;
+      blockedReuse = true;
+      return false;
+    });
+    try { modelKey = readKey(resolveModelProviderCredential({ ...context, env }, 'deepseek')); } catch { /* No reusable key. */ }
+  }
+  const envKey = readEnvKey(context, row.apiKeyEnv);
+  const key = modelKey ?? row.apiKey ?? envKey;
+  return key === undefined && blockedReuse ? { envDetected: false, authorizationRequired: true } : { key, envDetected: envKey !== undefined };
 }
 function shapeRedaction(value: string): string {
   return value.replace(/\bsk-[A-Za-z0-9_-]{8,}\b/gu, REDACTED)
@@ -371,24 +446,29 @@ function secretRedactor(previous: Redactor, secrets: readonly (string | undefine
     return previous(shapeRedaction(result));
   };
 }
-function layerRedactor(context: WebContext, layers: readonly Layer[], previous: Redactor, modelKey: string | undefined,
+function layerRedactor(context: WebContext, global: Layer, project: Layer, effective: Layer, previous: Redactor,
   additional: readonly (string | undefined)[] = []): Redactor {
-  const fields: CredentialFields[] = [...PRESETS.search, ...PRESETS.fetch, ...layers.flatMap(rowsOf), ...layers.flatMap((layer) => layer.discarded)];
-  return secretRedactor(previous, [modelKey, ...additional, ...fields.flatMap((row) => [row.apiKey, readEnvKey(context, row.apiKeyEnv)])]);
+  // An independently authorized global row may still have secrets in historical
+  // logs even when a project overrides it. Never collect ENV from a blocked row.
+  const rows = [...new Set([...rowsOf(global), ...rowsOf(project), ...KINDS.flatMap((kind) => allProviders(kind, effective))])];
+  const literals = [...global.originals.values(), ...project.originals.values()].map(suppliedLiteral);
+  const envs = new Set(rows.filter((row) => bindingAllowed(global, row)).flatMap((row) => row.apiKeyEnv ? [row.apiKeyEnv] : []));
+  return secretRedactor(previous, [...additional, ...literals, ...rows.map((row) => row.apiKey), ...[...envs].map((name) => readEnvKey(context, name))]);
 }
 const identity: Redactor = (value) => value;
 function maybeLayer(context: WebContext, scope: ConfigScope): Layer {
   try { return readLayer(context, scope, true); } catch { return emptyLayer(); }
 }
 function modelRedactor(context: WebContext, previous: Redactor, strict: boolean): Redactor {
-  try { return createModelSettingsRedactor(context, previous); } catch (error) {
+  try { return createModelSettingsRedactor({ ...context, env: modelEnvView(context, () => true) }, previous); } catch {
     if (strict) invalid('Unable to verify Web settings against saved model credentials.');
     return previous;
   }
 }
 export function createWebRedactor(context: WebContext, previous: Redactor): Redactor {
-  return layerRedactor(context, [maybeLayer(context, 'global'), maybeLayer(context, 'workspace')],
-    modelRedactor(context, previous, false), deepSeekCredential(context));
+  const global = maybeLayer(context, 'global');
+  const project = maybeLayer(context, 'workspace');
+  return layerRedactor(context, global, project, mergeLayers(global, project), modelRedactor(context, previous, false));
 }
 function checkVariants(value: string, check: (text: string) => boolean): boolean {
   let decoded = value;
@@ -445,7 +525,7 @@ function assertPublicFields(row: Provider, redact: Redactor): void {
     checkTemplateFields(template, redact);
   }
 }
-function summarized(row: Provider, context: WebContext, modelKey: string | undefined, redact: Redactor,
+function summarized(row: Provider, context: WebContext, global: Layer, redact: Redactor,
   configOrigin: WebProviderSummary['configOrigin']): WebProviderSummary {
   const { apiKey: _key, ...fields } = row;
   const visible = Object.fromEntries(Object.entries(fields).map(([name, value]) => [name, typeof value === 'string' ? redactWebText(value, redact) : value])) as Omit<Provider, 'apiKey'>;
@@ -453,10 +533,12 @@ function summarized(row: Provider, context: WebContext, modelKey: string | undef
   if (row.requestTemplate && visible.requestTemplate === row.requestTemplate) {
     try { assertPublicFields(row, redact); } catch { visible.requestTemplate = REDACTED; }
   }
-  const configured = providerKey(context, row, modelKey) !== undefined;
+  const { key, envDetected, authorizationRequired } = providerCredential(context, global, row);
+  const configured = key !== undefined;
   return { ...visible, configOrigin, credential: { configured, ...(configured ? { keyPreview: MASK } : {}),
     ...(row.apiKeyEnv ? { envVar: redactWebText(row.apiKeyEnv, redact) } : {}),
-    envDetected: readEnvKey(context, row.apiKeyEnv) !== undefined, literalSaved: row.apiKey !== undefined },
+    envDetected, literalSaved: row.apiKey !== undefined, ...(authorizationRequired ? { authorizationRequired } : {}),
+    ...(configOrigin === 'global' && protectedBinding(row, global) ? { protectedBinding: true } : {}) },
     ...(findPreset(row.kind, row.id) ? { preset: true } : {}) };
 }
 
@@ -465,13 +547,12 @@ export function listWebConfig(context: WebContext, scope: ConfigScope): WebConfi
   const global = readLayer(context, 'global');
   const project = readLayer(context, 'workspace', scope === 'global');
   const layer = scope === 'global' ? global : mergeLayers(global, project);
-  const modelKey = deepSeekCredential(context);
-  const redact = layerRedactor(context, [global, project], modelRedactor(context, identity, true), modelKey);
+  const redact = layerRedactor(context, global, project, layer, modelRedactor(context, identity, true));
   const routes: WebRoutes = { ...ROUTES, ...layer.routes };
   const summarizeKind = (kind: WebKind): WebProviderSummary[] => allProviders(kind, layer).map((row) => {
     const configOrigin = scope === 'workspace' && project[kind].has(row.id) ? 'workspace'
       : global[kind].has(row.id) ? 'global' : 'builtin';
-    return summarized(row, context, modelKey, redact, configOrigin);
+    return summarized(row, context, global, redact, configOrigin);
   });
   return { search: summarizeKind('search'), fetch: summarizeKind('fetch'),
     routes: {
@@ -481,18 +562,36 @@ export function listWebConfig(context: WebContext, scope: ConfigScope): WebConfi
       allowProxyFakeIpWebFetch: routes.allowProxyFakeIpWebFetch,
     } };
 }
-function savedKey(row: Provider, previous: Provider | undefined, clearKey: boolean | undefined, copyLiteral = true): Provider {
-  if (row.authType === 'none') return row;
-  const sameOrigin = previous !== undefined && new URL(previous.endpoint).origin === new URL(row.endpoint).origin;
-  if (!sameOrigin && row.apiKeyEnv && previous?.apiKeyEnv && row.apiKeyEnv.toLowerCase() === previous.apiKeyEnv.toLowerCase()) {
-    invalid('Choose a different credential environment variable when changing the Web provider origin.');
+function originMatches(row: Provider, previous: Provider): boolean {
+  return new URL(previous.endpoint).origin === new URL(row.endpoint).origin;
+}
+function assertAllowedBinding(global: Layer, row: Provider, previous?: Provider): void {
+  if (bindingAllowed(global, row)) return;
+  if (previous && !originMatches(row, previous) && sameEnv(row.apiKeyEnv, previous.apiKeyEnv)) {
+    invalid('Confirmation in protected global Web settings is required when changing the Web provider origin.');
   }
-  if (clearKey) delete row.apiKey;
-  else if (copyLiteral && sameOrigin && row.apiKey === undefined && previous?.apiKey) row.apiKey = previous.apiKey;
-  return row;
+  invalid(AUTHORIZATION_REQUIRED);
+}
+function retainEnvOptOut(row: Provider, input: unknown, prior: Provider | undefined): void {
+  if (row.authType !== 'none' && prior?.apiKeyEnv === '' && own(input, 'apiKeyEnv') === undefined) row.apiKeyEnv = '';
+}
+function protectedBinding(row: Provider | undefined, stored?: Layer): boolean {
+  if (!row) return false;
+  // A legacy preset with an inferred ENV at a changed endpoint has no custom
+  // authorization to protect. Only an explicit saved binding can establish it.
+  return Boolean(row.apiKey || row.reuseDeepSeekKey || (row.apiKeyEnv && !sameEnv(row.apiKeyEnv, presetTarget(row)?.apiKeyEnv) &&
+    (!stored || globalEnvBinding(stored, row))));
+}
+function assertGlobalWrite(global: Layer, row: Provider, prior: Provider | undefined): void {
+  // Choosing the global settings scope is not proof of the user's authorization.
+  // Neither add, revoke, nor retarget a protected binding through this API.
+  if ((protectedBinding(row) || protectedBinding(prior, global)) && (!prior || !sameTarget(row, prior) ||
+    row.apiKey !== prior.apiKey || Boolean(row.reuseDeepSeekKey) !== Boolean(prior.reuseDeepSeekKey) ||
+    envName(row.apiKeyEnv ?? '') !== envName(prior.apiKeyEnv ?? ''))) invalid(AUTHORIZATION_REQUIRED);
 }
 function documentOf(layer: Layer): JsonObject {
-  const document = { search: [...layer.search.values()], fetch: [...layer.fetch.values()], routes: layer.routes };
+  const stored = (kind: WebKind) => [...layer[kind].values()].map((row) => layer.originals.get(row) ?? row);
+  const document = { search: stored('search'), fetch: stored('fetch'), routes: layer.routes };
   if (layer.search.size > MAX_ROWS || layer.fetch.size > MAX_ROWS || Buffer.byteLength(JSON.stringify(document)) > MAX_FILE_BYTES) {
     invalid('Web settings contain too many providers or the file is too large.');
   }
@@ -519,21 +618,40 @@ export async function saveWebConfig(context: WebContext, scope: ConfigScope, cha
   const clear = bool(own(input, 'clearKey'));
   const routes = parseRoutes(own(change, 'routes'));
   if (clear && provider?.apiKey) invalid('Choose either a new Web API key or clear the saved key.');
-  const modelKey = deepSeekCredential(context);
-  const redactModels = modelRedactor(context, identity, true);
-  const supplied = privateFields(input);
   return changeLayer(context, scope, (layer, other) => {
-    const redact = layerRedactor(context, [layer, other], redactModels, modelKey,
-      [supplied.apiKey, readEnvKey(context, supplied.apiKeyEnv), readEnvKey(context, provider?.apiKeyEnv)]);
+    const [global, project] = scope === 'global' ? [layer, other] : [other, layer];
+    const literal = suppliedLiteral(input);
+    const effective = scope === 'global' ? mergeLayers(global, emptyLayer()) : mergeLayers(global, project);
+    let key: string | undefined;
     if (provider) {
-      assertPublicFields(provider, redact);
       const local = layer[provider.kind].get(provider.id);
       const prior = local ?? (scope === 'workspace' ? other[provider.kind].get(provider.id) : undefined);
-      layer[provider.kind].set(provider.id, savedKey(provider, prior, clear, local !== undefined));
+      retainEnvOptOut(provider, input, prior);
+      assertAllowedBinding(global, provider, prior);
+      // Saving a workspace override must never copy a global literal. An existing
+      // workspace-local key can still be retained for same-origin workspace edits.
+      if (!clear && provider.authType !== 'none' && provider.apiKey === undefined && local?.apiKey &&
+        (scope === 'global' ? sameTarget(provider, local) : originMatches(provider, local))) provider.apiKey = local.apiKey;
+      if (scope === 'global') assertGlobalWrite(global, provider, local);
+      // Check model reuse before any broader redaction. The operator's model
+      // binding alone cannot authorize a new Web ENV destination.
+      if (provider.reuseDeepSeekKey) {
+        const credential = providerCredential(context, global, provider);
+        if (credential.authorizationRequired) invalid(AUTHORIZATION_REQUIRED);
+        key = credential.key;
+      }
+      effective[provider.kind].set(provider.id, provider);
     }
+    for (const kind of KINDS) if (routes[kind] !== undefined) {
+      const selected = allProviders(kind, effective).find(({ id }) => id === routes[kind]);
+      if (selected && providerCredential(context, global, selected).authorizationRequired) invalid(AUTHORIZATION_REQUIRED);
+    }
+    const redact = layerRedactor(context, global, project, effective, modelRedactor(context, identity, true), [literal, key]);
+    if (provider) assertPublicFields(provider, redact);
     for (const key of KINDS) if (routes[key] !== undefined && hasWebCredential(routes[key]!, redact)) {
       invalid('Keep credentials out of Web routes.');
     }
+    if (provider) layer[provider.kind].set(provider.id, provider);
     layer.routes = { ...layer.routes, ...routes };
   });
 }
@@ -541,8 +659,9 @@ export async function deleteWebProvider(context: WebContext, scope: ConfigScope,
   kind = normalizeKind(kind);
   id = normalizeId(id);
   if (id === 'auto' || id === 'http') invalid('The built-in Web route cannot be deleted.');
-  modelRedactor(context, identity, true);
   return changeLayer(context, scope, (layer) => {
+    if (scope === 'global' && protectedBinding(layer[kind].get(id), layer)) invalid(AUTHORIZATION_REQUIRED);
+    modelRedactor(context, identity, true);
     layer[kind].delete(id);
     if (layer.routes[kind] === id) delete layer.routes[kind];
   });
@@ -560,7 +679,7 @@ function render(part: TemplateData, input: InputValues): TemplateData {
   }
   return part;
 }
-function defaultInput(row: Provider, values: InputValues): JsonObject {
+function defaultInput(row: Provider, values: { query?: string; count?: number | string; url?: string }): JsonObject {
   if (row.kind === 'fetch') return { url: values.url };
   const { query, count } = values;
   switch (row.id) {
@@ -603,8 +722,7 @@ async function callProvider(row: Provider, key: string | undefined, input: Input
     if (row.authType === 'header') headers[row.authName!] = key;
     if (row.authType === 'query') {
       // The official Tavily POST preset accepts api_key in its JSON payload.
-      if (row.id === 'tavily' && row.kind === 'search' && row.method === 'POST' && !row.requestTemplate &&
-        endpoint.origin === 'https://api.tavily.com' && row.authName === 'api_key') {
+      if (tavilyBodyAuth(row)) {
         body = { ...(body as JsonObject), api_key: key };
       } else endpoint.searchParams.set(row.authName!, key);
     }
@@ -685,38 +803,68 @@ function extractFetch(row: Provider, response: unknown, redact: Redactor): strin
   return redactWebText(body, redact);
 }
 
-interface RuntimeRoute { provider?: string; redact: Redactor }
+interface RuntimeRoute { provider?: string; redact: Redactor; authorizationRequired?: true }
 interface SearchRoute extends RuntimeRoute { search?: (query: string, count: number, signal?: AbortSignal) => Promise<WebSearchResult[]> }
-interface FetchRoute extends RuntimeRoute { fetch?: (url: string, signal?: AbortSignal) => Promise<string>; fallback: boolean; direct: boolean; allowProxyFakeIpWebFetch: boolean }
-function resolveRoute(context: WebContext, kind: WebKind, previous: Redactor) {
+interface FetchRoute extends RuntimeRoute {
+  fetch?: (url: string, signal?: AbortSignal) => Promise<string>;
+  assertCurrent?: () => void;
+  fallback: boolean; direct: boolean; allowProxyFakeIpWebFetch: boolean;
+}
+function resolveRoute(context: WebContext, kind: WebKind, previous: Redactor, withRedaction = true) {
   const global = readLayer(context, 'global', true);
   const project = readLayer(context, 'workspace', true);
   const layer = mergeLayers(global, project);
   const routes: WebRoutes = { ...ROUTES, ...layer.routes };
-  const modelKey = deepSeekCredential(context);
-  const candidates = allProviders(kind, layer).filter((row) => row.enabled).map((row) => ({ row, key: providerKey(context, row, modelKey) }));
-  const ready = candidates.filter(({ row, key }) => row.authType === 'none' || key !== undefined);
-  const route = routes[kind] === 'auto' ? (ready.find(({ row }) => row.id !== 'http') ?? ready.find(({ row }) => row.id === 'http'))
-    : ready.find(({ row }) => row.id === routes[kind]);
-  const redact = layerRedactor(context, [global, project], modelRedactor(context, previous, Boolean(route && route.row.id !== 'http')), modelKey, [route?.key]);
+  const id = routes[kind];
+  const candidates = allProviders(kind, layer);
+  const selected = id === 'auto' ? candidates.filter((row) => row.enabled && row.id !== 'http') : candidates.filter((row) => row.id === id);
+  let denied = false;
+  let route: { row: Provider; key?: string } | undefined;
+  for (const row of selected) {
+    if (!bindingAllowed(global, row)) { denied = true; continue; }
+    if (!row.enabled) continue;
+    const { key, authorizationRequired } = providerCredential(context, global, row);
+    if (authorizationRequired) { denied = true; continue; }
+    if (row.authType === 'none' || key !== undefined) { route = { row, key }; break; }
+  }
+  if (!route && denied) return { routes, redact: previous, authorizationRequired: true as const };
+  if (!route && id === 'auto' && kind === 'fetch') route = { row: candidates.find((row) => row.id === 'http')! };
+  if (!withRedaction) return { route, routes, redact: previous };
+  const redact = layerRedactor(context, global, project, layer, modelRedactor(context, previous, Boolean(route && route.row.id !== 'http')), [route?.key]);
   return { route, routes, redact };
 }
 export function resolveWebSearch(context: WebContext, previous: Redactor, request = requestConfiguredJson): SearchRoute {
-  const { route, redact } = resolveRoute(context, 'search', previous);
-  if (!route) return { redact };
+  const { route, redact, authorizationRequired } = resolveRoute(context, 'search', previous);
+  if (!route) return { redact, authorizationRequired };
   const { row, key } = route;
   return { provider: redactWebText(row.id, redact), redact, search: async (query, count, signal) =>
     extractSearch(row, await callProvider(row, key, { query, count }, redact, signal, request), count, redact) };
 }
 export function resolveWebFetch(context: WebContext, previous: Redactor, request = requestConfiguredJson): FetchRoute {
-  const { route, routes, redact } = resolveRoute(context, 'fetch', previous);
+  const { route, routes, redact, authorizationRequired } = resolveRoute(context, 'fetch', previous);
   const fallback = routes.fallback;
   const allowProxyFakeIpWebFetch = routes.allowProxyFakeIpWebFetch;
-  if (!route) return { redact, fallback, direct: false, allowProxyFakeIpWebFetch };
+  if (!route) return { redact, fallback: fallback && !authorizationRequired, direct: false, allowProxyFakeIpWebFetch, authorizationRequired };
   const { row, key } = route;
   if (row.id === 'http') return { redact, fallback, direct: true, allowProxyFakeIpWebFetch };
-  return { provider: redactWebText(row.id, redact), redact, fallback, direct: false, allowProxyFakeIpWebFetch, fetch: async (url, signal) =>
-    extractFetch(row, await callProvider(row, key, { url }, redact, signal, request), redact) };
+  // Target DNS validation may suspend the caller. Never dispatch (or fall back
+  // after a network failure) with a stale selection or revoked saved binding.
+  const assertCurrent = () => {
+    const ref = () => new WebFetchError('web_fetch_authorization_required',
+      'The selected Web fetch route changed or requires confirmation in protected global Web settings.');
+    let latest: ReturnType<typeof resolveRoute>;
+    try { latest = resolveRoute(context, 'fetch', previous, false); } catch { throw ref(); }
+    const current = latest.route;
+    if (!current || !sameTarget(row, current.row) || key !== current.key ||
+      envName(row.apiKeyEnv ?? '') !== envName(current.row.apiKeyEnv ?? '') ||
+      row.apiKey !== current.row.apiKey || row.reuseDeepSeekKey !== current.row.reuseDeepSeekKey ||
+      (fallback && !latest.routes.fallback)) throw ref();
+  };
+  return { provider: redactWebText(row.id, redact), redact, fallback, direct: false, allowProxyFakeIpWebFetch, assertCurrent,
+    fetch: async (url, signal) => {
+      assertCurrent();
+      return extractFetch(row, await callProvider(row, key, { url }, redact, signal, request), redact);
+    } };
 }
 
 export async function testWebProvider(context: WebContext, scope: ConfigScope, draft: WebDraft, signal?: AbortSignal,
@@ -739,15 +887,20 @@ export async function testWebProvider(context: WebContext, scope: ConfigScope, d
   const row = normalizeProvider(draft);
   const global = readLayer(context, 'global');
   const project = readLayer(context, 'workspace', scope === 'global');
-  const prior = (scope === 'workspace' ? mergeLayers(global, project) : global)[row.kind].get(row.id);
+  const layer = scope === 'global' ? global : mergeLayers(global, project);
+  const prior = layer[row.kind].get(row.id);
   const clear = bool(own(draft, 'clearKey'));
   if (clear && row.apiKey) invalid('Choose either a new Web API key or clear the saved key.');
-  savedKey(row, prior, clear);
-  const modelKey = deepSeekCredential(context);
-  const key = providerKey(context, row, modelKey);
-  const supplied = privateFields(draft);
-  const redact = layerRedactor(context, [global, project], modelRedactor(context, identity, true), modelKey,
-    [key, row.apiKey, supplied.apiKey, readEnvKey(context, supplied.apiKeyEnv)]);
+  retainEnvOptOut(row, draft, prior);
+  assertAllowedBinding(global, row, prior);
+  if (prior?.apiKey && !clear && row.apiKey === undefined && row.authType !== 'none') {
+    if (!sameTarget(row, prior)) invalid(AUTHORIZATION_REQUIRED);
+    row.apiKey = prior.apiKey;
+  }
+  const { key, authorizationRequired } = providerCredential(context, global, row);
+  if (authorizationRequired) invalid(AUTHORIZATION_REQUIRED);
+  const redact = layerRedactor(context, global, project, layer, modelRedactor(context, identity, true),
+    [key, row.apiKey, suppliedLiteral(draft), readEnvKey(context, row.apiKeyEnv)]);
   if (row.kind === 'search') {
     const data = await callProvider(row, key, { query: EXAMPLE_QUERY, count: 1 }, redact, signal, request);
     return { ok: true, count: extractSearch(row, data, 1, redact).length };
@@ -759,4 +912,3 @@ export async function testWebProvider(context: WebContext, scope: ConfigScope, d
   extractFetch(row, data, redact);
   return { ok: true, count: 1 };
 }
-

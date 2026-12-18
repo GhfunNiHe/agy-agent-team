@@ -1,6 +1,6 @@
 // Real stdio MCP + an isolated, no-allow-forms Edge frame. All probes are loopback only.
 import assert from "node:assert/strict";
-import { mkdir, readFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { withSettingsFixture } from "./settings-smoke-fixture.mjs";
@@ -547,6 +547,26 @@ async function runWebFixtures(f, h) {
   await set(password(webEditor), webKey);
   await openSummary(advanced);
   await fill(webEditor, "结果数组", "data.items");
+  const globalFile = join(globalDir, "web-tools.json");
+  const beforeGlobalKey = await readFile(globalFile, "utf8");
+  assert.equal((await save(webEditor, "保存", false)).scope, "global");
+  assert.equal(await readFile(globalFile, "utf8"), beforeGlobalKey, "unconfirmed global binding is not persisted");
+  await wait(() => enabled(webEditor, "保存"), "rejected global binding leaves editor available");
+  assert.equal(await value(password(webEditor)), webKey);
+  await wait(() => frame(sel => $(sel).textContent.includes("受保护的全局 Web 设置文件"), webEditor), "protected global settings guidance");
+  await btn(webEditor, "取消");
+  if (await visible(`${web} dialog[open]`)) await btn(`${web} dialog[open]`, "放弃未保存更改");
+  const trustedGlobal = JSON.parse(beforeGlobalKey);
+  trustedGlobal.search.push({ kind: "search", id: "inherited-auth", displayName: "全局合成凭据供应商",
+    endpoint: "https://settings-auth.invalid/search", method: "POST", authType: "bearer", apiKey: webKey,
+    enabled: true, resultsPath: "data.items" });
+  await writeFile(globalFile, JSON.stringify(trustedGlobal), { mode: 0o600 });
+  await set(scope, "workspace"); await loaded();
+  await set(scope, "global"); await loaded();
+  await wait(() => displays("全局合成凭据供应商"), "protected global fixture loaded");
+  await rowEdit("全局合成凭据供应商");
+  assert.equal(await value(password(webEditor)), "", "global key remains write-only");
+  await fill(webEditor, "显示名称", "全局合成凭据供应商");
   assert.equal((await save(webEditor, "保存")).scope, "global");
   await wait(() => displays("全局合成凭据供应商"), "global credential fixture saved");
   await set(scope, "workspace"); await loaded();
@@ -566,5 +586,63 @@ async function runWebFixtures(f, h) {
   await wait(() => displays("项目不继承手填密钥"), "explicit credential-free override");
   assert.equal((await cfg("web-tools.json")).search.find(provider => provider.id === "inherited-auth").apiKey, undefined);
   assert.equal((await cfg("web-tools.json", globalDir)).search.find(provider => provider.id === "inherited-auth").apiKey, webKey);
+  // Simulate a legacy project row written by an older version. The settings UI
+  // must not advertise it as missing a key, available, or eligible for fallback.
+  const workspaceFile = join(dir(), "web-tools.json");
+  const legacyProject = await cfg("web-tools.json");
+  const legacyProvider = { kind: "fetch", id: "legacy-env", displayName: "旧项目凭据绑定",
+    endpoint: "https://settings-legacy.invalid/fetch", method: "POST", authType: "bearer",
+    apiKeyEnv: "SMOKE_UNAUTHORIZED_ENV", enabled: true, contentPath: "payload.markdown" };
+  const repairId = "legacy-env-repair";
+  legacyProject.fetch.push(legacyProvider, { ...legacyProvider, id: repairId, displayName: "待修正的旧项目凭据" });
+  Object.assign(legacyProject.routes, { fetch: "legacy-env", fallback: true });
+  const legacyBytes = JSON.stringify(legacyProject);
+  await writeFile(workspaceFile, legacyBytes, { mode: 0o600 });
+  await set(scope, "global"); await loaded();
+  await set(scope, "workspace"); await loaded();
+  const legacyRow = `${web} [data-provider-id="legacy-env"]`;
+  await wait(() => displays("旧项目凭据绑定"), "legacy workspace row remains editable");
+  assert.match(await frame(sel => $(sel).textContent, legacyRow), /受保护的全局 Web 设置文件/);
+  assert.match(await frame(sel => $(sel).textContent, routes), /不会发送请求或回退/);
+  assert.equal(await readFile(workspaceFile, "utf8"), legacyBytes, "opening settings does not migrate legacy rows");
+
+  const repairRow = `${web} [data-provider-id="${repairId}"]`;
+  assert.match(await frame(sel => $(sel).textContent, repairRow), /受保护的全局 Web 设置文件/);
+  const globalBeforeRepair = await readFile(globalFile, "utf8");
+  const repairedName = "已修正的本地抓取";
+  await rowEdit("待修正的旧项目凭据");
+  await fill(webEditor, "显示名称", repairedName);
+  await fill(webEditor, "鉴权方式", "none");
+  await fill(webEditor, "API 地址", `${address}/fetch`);
+  const repairProbeStart = httpCalls.length;
+  await runTest(true);
+  assert.equal(httpCalls.slice(repairProbeStart).filter(call => call.pathname === "/fetch").length, 1);
+  assert.equal(await readFile(workspaceFile, "utf8"), legacyBytes, "testing the repaired draft does not save it");
+  assert.equal((await save(webEditor, "保存")).scope, "workspace");
+  await wait(() => displays(repairedName), "repair saved under the existing project provider ID");
+  const afterRepair = await cfg("web-tools.json");
+  assert.equal(afterRepair.fetch.filter(provider => provider.id === repairId).length, 1);
+  const repaired = afterRepair.fetch.find(provider => provider.id === repairId);
+  assert.equal(repaired.endpoint, `${address}/fetch`);
+  assert.equal(repaired.authType, "none");
+  assert.equal(repaired.apiKeyEnv, undefined);
+  assert.deepEqual(afterRepair.fetch.find(provider => provider.id === legacyProvider.id), legacyProvider);
+  assert.equal(await readFile(globalFile, "utf8"), globalBeforeRepair, "repair does not change global settings");
+  await set(scope, "global"); await loaded();
+  assert.equal(await displays(repairedName), false, "repair exists only in the project");
+  await set(scope, "workspace"); await loaded();
+  await wait(() => displays(repairedName), "repaired provider reloaded from project settings");
+  assert.equal(await frame(sel => $(sel).querySelector(".web-settings-state").dataset.ready, repairRow), "true");
+  assert.match(await frame(sel => $(sel).textContent, repairRow), /免鉴权/);
+  assert.doesNotMatch(await frame(sel => $(sel).textContent, repairRow), /待全局确认|缺少 Key/);
+
+  await rowEdit("旧项目凭据绑定");
+  assert.equal(await visible(webEditor), true);
+  await btn(webEditor, "取消");
+  await click(`${legacyRow} button[aria-label="删除 旧项目凭据绑定"]`);
+  const beforeDelete = calls.length;
+  await btn(`${web} dialog[open]`, "删除配置");
+  await finished("team_ui_web_config_delete", beforeDelete, true);
+  await wait(async () => !(await displays("旧项目凭据绑定")), "legacy workspace row can be deleted");
   await f.assertNoSecrets();
 }

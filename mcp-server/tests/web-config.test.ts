@@ -60,6 +60,337 @@ function mount(context: WebContext, request: ConfiguredJsonRequest, network = mo
   return { search: tools.find((tool) => tool.name === 'web_search')!, fetch: tools.find((tool) => tool.name === 'web_fetch')! };
 }
 
+function seedSettings(context: WebContext, document: unknown, global = false): string {
+  const file = settingsFile(context, global);
+  mkdirSync(dirname(file), { recursive: true });
+  // Deliberately non-canonical formatting: rejected writes must preserve bytes.
+  const text = `  ${JSON.stringify(document)}\n\n`;
+  writeFileSync(file, text, { mode: 0o600 });
+  return text;
+}
+function watchedEnv(values: NodeJS.ProcessEnv, watched = ENV_NAME) {
+  const count = { get: 0, has: 0, descriptor: 0 };
+  const matches = (name: PropertyKey) => typeof name === 'string' && name.toLowerCase() === watched.toLowerCase();
+  const env = new Proxy(values, {
+    get(target, name, receiver) { if (matches(name)) count.get++; return Reflect.get(target, name, receiver); },
+    has(target, name) { if (matches(name)) count.has++; return Reflect.has(target, name); },
+    getOwnPropertyDescriptor(target, name) {
+      if (matches(name)) count.descriptor++;
+      return Reflect.getOwnPropertyDescriptor(target, name);
+    },
+  });
+  return { env, count };
+}
+function expectNoEnvRead(count: ReturnType<typeof watchedEnv>['count']): void {
+  expect.soft(count).toEqual({ get: 0, has: 0, descriptor: 0 });
+}
+async function refusal(promise: Promise<unknown>): Promise<void> {
+  const error: unknown = await promise.then(() => undefined, (cause: unknown) => cause);
+  expect.soft(error).toMatchObject({ code: 'TEAM_INVALID_ARGUMENT', message: expect.stringMatching(/protected global Web settings/iu) });
+  expect.soft(String(error).includes(ENVIRONMENT) || String(error).includes(ENV_NAME) || String(error).includes(LITERAL)).toBe(false);
+}
+
+describe('Web credential authorization before use', () => {
+  it('marks a legacy workspace row without reading its ENV for summary, redaction, or an unrelated save', async () => {
+    const { env, count } = watchedEnv({ [ENV_NAME]: ENVIRONMENT });
+    const context = fixture(env);
+    const draft = provider({ authType: 'bearer', apiKeyEnv: ENV_NAME });
+    const original = seedSettings(context, { search: [draft] });
+    const listed = listWebConfig(context, 'workspace');
+    const row = listed.search.find(({ id }) => id === draft.id);
+    expect.soft(row).toMatchObject({ configOrigin: 'workspace', credential: { authorizationRequired: true, configured: false, envDetected: false } });
+    expect.soft(row?.credential.keyPreview).toBeUndefined();
+    expect.soft(JSON.stringify(listed).includes(ENVIRONMENT)).toBe(false);
+    expect.soft(createWebRedactor(context, identity)(`Bearer ${LITERAL.replace('!', '-')}`)).toBe('Bearer [redacted]');
+    expect.soft(readFileSync(settingsFile(context), 'utf8') === original).toBe(true);
+    expectNoEnvRead(count);
+    await saveWebConfig(context, 'workspace', { routes: { fallback: true } });
+    expect.soft(JSON.parse(readFileSync(settingsFile(context), 'utf8')).search[0]).toMatchObject({ id: draft.id, apiKeyEnv: ENV_NAME });
+    expectNoEnvRead(count);
+    const removed = await deleteWebProvider(context, 'workspace', 'search', draft.id);
+    expect(removed.search.some(({ id }) => id === draft.id)).toBe(false);
+    expectNoEnvRead(count);
+  });
+
+  it.each(['workspace', 'global'] as const)('rejects an unapproved %s save and probe without reads, wires, or writes', async (scope) => {
+    const { env, count } = watchedEnv({ [ENV_NAME]: ENVIRONMENT });
+    const context = fixture(env);
+    const original = seedSettings(context, { routes: { fallback: true } }, scope === 'global');
+    const draft = provider({ authType: 'bearer', apiKeyEnv: ENV_NAME });
+    const request = vi.fn<ConfiguredJsonRequest>().mockResolvedValue({ data: { matches: [RESULT] } });
+    await refusal(probe(context, scope, draft, undefined, request));
+    await refusal(saveWebConfig(context, scope, { provider: draft, routes: { search: draft.id } }));
+    expectNoEnvRead(count);
+    expect.soft(request).not.toHaveBeenCalled();
+    expect.soft(readFileSync(settingsFile(context, scope === 'global'), 'utf8') === original).toBe(true);
+  });
+
+  it.each(['reader', 'auto'])('refuses %s fetch authorization before lookup or opted-in direct fallback', async (route) => {
+    const { env, count } = watchedEnv({ [ENV_NAME]: ENVIRONMENT });
+    const context = fixture(env);
+    seedSettings(context, { fetch: [fetchProvider({ authType: 'bearer', apiKeyEnv: ENV_NAME })], routes: { fetch: route, fallback: true } });
+    const request = vi.fn<ConfiguredJsonRequest>().mockRejectedValue(new Error('fixture transport error'));
+    const network = mockNetwork();
+    const result = await mount(context, request, network).fetch.execute('id', { url: URL });
+    expect.soft(result).toMatchObject({ isError: true, details: { error: { code: 'web_fetch_authorization_required' } } });
+    expect.soft(JSON.stringify(result).includes(ENVIRONMENT) || JSON.stringify(result).includes(ENV_NAME)).toBe(false);
+    expectNoEnvRead(count);
+    expect.soft(request).not.toHaveBeenCalled();
+    expect.soft(network.lookup).not.toHaveBeenCalled();
+    expect.soft(network.request).not.toHaveBeenCalled();
+  });
+
+  it('skips blocked auto search candidates and honors an explicit denial instead of switching', async () => {
+    const { env, count } = watchedEnv({ [ENV_NAME]: ENVIRONMENT });
+    const context = fixture(env);
+    const denied = provider({ authType: 'bearer', apiKeyEnv: ENV_NAME });
+    const allowed = provider({ id: 'unauthenticated' });
+    seedSettings(context, { search: [denied, allowed], routes: { search: 'auto' } });
+    const request = vi.fn<ConfiguredJsonRequest>().mockResolvedValue({ data: { matches: [RESULT] } });
+    const { search } = mount(context, request);
+    expect.soft((await search.execute('id', { query: 'fixture' })).details.provider).toBe(allowed.id);
+    expect.soft(request.mock.calls[0]?.[1]?.headers).toEqual({});
+    expectNoEnvRead(count);
+    seedSettings(context, { search: [denied, allowed], routes: { search: denied.id } });
+    const result = await search.execute('id', { query: 'fixture' });
+    expect.soft(result).toMatchObject({ isError: true, details: { error: { code: 'web_search_authorization_required' } } });
+    expect.soft(request).toHaveBeenCalledTimes(1);
+    expectNoEnvRead(count);
+  });
+
+  it('does not inspect the discarded ENV on an unauthenticated legacy row or probe', async () => {
+    const { env, count } = watchedEnv({ [ENV_NAME]: ENVIRONMENT });
+    const context = fixture(env);
+    const draft = provider({ apiKeyEnv: ENV_NAME });
+    seedSettings(context, { search: [draft] });
+    const row = listWebConfig(context, 'workspace').search.find(({ id }) => id === draft.id);
+    expect(row?.credential).toEqual({ configured: false, envDetected: false, literalSaved: false });
+    const request = vi.fn<ConfiguredJsonRequest>().mockResolvedValue({ data: { matches: [RESULT] } });
+    await expect(probe(context, 'workspace', draft, undefined, request)).resolves.toEqual({ ok: true, count: 1 });
+    expect(request.mock.calls[0]?.[1]?.headers).toEqual({});
+    expectNoEnvRead(count);
+  });
+
+  it('matches the full destination and ENV using platform rules, not another kind or ID', async () => {
+    const { env, count } = watchedEnv({ [ENV_NAME]: ENVIRONMENT });
+    const context = fixture(env);
+    const saved = provider({ authType: 'header', authName: 'X-Fixture', apiKeyEnv: ENV_NAME });
+    seedSettings(context, { search: [saved] }, true);
+    const original = seedSettings(context, { routes: { search: 'auto' } });
+    const request = vi.fn<ConfiguredJsonRequest>().mockResolvedValue({ data: { matches: [RESULT] } });
+    const drafts = [
+      { ...saved, endpoint: 'https://search.example.test/other' },
+      { ...saved, endpoint: 'https://search.example.test:8443/find' },
+      { ...saved, endpoint: 'https://search.example.test/find?a=other' },
+      { ...saved, method: 'GET' },
+      { ...saved, authName: 'X-Changed' },
+      { ...saved, authType: 'query', authName: 'api_key' },
+      { ...saved, id: 'another-provider' },
+      fetchProvider({ ...saved, kind: 'fetch', contentPath: 'data.text' }),
+    ] as WebDraft[];
+    if (process.platform !== 'win32') drafts.push({ ...saved, apiKeyEnv: ENV_NAME.toLowerCase() });
+    for (const draft of drafts) {
+      await refusal(probe(context, 'workspace', draft, undefined, request));
+      await refusal(saveWebConfig(context, 'workspace', { provider: draft }));
+    }
+    expectNoEnvRead(count);
+    expect.soft(request).not.toHaveBeenCalled();
+    expect.soft(readFileSync(settingsFile(context), 'utf8') === original).toBe(true);
+    const approved = { ...saved, endpoint: 'https://SEARCH.example.test:443/find', authName: 'x-fixture',
+      apiKeyEnv: process.platform === 'win32' ? ENV_NAME.toLowerCase() : ENV_NAME };
+    expect((await saveWebConfig(context, 'workspace', { provider: approved })).search.find(({ id }) => id === saved.id))
+      .toMatchObject({ configOrigin: 'workspace', credential: { configured: true, envDetected: true } });
+    await expect(probe(context, 'workspace', approved, undefined, request)).resolves.toEqual({ ok: true, count: 1 });
+    expect(request.mock.calls[0]?.[1]?.headers).toEqual({ 'x-fixture': ENVIRONMENT });
+  });
+
+  it('locks the effective values of GET endpoint query parameters without rejecting unrelated template inputs', async () => {
+    const { env, count } = watchedEnv({ [ENV_NAME]: ENVIRONMENT });
+    const context = fixture(env);
+    const saved = provider({ endpoint: 'https://search.example.test/find?collection=articles&count=2', method: 'GET',
+      authType: 'header', authName: 'X-Fixture', apiKeyEnv: ENV_NAME });
+    seedSettings(context, { search: [saved] }, true);
+    const request = vi.fn<ConfiguredJsonRequest>().mockResolvedValue({ data: { matches: [RESULT] } });
+    for (const requestTemplate of ['{"collection":"elsewhere","count":"{{count}}"}', '{"q":"{{query}}"}']) {
+      await refusal(probe(context, 'workspace', { ...saved, requestTemplate }, undefined, request));
+    }
+    expectNoEnvRead(count);
+    expect(request).not.toHaveBeenCalled();
+    await expect(probe(context, 'workspace', { ...saved, requestTemplate: '{"q":"{{query}}","count":"{{count}}"}' }, undefined, request))
+      .resolves.toEqual({ ok: true, count: 1 });
+    expect(Object.fromEntries(request.mock.calls[0]![0].searchParams)).toEqual({ collection: 'articles', count: '1', q: 'Example Domain' });
+    expect(request.mock.calls[0]?.[1]?.headers).toEqual({ 'X-Fixture': ENVIRONMENT });
+  });
+
+  it('requires protected global confirmation for a binding change, removal, or recreation', async () => {
+    const context = fixture({ [ENV_NAME]: ENVIRONMENT });
+    const literal = provider({ authType: 'bearer', apiKey: LITERAL });
+    const source = { ...literal, apiKey: '', apiKeyEnv: ENV_NAME };
+    const original = seedSettings(context, { search: [literal, { ...source, id: 'global-env' }] }, true);
+    for (const provider of [
+      { ...literal, id: 'new-literal' }, { ...literal, endpoint: 'https://search.example.test/different' },
+      { ...literal, apiKey: 'fixture-replacement!919' }, { ...literal, apiKey: '', clearKey: true },
+      { ...literal, apiKey: '', authType: 'none' as const },
+      { ...source, id: 'global-env', apiKeyEnv: '' }, { ...source, id: 'global-env', apiKeyEnv: 'OTHER_SYNTH_ENV' },
+    ]) await refusal(saveWebConfig(context, 'global', { provider }));
+    await refusal(deleteWebProvider(context, 'global', 'search', literal.id));
+    await refusal(deleteWebProvider(context, 'global', 'search', 'global-env'));
+    expect.soft(readFileSync(settingsFile(context, true), 'utf8') === original).toBe(true);
+    const edited = await saveWebConfig(context, 'global', { provider: { ...literal, apiKey: '', displayName: 'Changed display only' } });
+    expect(edited.search.find(({ id }) => id === literal.id)).toMatchObject({ displayName: 'Changed display only',
+      credential: { configured: true, literalSaved: true, protectedBinding: true } });
+    const afterRevocation = seedSettings(context, { search: [] }, true);
+    await refusal(saveWebConfig(context, 'global', { provider: literal }));
+    expect(readFileSync(settingsFile(context, true), 'utf8') === afterRevocation).toBe(true);
+  });
+
+  it('rejects implicit saved-literal reuse after a same-origin path or auth change', async () => {
+    for (const scope of ['workspace', 'global'] as const) {
+      const context = fixture();
+      const approved = provider({ authType: 'bearer', apiKey: LITERAL });
+      const original = seedSettings(context, { search: [approved] }, scope === 'global');
+      const request = vi.fn<ConfiguredJsonRequest>().mockResolvedValue({ data: { matches: [RESULT] } });
+      await refusal(probe(context, 'workspace', { ...approved, apiKey: '', endpoint: 'https://search.example.test/new' }, undefined, request));
+      await refusal(probe(context, 'workspace', { ...approved, apiKey: '', authType: 'header', authName: 'X-Fixture' }, undefined, request));
+      expect.soft(request).not.toHaveBeenCalled();
+      expect.soft(readFileSync(settingsFile(context, scope === 'global'), 'utf8') === original).toBe(true);
+      await expect(probe(context, 'workspace', { ...approved, apiKey: '' }, undefined, request)).resolves.toEqual({ ok: true, count: 1 });
+      expect(request.mock.calls[0]?.[1]?.headers).toEqual({ Authorization: `Bearer ${LITERAL}` });
+    }
+  });
+
+  it('does not extend the fixed Tavily body binding to a query credential on a draft or stored row', async () => {
+    const name = 'TAVILY_API_KEY';
+    const { env, count } = watchedEnv({ [name]: ENVIRONMENT }, name);
+    const context = fixture(env);
+    const fixed = provider({ id: 'tavily', endpoint: 'https://api.tavily.com/search', authType: 'query', authName: 'api_key', apiKeyEnv: name });
+    const request = vi.fn<ConfiguredJsonRequest>().mockResolvedValue({ data: { matches: [RESULT] } });
+    for (const draft of [
+      { ...fixed, requestTemplate: '{"query":"{{query}}"}' },
+      { ...fixed, endpoint: 'https://api.tavily.com/search/legacy' },
+      { ...fixed, authName: 'API_KEY' },
+    ]) {
+      seedSettings(context, { search: [draft], routes: { search: 'tavily' } });
+      const listed = listWebConfig(context, 'workspace');
+      expect.soft(listed.search.find(({ id }) => id === 'tavily')?.credential).toMatchObject({ authorizationRequired: true, envDetected: false });
+      await refusal(probe(context, 'workspace', draft, undefined, request));
+      const result = await mount(context, request).search.execute('id', { query: 'fixture' });
+      expect.soft(result.details.error?.code).toBe('web_search_authorization_required');
+    }
+    expectNoEnvRead(count);
+    expect.soft(request).not.toHaveBeenCalled();
+    await expect(probe(context, 'workspace', fixed, undefined, request)).resolves.toEqual({ ok: true, count: 1 });
+    expect(request.mock.calls[0]?.[0].search).toBe('');
+    expect(request.mock.calls[0]?.[1]?.body).toMatchObject({ api_key: ENVIRONMENT });
+  });
+
+  it('keeps an explicit empty ENV through omitted-field edits and probes, without migrating an inferred legacy binding', async () => {
+    const name = 'BRAVE_API_KEY';
+    const { env, count } = watchedEnv({ [name]: ENVIRONMENT }, name);
+    const context = fixture(env);
+    const fixed = provider({ id: 'brave', endpoint: 'https://api.search.brave.com/res/v1/web/search', method: 'GET',
+      authType: 'header', authName: 'X-Subscription-Token' });
+    const legacy = { ...fixed, endpoint: fixed.endpoint + '/legacy' };
+    seedSettings(context, { search: [legacy] }, true);
+    await refusal(saveWebConfig(context, 'global', { provider: { ...legacy, displayName: 'Still unapproved' } }));
+    await saveWebConfig(context, 'global', { routes: { fallback: true } });
+    expect(JSON.parse(readFileSync(settingsFile(context, true), 'utf8')).search[0]).toEqual(legacy);
+    await saveWebConfig(context, 'global', { provider: { ...fixed, apiKeyEnv: '' } });
+    await saveWebConfig(context, 'global', { provider: { ...fixed, displayName: 'Still opted out' } });
+    const request = vi.fn<ConfiguredJsonRequest>();
+    for (const scope of ['global', 'workspace'] as const) {
+      await expect(probe(context, scope, fixed, undefined, request)).rejects.toThrow(/no configured credential/u);
+    }
+    expect(JSON.parse(readFileSync(settingsFile(context, true), 'utf8')).search[0].apiKeyEnv).toBe('');
+    expectNoEnvRead(count);
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it('honors out-of-band authorization revocation without restarting the mounted tools', async () => {
+    const { env, count } = watchedEnv({ [ENV_NAME]: ENVIRONMENT });
+    const context = fixture(env);
+    const remote = fetchProvider({ authType: 'bearer', apiKeyEnv: ENV_NAME });
+    seedSettings(context, { fetch: [remote] }, true);
+    const original = seedSettings(context, { fetch: [remote, fetchProvider({ id: 'anonymous' })], routes: { fetch: 'auto', fallback: true } });
+    const network = mockNetwork();
+    const request = vi.fn<ConfiguredJsonRequest>().mockResolvedValue({ data: { page: { text: 'fixture remote' } } });
+    const { fetch } = mount(context, request, network);
+    expect((await fetch.execute('id', { url: URL })).details.provider).toBe(remote.id);
+    expect(request.mock.calls[0]?.[1]?.headers).toEqual({ Authorization: `Bearer ${ENVIRONMENT}` });
+    seedSettings(context, { fetch: [] }, true);
+    Object.assign(count, { get: 0, has: 0, descriptor: 0 });
+    expect((await fetch.execute('id', { url: URL })).details.provider).toBe('anonymous');
+    expect(request.mock.calls[1]?.[1]?.headers).toEqual({});
+    expectNoEnvRead(count);
+    expect(readFileSync(settingsFile(context), 'utf8') === original).toBe(true);
+    expect(network.request).not.toHaveBeenCalled();
+  });
+
+  it.each(['lookup', 'provider failure'] as const)('stops the configured fetch if authorization is revoked during %s', async (when) => {
+    const context = fixture({ [ENV_NAME]: ENVIRONMENT });
+    const remote = fetchProvider({ authType: 'bearer', apiKeyEnv: ENV_NAME });
+    seedSettings(context, { fetch: [remote] }, true);
+    const original = seedSettings(context, { fetch: [remote], routes: { fetch: remote.id, fallback: true } });
+    const network = mockNetwork();
+    if (when === 'lookup') network.lookup.mockImplementationOnce(async () => {
+      seedSettings(context, { fetch: [] }, true);
+      return [{ address: '93.184.216.34', family: 4 }];
+    });
+    const request = vi.fn<ConfiguredJsonRequest>().mockImplementation(async () => {
+      seedSettings(context, { fetch: [] }, true);
+      throw new Error('fixture provider failure');
+    });
+    const result = await mount(context, request, network).fetch.execute('id', { url: URL });
+    expect(result).toMatchObject({ isError: true, details: { error: { code: 'web_fetch_authorization_required' } } });
+    expect(JSON.stringify(result)).not.toContain(ENVIRONMENT);
+    expect(request).toHaveBeenCalledTimes(when === 'lookup' ? 0 : 1);
+    expect(network.lookup).toHaveBeenCalledTimes(1);
+    expect(network.request).not.toHaveBeenCalled();
+    expect(readFileSync(settingsFile(context), 'utf8') === original).toBe(true);
+  });
+
+  it('allows the fixed DeepSeek model ENV name and rejects removal of saved global reuse', async () => {
+    const context = fixture({ DEEPSEEK_API_KEY: ENVIRONMENT });
+    const fixed = fetchProvider({ id: 'deepseek', endpoint: 'https://api.deepseek.com/v1/tools/fetch',
+      authType: 'bearer', reuseDeepSeekKey: true, apiKeyEnv: '' });
+    await saveModelProvider(context, 'global', { id: 'deepseek', displayName: 'Fixture model', baseUrl: 'https://api.deepseek.com/v1',
+      protocol: 'openai-completions', apiKeyEnv: 'DEEPSEEK_API_KEY' });
+    const request = vi.fn<ConfiguredJsonRequest>().mockResolvedValue({ data: { page: { text: 'fixture' } } });
+    await expect(probe(context, 'workspace', fixed, undefined, request)).resolves.toEqual({ ok: true, count: 1 });
+    expect(request.mock.calls[0]?.[1]?.headers).toEqual({ Authorization: `Bearer ${ENVIRONMENT}` });
+    await refusal(saveWebConfig(context, 'global', { provider: fixed }));
+    const original = seedSettings(context, { fetch: [fixed] }, true);
+    await refusal(deleteWebProvider(context, 'global', 'fetch', fixed.id));
+    expect(readFileSync(settingsFile(context, true), 'utf8') === original).toBe(true);
+    const saved = await saveWebConfig(context, 'global', { provider: { ...fixed, displayName: 'Same reuse binding' } });
+    expect(saved.fetch.find(({ id }) => id === 'deepseek')).toMatchObject({ displayName: 'Same reuse binding',
+      credential: { configured: true, protectedBinding: true } });
+  });
+
+  it('keeps official DeepSeek reuse separate from a model-only ENV grant', async () => {
+    const { env, count } = watchedEnv({ [ENV_NAME]: ENVIRONMENT });
+    const context = fixture(env);
+    const fixed = fetchProvider({ id: 'deepseek', endpoint: 'https://api.deepseek.com/v1/tools/fetch',
+      authType: 'bearer', reuseDeepSeekKey: true, apiKeyEnv: '' });
+    await saveModelProvider(context, 'global', { id: 'deepseek', displayName: 'Fixture model', baseUrl: 'https://api.deepseek.com/v1',
+      protocol: 'openai-completions', apiKeyEnv: ENV_NAME });
+    Object.assign(count, { get: 0, has: 0, descriptor: 0 });
+    const request = vi.fn<ConfiguredJsonRequest>().mockResolvedValue({ data: { page: { text: 'fixture' } } });
+    await refusal(probe(context, 'workspace', fixed, undefined, request));
+    await refusal(saveWebConfig(context, 'workspace', { provider: fixed }));
+    expectNoEnvRead(count);
+    expect(request).not.toHaveBeenCalled();
+    expect(createWebRedactor(context, identity)(`Model text ${ENVIRONMENT}`)).not.toContain(ENVIRONMENT);
+    await refusal(saveWebConfig(context, 'global', { provider: { ...fixed, apiKeyEnv: 'DEEPSEEK_API_KEY' } }));
+    seedSettings(context, { fetch: [{ ...fixed, apiKeyEnv: ENV_NAME }] }, true);
+    await expect(probe(context, 'workspace', fixed, undefined, request)).resolves.toEqual({ ok: true, count: 1 });
+    expect(request.mock.calls[0]?.[1]?.headers).toEqual({ Authorization: `Bearer ${ENVIRONMENT}` });
+    await refusal(probe(context, 'workspace', { ...fixed, endpoint: 'https://api.deepseek.com/v1/other' }, undefined, request));
+    await refusal(saveWebConfig(context, 'global', { provider: { ...fixed, apiKeyEnv: ENV_NAME, reuseDeepSeekKey: false } }));
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('scoped Web provider settings', () => {
   it('publishes disabled presets and never implicitly activates credentials', async () => {
     const context = fixture({ DEEPSEEK_API_KEY: ENVIRONMENT });
@@ -136,6 +467,7 @@ describe('scoped Web provider settings', () => {
     const file = settingsFile(context);
     expect(readFileSync(file, 'utf8')).toContain(LITERAL);
     if (process.platform !== 'win32') expect(statSync(file).mode & 0o777).toBe(0o600);
+    seedSettings(context, { search: [{ ...first, apiKey: '', apiKeyEnv: ENV_NAME }] }, true);
     const environmentOnly = await saveWebConfig(context, 'global', { provider: { ...first, apiKey: '', apiKeyEnv: ENV_NAME } });
     expect(environmentOnly.search.find((row) => row.id === 'custom')).toMatchObject({ configOrigin: 'global',
       credential: { configured: true, envDetected: true, literalSaved: false } });
@@ -152,6 +484,7 @@ describe('scoped Web provider settings', () => {
   it('can test an inherited literal but never copies it when saving a workspace override', async () => {
     const context = fixture();
     const draft = provider({ authType: 'bearer' });
+    seedSettings(context, { search: [{ ...draft, apiKey: LITERAL }] }, true);
     await saveWebConfig(context, 'global', { provider: { ...draft, apiKey: LITERAL } });
     const inherited = listWebConfig(context, 'workspace');
     expect(inherited.search.find((row) => row.id === 'custom')).toMatchObject({ configOrigin: 'global',
@@ -204,6 +537,47 @@ describe('scoped Web provider settings', () => {
       provider({ id: 'legacy-loopback', endpoint: 'http://localhost:8080', displayName: LITERAL, apiKey: LITERAL })] }));
     const listed = JSON.stringify(listWebConfig(context, 'workspace'));
     for (const secret of [MODEL, LITERAL]) expect(listed).not.toContain(secret);
+  });
+
+  it('rejects an authorized Web ENV value in public templates without saving or sending it', async () => {
+    const context = fixture({ [ENV_NAME]: ENVIRONMENT });
+    const clean = provider({ authType: 'bearer', apiKeyEnv: ENV_NAME, requestTemplate: '{"q":"{{query}}"}' });
+    const globalBytes = seedSettings(context, { search: [clean] }, true);
+    const request = vi.fn<ConfiguredJsonRequest>().mockResolvedValue({ data: { matches: [RESULT] } });
+    const saved = await saveWebConfig(context, 'workspace', { provider: clean });
+    expect(saved.search.find(({ id }) => id === clean.id)).toMatchObject({ configOrigin: 'workspace',
+      requestTemplate: clean.requestTemplate, credential: { configured: true, envDetected: true } });
+    await expect(probe(context, 'workspace', clean, undefined, request)).resolves.toEqual({ ok: true, count: 1 });
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request.mock.calls[0]?.[1]).toMatchObject({ headers: { Authorization: `Bearer ${ENVIRONMENT}` },
+      body: { q: 'Example Domain' } });
+    request.mockClear();
+
+    const projectBytes = readFileSync(settingsFile(context), 'utf8');
+    const contaminated = { ...clean, requestTemplate: JSON.stringify({ value: ENVIRONMENT }) };
+    const reasons = [
+      () => saveWebConfig(context, 'workspace', { provider: contaminated }),
+      () => probe(context, 'workspace', contaminated, undefined, request),
+    ];
+    for (const run of reasons) {
+      const error: unknown = await run().then(() => undefined, (cause: unknown) => cause);
+      expect(error).toMatchObject({ code: 'TEAM_INVALID_ARGUMENT', message: 'Keep credentials out of Web provider fields and templates.' });
+      expect(`${String(error)} ${JSON.stringify(error)}`).not.toContain(ENVIRONMENT);
+      expect(request).not.toHaveBeenCalled();
+      expect(readFileSync(settingsFile(context), 'utf8')).toBe(projectBytes);
+      expect(readFileSync(settingsFile(context, true), 'utf8')).toBe(globalBytes);
+    }
+
+    // Older configurations may already contain the value. Listing must mask it
+    // without silently fixing the saved template or disabling its binding.
+    const legacyBytes = seedSettings(context, { search: [contaminated] });
+    const listed = listWebConfig(context, 'workspace');
+    expect(listed.search.find(({ id }) => id === clean.id)).toMatchObject({ configOrigin: 'workspace',
+      requestTemplate: '{"value":"[redacted]"}', credential: { configured: true, envDetected: true } });
+    expect(JSON.stringify(listed)).not.toContain(ENVIRONMENT);
+    expect(readFileSync(settingsFile(context), 'utf8') === legacyBytes).toBe(true);
+    expect(readFileSync(settingsFile(context, true), 'utf8')).toBe(globalBytes);
+    expect(request).not.toHaveBeenCalled();
   });
 
   it('discards all credential settings on loopback and sends an unauthenticated fixed probe', async () => {
@@ -323,6 +697,8 @@ describe('Web provider requests with offline transports', () => {
 
   it('sends only a normalized and DNS-validated public target to remote fetch providers', async () => {
     const context = fixture({ [ENV_NAME]: ENVIRONMENT });
+    seedSettings(context, { fetch: [fetchProvider({ authType: 'bearer', apiKeyEnv: ENV_NAME,
+      requestTemplate: '{"target":"{{url}}"}' })] }, true);
     await saveWebConfig(context, 'workspace', { provider: fetchProvider({ authType: 'bearer', apiKeyEnv: ENV_NAME,
       requestTemplate: '{"target":"{{url}}"}' }), routes: { fetch: 'reader', fallback: true } });
     const network = mockNetwork();
