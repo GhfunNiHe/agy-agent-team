@@ -6,6 +6,78 @@ import type { UiTask } from "../src/ui/contract.js";
 
 export type ReviewVerdict = "approved" | "changes_requested" | "invalid";
 
+/** Server-computed availability for a manual verdict on this exact task revision. */
+export type ReviewEligibility = "not_required" | "active" | "unknown" | "manual_required";
+
+/** Unknown or malformed values fail closed: they are never treated as manual_required. */
+export function reviewEligibilityOf(value: unknown): ReviewEligibility | undefined {
+  return value === "not_required" || value === "active" || value === "unknown" || value === "manual_required"
+    ? value
+    : undefined;
+}
+
+export function reviewEligibilityLabel(eligibility: ReviewEligibility): string {
+  if (eligibility === "manual_required") return "等待人工复核";
+  if (eligibility === "active") return "自动审阅进行中";
+  if (eligibility === "unknown") return "审阅状态未知";
+  return "无需人工复核";
+}
+
+/** Active/unknown are read-only: only manual_required may render a verdict control. */
+export function reviewEligibilityHint(eligibility: ReviewEligibility): string {
+  if (eligibility === "active") {
+    return "自动审阅进行中：服务端确认存在活跃的审阅实例。当前仅可读取审阅记录，不能提交人工判词。";
+  }
+  if (eligibility === "unknown") {
+    return "审阅状态未知：服务端无法确认自动审阅已经结束。当前仅可读取审阅记录，不能提交人工判词；请等待或刷新。";
+  }
+  if (eligibility === "manual_required") {
+    return "服务端确认自动审阅已结束且该修订需要人工裁决。请核对本修订的交付、验证记录与审阅历史；人工判词仅对此修订生效。";
+  }
+  return "";
+}
+
+/** Provenance for one review-history row: the stamped channel, never a person's identity. */
+export type ReviewHistorySource = "ui" | "model" | "independent_reviewer" | "legacy_unknown";
+/** Provenance for a decided plan; independent reviewers never decide plans. */
+export type PlanDecisionSource = "ui" | "model" | "automatic_policy" | "legacy_unknown";
+
+/** Missing or unrecognized review provenance is historical, never inferred from a model alias. */
+export function reviewHistorySourceOf(value: unknown): ReviewHistorySource {
+  return value === "ui" || value === "model" || value === "independent_reviewer" || value === "legacy_unknown"
+    ? value : "legacy_unknown";
+}
+
+/** Missing or unrecognized plan provenance is historical, never inferred from who was connected. */
+export function planDecisionSourceOf(value: unknown): PlanDecisionSource {
+  return value === "ui" || value === "model" || value === "automatic_policy" || value === "legacy_unknown"
+    ? value : "legacy_unknown";
+}
+
+const provenanceLabels: Record<ReviewHistorySource | PlanDecisionSource, string> = {
+  ui: "来源：看板 UI 通道",
+  model: "来源：模型判词",
+  automatic_policy: "来源：自动审批策略",
+  independent_reviewer: "来源：独立 reviewer",
+  legacy_unknown: "来源：历史记录（来源未知）",
+};
+
+/** Provenance channel label only — never an identity or proof that a natural person acted. */
+export function reviewSourceLabel(source: unknown): string | null {
+  if (source === "ui" || source === "model" || source === "independent_reviewer" || source === "legacy_unknown") {
+    return provenanceLabels[source];
+  }
+  return null;
+}
+
+export function reviewHistorySourceLabel(value: unknown): string {
+  return provenanceLabels[reviewHistorySourceOf(value)];
+}
+
+export function planDecisionSourceLabel(value: unknown): string {
+  return provenanceLabels[planDecisionSourceOf(value)];
+}
+
 export interface ReviewHistoryEntry {
   round?: number;
   status?: string;
@@ -13,6 +85,8 @@ export interface ReviewHistoryEntry {
   model?: string;
   at?: string;
   text?: string;
+  /** Stamped channel provenance; missing historical rows are shown as legacy_unknown. */
+  source?: ReviewHistorySource;
 }
 
 export interface ReviewEvidenceTask extends Pick<UiTask, "output" | "review_status"> {
@@ -30,6 +104,9 @@ export interface ReviewEvidenceTask extends Pick<UiTask, "output" | "review_stat
   review_rework_count?: number;
   review_history?: readonly ReviewHistoryEntry[];
   accepted?: boolean;
+  review_eligibility?: ReviewEligibility;
+  review_source?: string;
+  review_hint?: string;
 }
 
 const VERDICT_PREFIX = /^\s*(APPROVED|CHANGES_REQUESTED)\b/u;
@@ -115,9 +192,13 @@ export function reviewRows(task: ReviewEvidenceTask): ReviewRow[] {
       const status = entry.status ? "状态：" + verdictLabel(entry.status) : "";
       const verdict = entry.verdict ? "判词：" + verdictLabel(entry.verdict) : "";
       const model = entry.model ? "模型：" + entry.model : "";
+      // The reader/taskEvidence normalize every row to a channel value (old rows
+      // become legacy_unknown); a raw caller that supplies no provenance keeps
+      // the historical detail shape instead of guessing an actor.
+      const source = entry.source === undefined ? "" : reviewHistorySourceLabel(entry.source);
       return {
         title: "第 " + String(round) + " 轮 · " + verdictLabel(entry.verdict ?? entry.status),
-        detail: [status, verdict, model].filter(Boolean).join(" · "),
+        detail: [status, verdict, model, source].filter(Boolean).join(" · "),
         ...(entry.text ? { text: entry.text } : {}),
       };
     });

@@ -34,7 +34,7 @@ import {
   type TeamPlanView,
   type TeamTask,
 } from "./types.js";
-import { isTaskAccepted } from "./task-completion.js";
+import { isTaskAccepted, storedReviewEligibility } from "./task-completion.js";
 
 const WINDOWS_RESERVED_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/iu;
 const WINDOWS_INVALID_SEGMENT_CHARACTERS = /[<>:"|?*\u0000-\u001f\u007f]/u;
@@ -454,12 +454,18 @@ export function toCompactTaskView(
   // v0.6.3 acceptance evidence: only a completed task can be accepted, and the
   // board never infers acceptance from output or from status alone.
   if (task.status === "completed" || task.reviewStatus !== undefined) view.accepted = isTaskAccepted(task);
-  if (task.reviewVerdict !== undefined) view.review_verdict = task.reviewVerdict;
+  const eligibility = storedReviewEligibility(task);
+  if (eligibility !== "not_required" || task.reviewManualRevision === task.revision) view.review_eligibility = eligibility;
+  if (task.reviewVerdict !== undefined) {
+    view.review_verdict = task.reviewVerdict;
+    view.review_source = task.reviewSource ?? "legacy_unknown";
+  }
   if (task.reviewOutput !== undefined) view.review_output = task.reviewOutput;
   if (task.reviewHistory !== undefined && task.reviewHistory.length > 0) {
-    view.review_history = task.reviewHistory.map(({ text, ...entry }) =>
-      options.includeReviewText === true && text !== undefined ? { ...entry, text } : entry,
-    );
+    view.review_history = task.reviewHistory.map(({ text, ...entry }) => ({
+      ...entry, source: entry.source ?? "legacy_unknown",
+      ...(options.includeReviewText === true && text !== undefined ? { text } : {}),
+    }));
   }
   if (task.verifySummary !== undefined) view.verify_summary = task.verifySummary;
   if (task.reviewAttempts !== undefined && task.reviewAttempts > 0) view.review_attempts = task.reviewAttempts;
@@ -521,6 +527,7 @@ export function toModelTaskListItem(view: CompactTaskView): TaskListModelTaskVie
   if (view.status_reason !== undefined) item.status_reason = view.status_reason;
   if (view.review_status !== undefined) item.review_status = view.review_status;
   if (view.review_verdict !== undefined) item.review_verdict = view.review_verdict;
+  if (view.review_source !== undefined) item.review_source = view.review_source;
   if (view.review_rounds !== undefined) item.review_rounds = view.review_rounds;
   if (view.max_review_rounds !== undefined) item.max_review_rounds = view.max_review_rounds;
   if (view.review_model !== undefined) item.review_model = view.review_model;
@@ -880,6 +887,7 @@ export function toPlanView(plan: TeamPlan): TeamPlanView {
     decided_at: plan.decidedAt,
     decided_by: plan.decidedBy,
     decision: plan.decision,
+    decision_source: plan.decision === null ? null : plan.decisionSource ?? "legacy_unknown",
     tasks: plan.tasks.map((task) => toPlanTaskView(task)),
   };
 }
@@ -923,6 +931,7 @@ export function toPlanReceipt(plan: TeamPlanView): TeamPlanReceipt {
     decided_at: plan.decided_at,
     decided_by: plan.decided_by,
     decision: plan.decision,
+    decision_source: plan.decision_source,
     tasks: plan.tasks.map((task) => toPlanTaskReceipt(task)),
     note: PLAN_RECEIPT_NOTE,
   };

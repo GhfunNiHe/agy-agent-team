@@ -14,6 +14,24 @@ const echo = { task_id: task.id, revision: task.revision, file_path: file,
   patch: "diff --git a/src/app.ts b/src/app.ts\n@@ -1 +1 @@\n-old\n+new" };
 const wire = (structuredContent: unknown) => ({ structuredContent });
 
+/** One complete plan-detail task. Optional fields are explicit null, never omitted. */
+const planRow = (index: number, patch: Record<string, unknown> = {}) => ({
+  key: "k" + index, subject: "Task " + index, description: "**Body " + index + "**",
+  blocked_by: [] as string[], write_scopes: [] as string[], verify_cmd: null as string | null,
+  verify_timeout_seconds: null as number | null, review_model: null as string | null,
+  max_review_rounds: null as number | null, task_id: null as string | null, ...patch,
+});
+const planWire = (revision: number, offset: number, total: number, rows: unknown[], next: number | null, extra: Record<string, unknown> = {}) =>
+  wire({ revision, offset, total, next_offset: next, draft_tasks: rows, ...extra });
+const flush = async (times = 3) => { for (let i = 0; i < times; i += 1) await setImmediate(); };
+const completePlan = (total: number, revision = 3, pageSize = 32, description?: string) =>
+  async (_name: string, args: Record<string, unknown>) => {
+    const { offset } = args.plan_detail as { offset: number };
+    const rows = Array.from({ length: Math.min(pageSize, total - offset) }, (_, i) => planRow(offset + i));
+    const next = offset + rows.length < total ? offset + rows.length : null;
+    return planWire(revision, offset, total, rows, next, offset === 0 && description !== undefined ? { description } : {});
+  };
+
 describe("task reading identity", () => {
   it("isolates files, fallbacks, revisions and session identities without changing legacy summary keys", () => {
     expect(diffCacheKey(task)).toBe("A@2");
@@ -64,6 +82,7 @@ class Control {
   className = "";
   value = "";
   hidden = false;
+  disabled = false;
   textContent = "";
   parent?: Control;
   get parentElement() { return this.parent; }
@@ -136,22 +155,26 @@ function mount() {
       options.push(opts); return { element: new Control(), reveal, destroy: destroyed };
     },
   }) as (ctx: unknown, actions: unknown) => { renderDrawer(force?: boolean): void; dispose(): void };
-  const state = { token: "token", workspaceRoot: scope.workspaceRoot, boardId: scope.boardId, sessionGeneration: 9, revision: task.revision,
+  const state = { token: "token" as string | null, workspaceRoot: scope.workspaceRoot, boardId: scope.boardId, sessionGeneration: 9, revision: task.revision,
     selectedTaskId: "A", selectedPlan: false, surface: "main", drawerOpen: true, readingExpanded: false,
     selectionVersion: 2, owner: task.owner, lists: {} as Record<string, string[] | number>,
+    reviewEligibility: undefined as string | undefined, reviewSource: undefined as string | undefined,
     sidecarBridge: { openDeepLink: vi.fn() },
-    snapshot: { nodes: [], plan: { status: "draft", revision: 3, task_count: 2, draft_tasks: [{ subject: "one" }, { subject: "two" }] } },
+    snapshot: { board_id: scope.boardId, nodes: [],
+      plan: { status: "draft", revision: 3, task_count: 2, draft_tasks: [{ subject: "one" }, { subject: "two" }] } },
     availableModelAliases: [{ alias: "model-a" }, { alias: "model-b" }],
   };
   const panel = new Control();
   const call = vi.fn<(name: string, args: Record<string, unknown>, opts: unknown) => Promise<unknown>>();
   const showToast = vi.fn();
+  const poll = vi.fn(async () => {});
   const drawer = create({ state, callServerTool: call, showToast,
-    findTask: (id: string) => state.selectedPlan ? null : { ...task, ...state.lists, id, owner: state.owner, revision: state.revision },
+    findTask: (id: string) => state.selectedPlan ? null : { ...task, ...state.lists, id, owner: state.owner, revision: state.revision,
+      review_eligibility: state.reviewEligibility, review_source: state.reviewSource },
     elements: { drawerPanel: panel, scrim: new Control(), viewMain: new Control(), drawer: new Control(),
       board: new Control(), app: new Control(), planPill: new Control() },
-  }, { setReadingExpanded(expanded: boolean) { state.readingExpanded = expanded; drawer.renderDrawer(); } });
-  return { panel, state, call, drawer, options, reveal, showToast, destroyed };
+  }, { runPoll: poll, setReadingExpanded(expanded: boolean) { state.readingExpanded = expanded; drawer.renderDrawer(); } });
+  return { panel, state, call, drawer, options, reveal, showToast, destroyed, poll };
 }
 
 describe("live task drawer", () => {
@@ -306,27 +329,6 @@ describe("live task drawer", () => {
     expect(call).toHaveBeenCalledTimes(2);
     expect(destroyed).toHaveBeenCalledTimes(2);
     expect(panel.one("h1")).not.toBe(heading);
-  });
-
-  it("retains pages on auxiliary refresh, not after a changed plan or a new session", async () => {
-    const { drawer, panel, call, state } = mount();
-    state.selectedPlan = true;
-    call.mockImplementation(async (_, args) => {
-      const { offset } = args.plan_detail as { offset: number };
-      return wire({ revision: 3, offset, total: 2, draft_tasks: [{ description: "page " + offset }] });
-    });
-    drawer.renderDrawer(); await setImmediate();
-    panel.one(".plan-intro").one("button").click(); await setImmediate();
-    const last = panel.querySelectorAll(".plan-task-description")[1]!;
-    Object.assign(state, { avatarRevision: 8, statusKind: "error", availableModelAliases: [] });
-    drawer.renderDrawer(true); await setImmediate();
-    expect(panel.querySelectorAll(".plan-task-description")[1]).toBe(last);
-    expect(call).toHaveBeenCalledTimes(2);
-    state.snapshot.plan.draft_tasks[0]!.subject = "changed"; drawer.renderDrawer(); await setImmediate();
-    expect(panel.text).toContain("changed");
-    expect(panel.text).not.toContain("page 1");
-    state.sessionGeneration++; drawer.renderDrawer(); await setImmediate();
-    expect(call.mock.calls.map(([, a]) => a.plan_detail)).toEqual([0, 1, 0, 0].map(offset => ({ revision: 3, offset })));
   });
 
   it.each(["success", "rejection"])("disposes both readers once and ignores a late file %s", async outcome => {
@@ -579,111 +581,771 @@ describe("live task drawer", () => {
     },
   );
 
-  it.each([0, 32, 33, 256, 257])("keeps descriptions reachable with %i plan tasks", async total => {
+  it.each([1, 32, 33, 256, 257])("auto-loads every complete plan page in order for %i tasks and only then enables approval", async total => {
     const { drawer, panel, call, state } = mount();
     state.selectedPlan = true;
-    Object.assign(state.snapshot.plan, { task_count: total, draft_truncated: total > 256,
-      draft_tasks: Array.from({ length: Math.min(total, 256) }, (_, i) => ({ subject: `Preview ${i}` })) });
-    call.mockImplementation(async (_, args) => {
-      const { offset } = args.plan_detail as { offset: number };
-      return wire({ revision: 3, total, offset, draft_tasks: Array.from({ length: Math.min(32, total - offset) },
-        (_, i) => ({ description: `**Body ${offset + i}**` })) });
-    });
-    drawer.renderDrawer(); await setImmediate();
-    const buttons = () => panel.querySelectorAll("button").filter(b => b.text.includes("读取"));
-    for (let offset = 32; offset < total; offset += 32) {
-      expect(buttons()).toHaveLength(1);
-      buttons()[0]!.click(); await setImmediate();
-    }
-    expect(buttons()).toHaveLength(0);
+    Object.assign(state.snapshot.plan, { revision: 3, task_count: total, draft_truncated: total > 256 });
+    call.mockImplementation(completePlan(total));
+    drawer.renderDrawer(); await flush();
     expect(call.mock.calls.map(([, args]) => args.plan_detail)).toEqual(
       Array.from({ length: Math.ceil(total / 32) }, (_, i) => ({ revision: 3, offset: 32 * i })));
-    expect(panel.querySelectorAll("li")).toHaveLength(Math.min(total, 256));
+    expect(call.mock.calls.every(([name]) => name === "team_ui_get_snapshot")).toBe(true);
+    expect(panel.querySelectorAll("li")).toHaveLength(total);
     expect(panel.querySelectorAll(".plan-task-description").map(node => node.one("strong").text))
       .toEqual(Array.from({ length: total }, (_, i) => `Body ${i}`));
-    expect(panel.text).toContain("请返回 Lead");
-    if (total > 256) {
-      expect(panel.text).toContain("第 257 项说明");
-      expect(panel.text).toContain("预览已省略");
-    }
+    expect(panel.one(".plan-approve").disabled).toBe(false);
+    expect(panel.one(".plan-reject").disabled).toBe(false);
+    expect(panel.one(".plan-load-status").text).toContain(`${total} / ${total}`);
+    expect(panel.text).not.toContain("请返回 Lead");
   });
 
-  it("uses the actual page length when a byte-limited page straddles the preview cap", async () => {
+  it("serializes plan pages and keeps approval disabled until all fields of all tasks are visible", async () => {
+    const { drawer, panel, call, state } = mount();
+    state.selectedPlan = true;
+    Object.assign(state.snapshot.plan, { revision: 3, task_count: 3 });
+    const gates: Array<(value: unknown) => void> = [];
+    call.mockImplementation(() => new Promise<unknown>(resolve => { gates.push(resolve); }));
+    drawer.renderDrawer();
+    expect(call).toHaveBeenCalledTimes(1);
+    expect(call.mock.calls[0]![1]).toEqual({ view_token: "token", plan_detail: { revision: 3, offset: 0 } });
+    expect(panel.one(".plan-approve").disabled).toBe(true);
+    expect(panel.one(".plan-reject").disabled).toBe(false);
+    expect(panel.one(".plan-draft-tasks").hidden).toBe(true);
+    panel.one(".plan-approve").click();
+    expect(call).toHaveBeenCalledTimes(1);
+    expect(panel.one(".plan-load-status").text).toContain("0 / 3");
+    gates[0]!(planWire(3, 0, 3, [planRow(0)], 1));
+    await flush();
+    expect(call).toHaveBeenCalledTimes(2);
+    expect(call.mock.calls[1]![1]).toEqual({ view_token: "token", plan_detail: { revision: 3, offset: 1 } });
+    expect(panel.one(".plan-approve").disabled).toBe(true);
+    expect(panel.one(".plan-reject").disabled).toBe(false);
+    expect(panel.one(".plan-load-status").text).toContain("1 / 3");
+    expect(panel.querySelectorAll("li")).toHaveLength(1);
+    gates[1]!(planWire(3, 1, 3, [planRow(1)], 2));
+    await flush();
+    expect(call).toHaveBeenCalledTimes(3);
+    expect(panel.one(".plan-approve").disabled).toBe(true);
+    expect(panel.one(".plan-reject").disabled).toBe(false);
+    gates[2]!(planWire(3, 2, 3, [planRow(2)], null));
+    await flush();
+    expect(call).toHaveBeenCalledTimes(3);
+    expect(panel.one(".plan-approve").disabled).toBe(false);
+    expect(panel.querySelectorAll("li")).toHaveLength(3);
+  });
+
+  it("shows complete task details (explicit nulls, dependency, scopes, verification, review settings) instead of the preview", async () => {
+    const { drawer, panel, call, state } = mount();
+    state.selectedPlan = true;
+    Object.assign(state.snapshot.plan, { revision: 3, task_count: 2,
+      draft_tasks: [{ subject: "preview must not be read as detail", write_scopes: ["preview"] }] });
+    call.mockResolvedValueOnce(planWire(3, 0, 2, [
+      planRow(0, { key: "setup", subject: "Scaffold", description: "**prepare** the workspace",
+        blocked_by: ["root"], write_scopes: ["src/ui", "mcp-server/ui"], verify_cmd: "node --test", verify_timeout_seconds: 45,
+        review_model: "a6api/reviewer", max_review_rounds: 2, task_id: "old-task" }),
+      planRow(1, { key: "wire", subject: "Wire", description: "" }),
+    ], null));
+    drawer.renderDrawer(); await flush();
+    const text = panel.text;
+    for (const expected of ["setup · Scaffold", "prepare", "root", "src/ui", "mcp-server/ui", "node --test", "45 秒",
+      "a6api/reviewer", "最多 2 轮", "old-task", "依赖：无", "未声明写域。", "验证：未设置验证命令",
+      "模型：未设置（不自动审阅）", "审阅轮数：默认", "暂无说明。"]) {
+      expect(text).toContain(expected);
+    }
+    expect(text).not.toContain("preview must not be read as detail");
+    expect(panel.one(".plan-approve").disabled).toBe(false);
+  });
+
+  it.each([
+    ["key", { key: undefined }],
+    ["subject", { subject: undefined }],
+    ["description", { description: undefined }],
+    ["blocked_by", { blocked_by: undefined }],
+    ["write_scopes", { write_scopes: null }],
+    ["verify_cmd", { verify_cmd: undefined }],
+    ["verify_timeout_seconds", { verify_timeout_seconds: undefined }],
+    ["review_model", { review_model: 7 }],
+    ["max_review_rounds", { max_review_rounds: -1 }],
+    ["task_id", { task_id: undefined }],
+  ] as const)("blocks approval on a field gap (%s) even when the page carries every remaining task", async (field, patch) => {
+    const { drawer, panel, call, state } = mount();
+    state.selectedPlan = true;
+    Object.assign(state.snapshot.plan, { revision: 3, task_count: 2 });
+    call.mockResolvedValueOnce(planWire(3, 0, 2, [planRow(0), planRow(1, patch)], null));
+    drawer.renderDrawer(); await flush();
+    expect(panel.one(".plan-approve").disabled).toBe(true);
+    expect(panel.one(".plan-reject").disabled).toBe(false);
+    expect(panel.text).toContain("字段缺失");
+    expect(panel.one(".plan-load-status").text).toContain(field);
+    expect(panel.one(".plan-load-status").text).toContain("重新加载完整草案");
+    call.mockImplementation(completePlan(2));
+    panel.one(".plan-reload").click(); await flush();
+    expect(panel.one(".plan-approve").disabled).toBe(false);
+    expect(panel.querySelectorAll("li")).toHaveLength(2);
+  });
+
+  it.each([
+    ["offset discontinuity", planWire(3, 1, 2, [planRow(0)], 1)],
+    ["total mismatch", planWire(3, 0, 3, [planRow(0)], 1)],
+    ["missing revision", wire({ offset: 0, total: 2, draft_tasks: [planRow(0)], next_offset: 1 })],
+    ["next_offset gap", planWire(3, 0, 2, [planRow(0)], 2)],
+    ["next_offset stall", planWire(3, 0, 2, [planRow(0)], 0)],
+    ["premature stop", planWire(3, 0, 2, [planRow(0)], null)],
+    ["cursor at the end instead of null", planWire(3, 0, 2, [planRow(0), planRow(1)], 2)],
+    ["missing next_offset", wire({ revision: 3, offset: 0, total: 2, draft_tasks: [planRow(0)] })],
+    ["empty page", planWire(3, 0, 2, [], null)],
+    ["missing tasks array", wire({ revision: 3, offset: 0, total: 2, next_offset: 1 })],
+  ] as const)("keeps approval disabled and asks for a reload on %s", async (_label, badPage) => {
+    const { drawer, panel, call, state } = mount();
+    state.selectedPlan = true;
+    Object.assign(state.snapshot.plan, { revision: 3, task_count: 2 });
+    call.mockResolvedValueOnce(badPage);
+    drawer.renderDrawer(); await flush();
+    expect(call).toHaveBeenCalledTimes(1);
+    expect(panel.one(".plan-approve").disabled).toBe(true);
+    expect(panel.one(".plan-reject").disabled).toBe(false);
+    expect(panel.one(".plan-reload").disabled).toBe(false);
+    expect(panel.one(".plan-load-status").text).toContain("重新加载完整草案");
+    expect(panel.one(".plan-load-status").text).toContain("已禁止批准");
+  });
+
+  it.each([
+    ["revision mismatch", planWire(4, 0, 2, [planRow(0)], 1)],
+    ...["TEAM_PLAN_STALE_REVISION", "TEAM_PLAN_ALREADY_DECIDED", "TEAM_PLAN_NOT_FOUND", "TEAM_UI_VIEW_EXPIRED"].map(code =>
+      [code, { isError: true, structuredContent: { error: { code } } }] as const),
+  ] as const)("blocks both decisions when detail loading reports %s", async (_label, stalePage) => {
+    const { drawer, panel, call, state } = mount();
+    state.selectedPlan = true;
+    call.mockResolvedValueOnce(stalePage);
+    drawer.renderDrawer(); await flush();
+    expect(panel.one(".plan-approve").disabled).toBe(true);
+    expect(panel.one(".plan-reject").disabled).toBe(true);
+    expect(panel.one(".plan-reload").disabled).toBe(false);
+    expect(panel.one(".plan-load-status").text).toContain("重新加载完整草案");
+    expect(panel.one(".plan-load-status").text).toContain("已停止加载并禁止批准");
+    panel.one(".plan-approve").click();
+    panel.one(".plan-reject").click();
+    expect(call).toHaveBeenCalledTimes(1);
+  });
+
+  it("disables approval on a failed page request, then reloads the whole draft from offset 0", async () => {
+    const { drawer, panel, call, state } = mount();
+    state.selectedPlan = true;
+    Object.assign(state.snapshot.plan, { revision: 3, task_count: 2 });
+    call.mockRejectedValueOnce(new Error("offline"));
+    drawer.renderDrawer(); await flush();
+    expect(panel.one(".plan-approve").disabled).toBe(true);
+    expect(panel.one(".plan-reject").disabled).toBe(false);
+    expect(panel.one(".plan-load-status").text).toContain("无法读取第 1 项起的页面");
+    expect(panel.one(".plan-load-status").text).toContain("重新加载完整草案");
+    call.mockImplementation(completePlan(2));
+    panel.one(".plan-reload").click(); await flush();
+    expect(call.mock.calls.map(([, args]) => args.plan_detail)).toEqual([
+      { revision: 3, offset: 0 }, { revision: 3, offset: 0 }]);
+    expect(panel.one(".plan-approve").disabled).toBe(false);
+    expect(panel.querySelectorAll("li")).toHaveLength(2);
+  });
+
+  it("can reject without rendered tasks after the detail service reports a page limit", async () => {
+    const { drawer, panel, call, state, poll } = mount();
+    state.selectedPlan = true;
+    call.mockResolvedValueOnce({ isError: true, structuredContent: { error: { code: "TEAM_PLAN_LIMIT_EXCEEDED" } } });
+    call.mockResolvedValueOnce(wire({ status: "rejected", revision: 4, decision: "reject", decision_source: "ui", task_count: 2 }));
+    drawer.renderDrawer(); await flush();
+    expect(panel.one(".plan-load-status").text).toContain("草案失败");
+    expect(panel.one(".plan-draft-tasks").hidden).toBe(true);
+    expect(panel.one(".plan-approve").disabled).toBe(true);
+    expect(panel.one(".plan-reject").disabled).toBe(false);
+    panel.one(".plan-approve").click();
+    expect(call).toHaveBeenCalledTimes(1);
+    panel.one(".plan-reject").click(); await flush();
+    expect(call.mock.calls[1]?.slice(0, 2)).toEqual(["team_ui_plan_decide", { view_token: "token", expected_revision: 3, decision: "reject" }]);
+    expect(panel.one(".plan-decision-note").text).toContain("计划已驳回");
+    expect(poll).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops loading and disables approval when the snapshot revision drifts between pages", async () => {
+    const { drawer, panel, call, state } = mount();
+    state.selectedPlan = true;
+    Object.assign(state.snapshot.plan, { revision: 3, task_count: 2 });
+    let finish!: (value: unknown) => void;
+    call.mockImplementationOnce(() => Promise.resolve(planWire(3, 0, 2, [planRow(0)], 1)));
+    call.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    drawer.renderDrawer(); await flush();
+    expect(panel.one(".plan-approve").disabled).toBe(true);
+    state.snapshot.plan.revision = 4;
+    finish(planWire(3, 1, 2, [planRow(1)], null));
+    await flush();
+    expect(panel.one(".plan-approve").disabled).toBe(true);
+    expect(panel.one(".plan-reject").disabled).toBe(true);
+    panel.one(".plan-approve").click();
+    panel.one(".plan-reject").click();
+    expect(call).toHaveBeenCalledTimes(2);
+    expect(panel.one(".plan-load-status").text).toContain("计划已变化");
+    expect(panel.one(".plan-load-status").text).toContain("重新加载完整草案");
+    call.mockImplementation(completePlan(2, 4));
+    drawer.renderDrawer(); await flush();
+    expect(panel.one(".plan-approve").disabled).toBe(false);
+    expect(call.mock.calls.at(-1)![1]).toEqual({ view_token: "token", plan_detail: { revision: 4, offset: 0 } });
+    expect(panel.querySelectorAll("li")).toHaveLength(2);
+  });
+
+  it.each(["success", "failure"] as const)("ignores a delayed plan page (%s) after the revision changed", async outcome => {
+    const { drawer, panel, call, state } = mount();
+    state.selectedPlan = true;
+    Object.assign(state.snapshot.plan, { revision: 3, task_count: 2 });
+    let finish!: () => void;
+    call.mockImplementationOnce(() => Promise.resolve(planWire(3, 0, 2, [planRow(0, { description: "**old first**" })], 1)));
+    call.mockImplementationOnce(() => new Promise((resolve, reject) => {
+      finish = () => outcome === "success"
+        ? resolve(planWire(3, 1, 2, [planRow(1, { description: "**stale**" })], null)) : reject(Error("late"));
+    }));
+    drawer.renderDrawer(); await flush();
+    expect(call).toHaveBeenCalledTimes(2);
+    expect(call.mock.calls[1]![1]).toEqual({ view_token: "token", plan_detail: { revision: 3, offset: 1 } });
+    Object.assign(state.snapshot.plan, { revision: 4, task_count: 1 });
+    call.mockResolvedValueOnce(planWire(4, 0, 1, [planRow(0, { description: "**fresh**" })], null));
+    drawer.renderDrawer(); await flush();
+    finish(); await flush();
+    expect(panel.text).toContain("fresh");
+    expect(panel.text).not.toContain("stale");
+    expect(panel.text).not.toContain("old first");
+    expect(panel.one(".plan-approve").disabled).toBe(false);
+    expect(call).toHaveBeenCalledTimes(3);
+  });
+
+  it("retains loaded detail pages on auxiliary refresh, but reloads after a changed plan or a new session", async () => {
+    const { drawer, panel, call, state } = mount();
+    state.selectedPlan = true;
+    call.mockImplementation(completePlan(2));
+    drawer.renderDrawer(); await flush();
+    const last = panel.querySelectorAll(".plan-task-description")[1]!;
+    expect(call).toHaveBeenCalledTimes(1);
+    Object.assign(state, { avatarRevision: 8, statusKind: "error", availableModelAliases: [] });
+    drawer.renderDrawer(true); await flush();
+    expect(panel.querySelectorAll(".plan-task-description")[1]).toBe(last);
+    expect(call).toHaveBeenCalledTimes(1);
+    expect(panel.one(".plan-approve").disabled).toBe(false);
+    state.snapshot.plan.draft_tasks[0]!.subject = "changed"; drawer.renderDrawer(); await flush();
+    expect(panel.querySelectorAll(".plan-task-description")[1]).not.toBe(last);
+    expect(call).toHaveBeenCalledTimes(2);
+    state.sessionGeneration++; drawer.renderDrawer(); await flush();
+    expect(call.mock.calls.map(([, a]) => a.plan_detail)).toEqual([0, 0, 0].map(offset => ({ revision: 3, offset })));
+  });
+
+  it("reads the detail page rather than trusting an inline preview, and keeps the plan description", async () => {
+    const { drawer, panel, call, state } = mount();
+    state.selectedPlan = true;
+    Object.assign(state.snapshot.plan, { task_count: 1, description: "snapshot description",
+      draft_tasks: [{ subject: "preview", description: "snapshot body", write_scopes: [] }] });
+    call.mockResolvedValueOnce(planWire(3, 0, 1, [planRow(0, { description: "**detail body**" })], null));
+    drawer.renderDrawer(); await flush();
+    expect(call).toHaveBeenCalledTimes(1);
+    expect(call.mock.calls[0]![1]).toEqual({ view_token: "token", plan_detail: { revision: 3, offset: 0 } });
+    expect(panel.text).toContain("detail body");
+    expect(panel.text).not.toContain("snapshot body");
+    expect(panel.text).toContain("snapshot description");
+    expect(panel.one(".plan-approve").disabled).toBe(false);
+  });
+
+  it("handles a byte-limited first page and still loads the remaining pages in order", async () => {
     const { drawer, panel, call, state } = mount();
     state.selectedPlan = true;
     Object.assign(state.snapshot.plan, { task_count: 257, draft_truncated: true,
       draft_tasks: Array.from({ length: 256 }, (_, i) => ({ subject: `Preview ${i}` })) });
     call.mockImplementation(async (_, args) => {
       const { offset } = args.plan_detail as { offset: number };
-      return wire({ revision: 3, total: 257, offset, draft_tasks: Array.from({ length: offset === 0 ? 8 : Math.min(32, 257 - offset) },
-        (_, i) => ({ description: offset + i === 256 ? "**Last**" : "" })) });
+      const count = offset === 0 ? 8 : Math.min(32, 257 - offset);
+      const rows = Array.from({ length: count }, (_, i) => planRow(offset + i, {
+        description: offset + i === 256 ? "**Last**" : "",
+      }));
+      return planWire(3, offset, 257, rows, offset + count < 257 ? offset + count : null);
     });
-    drawer.renderDrawer(); await setImmediate();
-    for (const offset of [8, 40, 72, 104, 136, 168, 200, 232]) {
-      panel.one(".plan-intro").one("button").click(); await setImmediate();
-      expect(call.mock.calls.at(-1)![1].plan_detail).toEqual({ revision: 3, offset });
-    }
+    drawer.renderDrawer(); await flush();
+    expect(call.mock.calls.map(([, args]) => args.plan_detail)).toEqual(
+      [0, 8, 40, 72, 104, 136, 168, 200, 232].map(offset => ({ revision: 3, offset })));
+    expect(panel.querySelectorAll("li")).toHaveLength(257);
     expect(panel.querySelectorAll(".plan-task-description")).toHaveLength(1);
     expect(panel.one(".plan-task-description").one("strong").text).toBe("Last");
-    expect(panel.querySelectorAll("button").some(b => b.text.includes("读取"))).toBe(false);
-    expect(call).toHaveBeenCalledTimes(9);
+    expect(panel.one(".plan-approve").disabled).toBe(false);
+    expect(panel.text).toContain("257 / 257");
   });
 
-  it("does not fetch an empty preview or a fully supplied empty description", async () => {
+  it("does not enable approval for a plan with zero tasks", async () => {
     const { drawer, panel, call, state } = mount();
     state.selectedPlan = true;
-    for (const draft_tasks of [undefined, [], [{ subject: "present", description: "" }]]) {
-      Object.assign(state.snapshot.plan, { task_count: 1, draft_tasks });
-      drawer.renderDrawer(); await setImmediate();
-      expect(panel.text).toContain("请返回 Lead");
-      expect(panel.querySelector(".plan-task-description")).toBeUndefined();
-    }
+    Object.assign(state.snapshot.plan, { task_count: 0, draft_tasks: [] });
+    drawer.renderDrawer(); await flush();
     expect(call).not.toHaveBeenCalled();
+    expect(panel.one(".plan-approve").disabled).toBe(true);
+    expect(panel.one(".plan-reject").disabled).toBe(false);
+    expect(panel.one(".plan-load-status").text).toContain("计划未声明任何任务");
   });
 
-  it.each(["success", "failure"])("rejects a delayed overflow %s after a revision change", async outcome => {
+  it("pages draft Markdown in order, never into a later revision", async () => {
     const { drawer, panel, call, state } = mount();
     state.selectedPlan = true;
-    Object.assign(state.snapshot.plan, { task_count: 257, draft_truncated: true, description: "legacy",
-      draft_tasks: Array.from({ length: 256 }, (_, i) => ({ subject: `Preview ${i}`, description: "inline" })) });
-    let finish!: () => void;
-    call.mockImplementationOnce(() => new Promise((resolve, reject) => {
-      finish = () => outcome === "success"
-        ? resolve(wire({ revision: 3, total: 257, offset: 256, draft_tasks: [{ description: "stale" }] }))
-        : reject(Error("late"));
-    }));
-    drawer.renderDrawer(); await setImmediate();
-    expect(call).not.toHaveBeenCalled();
-    const more = panel.querySelectorAll("button").find(b => b.text.includes("读取"));
-    expect(more).toBeDefined();
-    more!.click();
-    expect(call.mock.calls[0]![1]).toEqual({ view_token: "token", plan_detail: { revision: 3, offset: 256 } });
-    Object.assign(state.snapshot.plan, { revision: 4, task_count: 1, draft_truncated: false,
-      draft_tasks: [{ subject: "replacement", description: "fresh" }] });
-    drawer.renderDrawer(); finish(); await setImmediate();
-    expect(panel.text).toContain("fresh");
-    expect(panel.text).not.toMatch(/stale|无法读取|重试|inline/u);
-    expect(call).toHaveBeenCalledTimes(1);
-  });
-
-  it("pages draft Markdown in order, not into a later revision", async () => {
-    const { drawer, panel, call, state } = mount();
-    state.selectedPlan = true;
-    call.mockResolvedValueOnce(wire({ revision: 3, offset: 0, total: 2, description: "## 计划", draft_tasks: [{ description: "**首项**" }] }));
-    drawer.renderDrawer(); await setImmediate();
+    call.mockResolvedValueOnce(planWire(3, 0, 2, [planRow(0, { description: "**首项**" })], 1, { description: "## 计划" }));
+    let finish!: (value: unknown) => void;
+    call.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    drawer.renderDrawer(); await flush();
     expect(panel.one(".plan-description").one("h2").text).toBe("计划");
     expect(panel.one(".plan-task-description").one("strong").text).toBe("首项");
-    let finish!: () => void;
-    call.mockImplementationOnce(() => new Promise(resolve => {
-      finish = () => resolve(wire({ revision: 3, offset: 1, total: 2, draft_tasks: [{ description: "旧内容" }] }));
-    }));
-    panel.one(".plan-intro").one("button").click();
+    expect(panel.one(".plan-approve").disabled).toBe(true);
+    expect(call).toHaveBeenCalledTimes(2);
     expect(call.mock.calls[1]![1]).toEqual({ view_token: "token", plan_detail: { revision: 3, offset: 1 } });
     state.snapshot.plan.revision++;
-    call.mockResolvedValueOnce(wire({ revision: 4, offset: 0, total: 2, draft_tasks: [{ description: "一" }, { description: "二" }] }));
-    drawer.renderDrawer(); await setImmediate();
-    finish(); await setImmediate();
+    call.mockResolvedValueOnce(planWire(4, 0, 2, [
+      planRow(0, { description: "一" }), planRow(1, { description: "二" })], null));
+    drawer.renderDrawer(); await flush();
+    expect(panel.querySelectorAll(".plan-task-description").map(item => item.text)).toEqual(["一", "二"]);
+    finish(planWire(3, 1, 2, [planRow(1, { description: "旧内容" })], null)); await flush();
     expect(panel.querySelectorAll(".plan-task-description").map(item => item.text)).toEqual(["一", "二"]);
     expect(panel.text).not.toContain("旧内容");
+    expect(panel.one(".plan-approve").disabled).toBe(false);
+  });
+
+  it.each(["approve", "reject"] as const)("submits %s with the exact expected revision on a fully visible draft and disables while pending", async decision => {
+    const { drawer, panel, call, state, poll } = mount();
+    state.selectedPlan = true;
+    Object.assign(state.snapshot.plan, { revision: 3, task_count: 2 });
+    call.mockImplementation(completePlan(2));
+    drawer.renderDrawer(); await flush();
+    expect(call).toHaveBeenCalledTimes(1);
+    let finish!: (value: unknown) => void;
+    call.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const button = panel.one(decision === "approve" ? ".plan-approve" : ".plan-reject");
+    expect(button.disabled).toBe(false);
+    button.click();
+    expect(call.mock.calls.at(-1)![0]).toBe("team_ui_plan_decide");
+    expect(call.mock.calls.at(-1)![1]).toEqual({ view_token: "token", expected_revision: 3, decision });
+    expect(panel.one(".plan-approve").disabled).toBe(true);
+    expect(panel.one(".plan-reject").disabled).toBe(true);
+    button.click();
+    panel.one(decision === "approve" ? ".plan-reject" : ".plan-approve").click();
+    expect(call.mock.calls.filter(([name]) => name === "team_ui_plan_decide")).toHaveLength(1);
+    expect(poll).not.toHaveBeenCalled();
+    finish(wire({ status: decision === "approve" ? "approved" : "rejected", revision: 4,
+      decision, decision_source: "ui", task_count: 2 }));
+    await flush();
+    expect(panel.one(".plan-approve").disabled).toBe(true);
+    expect(panel.one(".plan-reject").disabled).toBe(true);
+    expect(panel.one(".plan-decision-note").text).toContain(decision === "approve" ? "计划已批准" : "计划已驳回");
+    expect(poll).toHaveBeenCalledTimes(1);
+    button.click();
+    expect(call.mock.calls.filter(([name]) => name === "team_ui_plan_decide")).toHaveLength(1);
+    state.snapshot.plan.draft_tasks[0]!.subject = "Repaint still exposes the decided revision";
+    drawer.renderDrawer();
+    expect(panel.one(".plan-approve").disabled).toBe(true);
+    expect(panel.one(".plan-reject").disabled).toBe(true);
+    expect(panel.one(".plan-load-status").text).toContain("等待看板刷新");
+    panel.one(".plan-approve").click(); panel.one(".plan-reject").click(); panel.one(".plan-reload").click();
+    expect(call).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["drawer reopen", "same-revision preview replacement"] as const)(
+    "keeps both decisions locked through a %s while the request is pending", async remount => {
+      const { drawer, panel, call, state, poll, showToast } = mount();
+      state.selectedPlan = true;
+      call.mockImplementation(completePlan(2));
+      drawer.renderDrawer(); await flush();
+      const original = panel.one(".plan-approve");
+      let finishDecision!: (value: unknown) => void;
+      call.mockImplementationOnce(() => new Promise(resolve => { finishDecision = resolve; }));
+      original.click();
+      expect(call).toHaveBeenCalledTimes(2);
+      if (remount === "drawer reopen") {
+        state.drawerOpen = false; drawer.renderDrawer();
+        state.drawerOpen = true;
+      } else state.snapshot.plan.draft_tasks[0]!.subject = "Same revision, new preview";
+      drawer.renderDrawer(); await flush();
+      const approve = panel.one(".plan-approve"), reject = panel.one(".plan-reject"), reload = panel.one(".plan-reload");
+      expect(approve).not.toBe(original);
+      expect(panel.querySelectorAll("li")).toHaveLength(2);
+      expect(panel.one(".plan-load-status").text).toContain("完整草案已加载");
+      expect(approve.disabled).toBe(true);
+      expect(reject.disabled).toBe(true);
+      expect(reload.disabled).toBe(true);
+      approve.click(); reject.click(); reload.click();
+      expect(call).toHaveBeenCalledTimes(3);
+      expect(call.mock.calls.filter(([name]) => name === "team_ui_plan_decide")).toHaveLength(1);
+      const confirmed = remount === "drawer reopen";
+      finishDecision(confirmed ? wire({ status: "approved", revision: 4, decision: "approve", decision_source: "ui", task_count: 2 })
+        : { isError: true, structuredContent: { error: { code: "TEAM_UNAVAILABLE" } } });
+      await flush();
+      expect(poll).not.toHaveBeenCalled();
+      expect(showToast).not.toHaveBeenCalled();
+      expect(panel.text).not.toContain("计划已批准");
+      expect(panel.querySelectorAll("li")).toHaveLength(2);
+      expect(approve.disabled).toBe(true);
+      expect(reject.disabled).toBe(true);
+      expect(reload.disabled).toBe(confirmed);
+      approve.click(); reject.click();
+      expect(call).toHaveBeenCalledTimes(3);
+      if (confirmed) {
+        expect(panel.one(".plan-load-status").text).toContain("等待看板刷新");
+        reload.click();
+        expect(call).toHaveBeenCalledTimes(3);
+        return;
+      }
+      reload.click();
+      expect(reject.disabled).toBe(true);
+      await flush();
+      expect(call.mock.calls.at(-1)![1]).toEqual({ view_token: "token", plan_detail: { revision: 3, offset: 0 } });
+      expect(approve.disabled).toBe(false);
+      expect(reject.disabled).toBe(false);
+    },
+  );
+
+  it.each(["success", "error"] as const)("can reject during loading and ignores a late detail %s after the decision receipt", async pageOutcome => {
+    const { drawer, panel, call, state, poll, showToast } = mount();
+    state.selectedPlan = true;
+    let finishPage!: () => void;
+    let finishDecision!: (value: unknown) => void;
+    call.mockImplementationOnce(() => new Promise((resolve, reject) => {
+      finishPage = () => pageOutcome === "success"
+        ? resolve(planWire(3, 0, 2, [planRow(0), planRow(1)], null)) : reject(Error("late"));
+    }));
+    call.mockImplementationOnce(() => new Promise(resolve => { finishDecision = resolve; }));
+    drawer.renderDrawer();
+    const approve = panel.one(".plan-approve"), reject = panel.one(".plan-reject"), reload = panel.one(".plan-reload");
+    expect(approve.disabled).toBe(true);
+    expect(reject.disabled).toBe(false);
+    reject.click();
+    expect(call.mock.calls[1]?.slice(0, 2)).toEqual(["team_ui_plan_decide", { view_token: "token", expected_revision: 3, decision: "reject" }]);
+    expect(approve.disabled).toBe(true);
+    expect(reject.disabled).toBe(true);
+    expect(reload.disabled).toBe(true);
+    approve.click(); reject.click(); reload.click();
+    expect(call).toHaveBeenCalledTimes(2);
+    finishDecision(wire({ status: "rejected", revision: 4, decision: "reject", decision_source: "ui", task_count: 2 }));
+    await flush();
+    finishPage(); await flush();
+    expect(panel.one(".plan-decision-note").text).toContain("计划已驳回");
+    expect(panel.one(".plan-load-status").text).toContain("等待看板刷新");
+    expect(panel.querySelectorAll("li")).toHaveLength(0);
+    expect(showToast).toHaveBeenCalledExactlyOnceWith("计划已驳回。", "ok");
+    expect(poll).toHaveBeenCalledTimes(1);
+    expect(approve.disabled).toBe(true);
+    expect(reject.disabled).toBe(true);
+    expect(reload.disabled).toBe(true);
+    approve.click(); reject.click(); reload.click();
+    expect(call).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ["revision changed", ({ state }) => { state.snapshot.plan.revision++; }],
+    ["plan already decided", ({ state }) => { state.snapshot.plan.status = "approved"; }],
+    ["session generation changed", ({ state }) => { state.sessionGeneration++; }],
+    ["token changed", ({ state }) => { state.token = "new-token"; }],
+    ["token cleared", ({ state }) => { state.token = null; }],
+    ["board changed", ({ state }) => { state.boardId = "other"; }],
+    ["board cleared", ({ state }) => { state.boardId = ""; }],
+    ["snapshot on another board", ({ state }) => { state.snapshot.board_id = "other"; }],
+    ["workspace changed", ({ state }) => { state.workspaceRoot = "/other"; }],
+    ["drawer unmounted", ({ drawer }) => { drawer.dispose(); }],
+  ] as const satisfies ReadonlyArray<readonly [string, (fixture: ReturnType<typeof mount>) => void]>)(
+    "blocks both decision handlers before a redraw after %s", async (_label, invalidate) => {
+      const fixture = mount();
+      const { drawer, panel, call, state } = fixture;
+      state.selectedPlan = true;
+      call.mockImplementation(completePlan(2));
+      drawer.renderDrawer(); await flush();
+      const approve = panel.one(".plan-approve"), reject = panel.one(".plan-reject");
+      expect(approve.disabled).toBe(false);
+      expect(reject.disabled).toBe(false);
+      invalidate(fixture);
+      // The mock dispatches even for disabled or detached controls to exercise the handler gate.
+      reject.click(); approve.click();
+      expect(approve.disabled).toBe(true);
+      expect(reject.disabled).toBe(true);
+      expect(call).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("turns a stale plan decision into a reload state without retrying blindly", async () => {
+    const { drawer, panel, call, state, poll } = mount();
+    state.selectedPlan = true;
+    Object.assign(state.snapshot.plan, { revision: 3, task_count: 2 });
+    call.mockImplementation(completePlan(2));
+    drawer.renderDrawer(); await flush();
+    call.mockResolvedValueOnce({ isError: true, structuredContent: { error: { code: "TEAM_PLAN_STALE_REVISION", message: "Plan changed" } } });
+    panel.one(".plan-approve").click(); await flush();
+    expect(call.mock.calls.filter(([name]) => name === "team_ui_plan_decide")).toHaveLength(1);
+    expect(panel.one(".plan-approve").disabled).toBe(true);
+    expect(panel.one(".plan-reject").disabled).toBe(true);
+    expect(panel.one(".plan-load-status").text).toContain("已停止加载并禁止批准");
+    expect(panel.one(".plan-load-status").text).toContain("重新加载完整草案");
+    expect(poll).toHaveBeenCalledTimes(1);
+    let finishPage!: (value: unknown) => void;
+    call.mockImplementationOnce(() => new Promise(resolve => { finishPage = resolve; }));
+    panel.one(".plan-reload").click();
+    expect(panel.one(".plan-approve").disabled).toBe(true);
+    expect(panel.one(".plan-reject").disabled).toBe(true);
+    panel.one(".plan-approve").click();
+    panel.one(".plan-reject").click();
+    expect(call.mock.calls.filter(([name]) => name === "team_ui_plan_decide")).toHaveLength(1);
+    finishPage(planWire(3, 0, 2, [planRow(0), planRow(1)], null)); await flush();
+    expect(panel.one(".plan-approve").disabled).toBe(false);
+    expect(panel.one(".plan-reject").disabled).toBe(false);
+  });
+
+  it.each([
+    ["request fails", undefined, "无法读取第 33 项起的页面"],
+    ["task field is missing", planWire(3, 32, 34, [planRow(32), planRow(33, { verify_cmd: undefined })], null), "字段缺失"],
+  ] as const)("keeps a stale decision locked through a multi-page recheck when the second page %s", async (_label, failedPage, errorText) => {
+    const { drawer, panel, call, state } = mount();
+    state.selectedPlan = true;
+    const revision = 3, total = 34, next = 32;
+    state.snapshot.plan.task_count = total;
+    const firstPage = planWire(revision, 0, total, Array.from({ length: next }, (_, i) => planRow(i)), next);
+    const lastPage = planWire(revision, next, total, [planRow(32), planRow(33, { verify_cmd: "verify final task" })], null);
+    call.mockImplementation(completePlan(total, revision));
+    drawer.renderDrawer(); await flush();
+    const approve = panel.one(".plan-approve"), reject = panel.one(".plan-reject"), reload = panel.one(".plan-reload");
+    expect(approve.disabled).toBe(false);
+    call.mockResolvedValueOnce({ isError: true, structuredContent: { error: { code: "TEAM_PLAN_STALE_REVISION" } } });
+    approve.click(); await flush();
+    const decisionCalls = () => call.mock.calls.filter(([name]) => name === "team_ui_plan_decide");
+    const expectLocked = () => {
+      expect(approve.disabled).toBe(true);
+      expect(reject.disabled).toBe(true);
+      // The fake DOM dispatches click handlers on disabled buttons as well.
+      approve.click(); reject.click();
+      expect(decisionCalls()).toHaveLength(1);
+      expect(reload.disabled).toBe(false);
+    };
+    expectLocked();
+
+    const startRecheck = async () => {
+      const start = call.mock.calls.length;
+      let finishFirst!: (value: unknown) => void;
+      let finishLast!: (value: unknown) => void;
+      let failLast!: (error: Error) => void;
+      call.mockImplementationOnce(() => new Promise(resolve => { finishFirst = resolve; }));
+      call.mockImplementationOnce(() => new Promise((resolve, rejectPage) => { finishLast = resolve; failLast = rejectPage; }));
+      reload.click();
+      expect(call.mock.calls.slice(start).map(([name, args]) => [name, args])).toEqual([
+        ["team_ui_get_snapshot", { view_token: "token", plan_detail: { revision, offset: 0 } }],
+      ]);
+      finishFirst(firstPage); await flush();
+      expect(call.mock.calls.slice(start + 1).map(([name, args]) => [name, args])).toEqual([
+        ["team_ui_get_snapshot", { view_token: "token", plan_detail: { revision, offset: next } }],
+      ]);
+      expect(panel.querySelectorAll("li")).toHaveLength(next);
+      expect(panel.one(".plan-load-status").text).toContain(`${next} / ${total}`);
+      expectLocked();
+      return { finishLast, failLast };
+    };
+
+    const incomplete = await startRecheck();
+    if (failedPage) incomplete.finishLast(failedPage);
+    else incomplete.failLast(new Error("offline"));
+    await flush();
+    expect(panel.one(".plan-load-status").text).toContain(errorText);
+    expect(panel.querySelectorAll("li")).toHaveLength(next);
+    expectLocked();
+
+    const complete = await startRecheck();
+    complete.finishLast(lastPage); await flush();
+    expect(panel.querySelectorAll(".plan-task-description").map(node => node.text)).toEqual(
+      Array.from({ length: total }, (_, i) => `Body ${i}`));
+    expect(panel.querySelectorAll("li").at(-1)!.text).toContain("verify final task");
+    expect(panel.one(".plan-draft-tasks").hidden).toBe(false);
+    expect(approve.disabled).toBe(false);
+    expect(reject.disabled).toBe(false);
+    expect(decisionCalls()).toHaveLength(1);
+  });
+
+  it("does not treat an inconsistent decision receipt as success", async () => {
+    const { drawer, panel, call, state, poll } = mount();
+    state.selectedPlan = true;
+    Object.assign(state.snapshot.plan, { revision: 3, task_count: 2 });
+    call.mockImplementation(completePlan(2));
+    drawer.renderDrawer(); await flush();
+    call.mockResolvedValueOnce(wire({ status: "approved", revision: 4, decision: "reject", decision_source: "ui", task_count: 2 }));
+    panel.one(".plan-approve").click(); await flush();
+    expect(panel.one(".plan-approve").disabled).toBe(true);
+    expect(panel.one(".plan-reject").disabled).toBe(true);
+    expect(panel.one(".plan-decision-note").text).toContain("未确认决定成功");
+    expect(poll).not.toHaveBeenCalled();
+  });
+
+  it("drops a late plan decision reply after the plan revision changes", async () => {
+    const { drawer, panel, call, state, poll } = mount();
+    state.selectedPlan = true;
+    Object.assign(state.snapshot.plan, { revision: 3, task_count: 2 });
+    call.mockImplementation(completePlan(2));
+    drawer.renderDrawer(); await flush();
+    let finish!: (value: unknown) => void;
+    call.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    panel.one(".plan-approve").click();
+    Object.assign(state.snapshot.plan, { revision: 4, task_count: 2 });
+    call.mockImplementation(completePlan(2, 4));
+    drawer.renderDrawer(); await flush();
+    expect(panel.one(".plan-approve").disabled).toBe(false);
+    finish(wire({ status: "approved", revision: 5, decision: "approve", decision_source: "ui", task_count: 2 }));
+    await flush();
+    expect(poll).not.toHaveBeenCalled();
+    expect(panel.text).not.toContain("计划已批准");
+    expect(panel.one(".plan-approve").disabled).toBe(false);
+    expect(panel.one(".plan-load-status").text).toContain("完整草案已加载");
+  });
+
+  it("does not lock a new session for the same revision or apply the old decision reply there", async () => {
+    const { drawer, panel, call, state, poll, showToast } = mount();
+    state.selectedPlan = true;
+    call.mockImplementation(completePlan(2));
+    drawer.renderDrawer(); await flush();
+    let finishDecision!: (value: unknown) => void;
+    call.mockImplementationOnce(() => new Promise(resolve => { finishDecision = resolve; }));
+    panel.one(".plan-reject").click();
+    state.sessionGeneration++;
+    drawer.renderDrawer(); await flush();
+    expect(panel.one(".plan-approve").disabled).toBe(false);
+    expect(panel.one(".plan-reject").disabled).toBe(false);
+    finishDecision(wire({ status: "rejected", revision: 4, decision: "reject", decision_source: "ui", task_count: 2 }));
+    await flush();
+    expect(panel.text).not.toContain("计划已驳回");
+    expect(panel.one(".plan-reject").disabled).toBe(false);
+    expect(poll).not.toHaveBeenCalled();
+    expect(showToast).not.toHaveBeenCalled();
+  });
+
+  it("rejects a decision reply after the snapshot revision moved even before a re-render", async () => {
+    const { drawer, panel, call, state, poll } = mount();
+    state.selectedPlan = true;
+    Object.assign(state.snapshot.plan, { revision: 3, task_count: 2 });
+    call.mockImplementation(completePlan(2));
+    drawer.renderDrawer(); await flush();
+    let finish!: (value: unknown) => void;
+    call.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    panel.one(".plan-approve").click();
+    state.snapshot.plan.revision = 4;
+    finish(wire({ status: "approved", revision: 4, decision: "approve", decision_source: "ui", task_count: 2 }));
+    await flush();
+    expect(poll).not.toHaveBeenCalled();
+    expect(panel.text).not.toContain("计划已批准");
+    expect(panel.one(".plan-approve").disabled).toBe(true);
+    expect(panel.one(".plan-reject").disabled).toBe(true);
+    expect(panel.one(".plan-load-status").text).toContain("计划已变化");
+  });
+
+  it.each(["active", "unknown"] as const)("keeps %s review read-only with no manual verdict controls", async eligibility => {
+    const { drawer, panel, call, state } = mount();
+    state.reviewEligibility = eligibility;
+    call.mockResolvedValue(wire({ description: "说明", files: [] }));
+    drawer.renderDrawer(); await flush();
+    expect(panel.one(".review-readonly-hint").text).toContain(eligibility === "active" ? "自动审阅进行中" : "审阅状态未知");
+    expect(panel.one(".review-readonly-hint").text).toContain("不能提交人工判词");
+    expect(panel.querySelector(".manual-review-approve")).toBeUndefined();
+    expect(panel.querySelector(".manual-review-reject")).toBeUndefined();
+    expect(panel.querySelector(".manual-review-output")).toBeUndefined();
+  });
+
+  it("offers manual verdict controls only when the server marks this revision manual_required", async () => {
+    const { drawer, panel, call, state } = mount();
+    state.reviewEligibility = "manual_required";
+    call.mockResolvedValue(wire({ description: "说明", files: [] }));
+    drawer.renderDrawer(); await flush();
+    expect(panel.one(".manual-review-approve").disabled).toBe(false);
+    expect(panel.one(".manual-review-reject").disabled).toBe(false);
+    expect(panel.one(".manual-review-output").getAttribute("aria-label")).toBe("人工复核说明（可选）");
+    expect(panel.text).toContain("服务端确认自动审阅已结束且该修订需要人工裁决");
+    expect(panel.one(".review-readonly-hint")).toBeUndefined();
+  });
+
+  it("records a manual approval with the exact revision and optional rationale", async () => {
+    const { drawer, panel, call, state, poll } = mount();
+    state.reviewEligibility = "manual_required";
+    call.mockResolvedValue(wire({ description: "说明", files: [] }));
+    drawer.renderDrawer(); await flush();
+    const output = panel.one(".manual-review-output");
+    output.value = "核对过验证记录";
+    output.listeners.get("input")!();
+    let finish!: (value: unknown) => void;
+    call.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    panel.one(".manual-review-approve").click();
+    expect(call.mock.calls.at(-1)![0]).toBe("team_ui_task_review");
+    expect(call.mock.calls.at(-1)![1]).toEqual({ view_token: "token", task_id: "A", expected_revision: 2,
+      review_verdict: "approved", review_output: "核对过验证记录" });
+    expect(panel.one(".manual-review-approve").disabled).toBe(true);
+    expect(panel.one(".manual-review-reject").disabled).toBe(true);
+    expect(panel.one(".manual-review-status").text).toContain("正在提交人工通过");
+    finish(wire({ task_id: "A", revision: 3, status: "completed", accepted: true,
+      review_status: "passed", review_rounds: 1, review_source: "ui" }));
+    await flush();
+    expect(poll).toHaveBeenCalledTimes(1);
+    expect(panel.one(".manual-review-status").text).toContain("已记录人工通过");
+    expect(panel.one(".manual-review-approve").disabled).toBe(true);
+    panel.one(".manual-review-approve").click();
+    expect(call.mock.calls.filter(([name]) => name === "team_ui_task_review")).toHaveLength(1);
+  });
+
+  it("omits review_output when blank and submits changes_requested", async () => {
+    const { drawer, panel, call, state, poll } = mount();
+    state.reviewEligibility = "manual_required";
+    call.mockResolvedValue(wire({ description: "说明", files: [] }));
+    drawer.renderDrawer(); await flush();
+    let finish!: (value: unknown) => void;
+    call.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    panel.one(".manual-review-reject").click();
+    expect(call.mock.calls.at(-1)![1]).toEqual({ view_token: "token", task_id: "A", expected_revision: 2,
+      review_verdict: "changes_requested" });
+    finish(wire({ task_id: "A", revision: 3, status: "pending", accepted: false,
+      review_status: "changes_requested", review_rounds: 1, review_source: "ui" }));
+    await flush();
+    expect(poll).toHaveBeenCalledTimes(1);
+    expect(panel.one(".manual-review-status").text).toContain("已记录人工退回返工");
+  });
+
+  it("after a server refusal, refreshes and drops manual controls when the server no longer says manual_required", async () => {
+    const { drawer, panel, call, state, poll } = mount();
+    state.reviewEligibility = "manual_required";
+    call.mockResolvedValue(wire({ description: "说明", files: [] }));
+    drawer.renderDrawer(); await flush();
+    call.mockResolvedValueOnce({ isError: true, structuredContent: { error: { code: "TEAM_CONFLICT",
+      message: "reviewer is active" } } });
+    panel.one(".manual-review-approve").click(); await flush();
+    expect(panel.one(".manual-review-status").text).toContain("服务端未确认当前状态可人工处理");
+    expect(poll).toHaveBeenCalledTimes(1);
+    state.reviewEligibility = "unknown";
+    drawer.renderDrawer(); await flush();
+    expect(panel.querySelector(".manual-review-approve")).toBeUndefined();
+    expect(panel.querySelector(".manual-review-output")).toBeUndefined();
+    expect(panel.one(".review-readonly-hint").text).toContain("审阅状态未知");
+  });
+
+  it("drops a late manual verdict reply after the task revision or eligibility changed", async () => {
+    const { drawer, panel, call, state, poll } = mount();
+    state.reviewEligibility = "manual_required";
+    call.mockResolvedValue(wire({ description: "说明", files: [] }));
+    drawer.renderDrawer(); await flush();
+    let finish!: (value: unknown) => void;
+    call.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    panel.one(".manual-review-approve").click();
+    state.revision = 3;
+    state.reviewEligibility = "not_required";
+    drawer.renderDrawer(); await flush();
+    expect(panel.querySelector(".manual-review-approve")).toBeUndefined();
+    finish(wire({ task_id: "A", revision: 4, status: "completed", accepted: true,
+      review_status: "passed", review_rounds: 1, review_source: "ui" }));
+    await flush();
+    expect(poll).not.toHaveBeenCalled();
+    expect(panel.text).not.toContain("已记录人工通过");
+    expect(panel.querySelector(".manual-review-status")).toBeUndefined();
+  });
+
+  it("does not render manual controls for not_required or an older snapshot without eligibility", async () => {
+    const { drawer, panel, call, state } = mount();
+    call.mockResolvedValue(wire({ description: "说明", files: [] }));
+    state.reviewEligibility = "not_required";
+    drawer.renderDrawer(); await flush();
+    expect(panel.querySelector(".manual-review-approve")).toBeUndefined();
+    expect(panel.querySelector(".manual-review-output")).toBeUndefined();
+    state.reviewEligibility = undefined;
+    drawer.renderDrawer(); await flush();
+    expect(panel.querySelector(".manual-review-approve")).toBeUndefined();
+    expect(panel.text).not.toContain("请由 Lead 核对独立审阅结果后记录判词");
   });
 });

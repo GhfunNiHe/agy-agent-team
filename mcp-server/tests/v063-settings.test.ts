@@ -116,7 +116,7 @@ class Control {
   get offsetParent(): null { return null; }
   get clientWidth(): number { return 0; }
   get scrollHeight(): number { return 0; }
-  get childElementCount(): number { return this.children.filter(child => child instanceof Control).length; }
+  get childElementCount(): number { return this.children.filter(child => child instanceof Control && child.tag !== "#text").length; }
   setAttribute(key: string, value: string) { this.attributes.set(key, value); }
   getAttribute(key: string) { return this.attributes.get(key) ?? null; }
   removeAttribute(key: string) { this.attributes.delete(key); }
@@ -127,9 +127,14 @@ class Control {
     return next;
   }
   remove() { if (this.parent) this.parent.children = this.parent.children.filter(child => child !== this); }
-  append(...nodes: Control[]) { for (const child of nodes) { child.parent = this; this.children.push(child); } }
-  prepend(...nodes: Control[]) { for (const child of nodes) child.parent = this; this.children.unshift(...nodes); }
-  replaceChildren(...nodes: Control[]) { this.children = []; this.append(...nodes); }
+  private childNode(node: Control | string): Control {
+    const child = typeof node === "string" ? Object.assign(new Control("#text", this.ownerDocument), { textContent: node }) : node;
+    child.parent = this;
+    return child;
+  }
+  append(...nodes: (Control | string)[]) { this.children.push(...nodes.map(node => this.childNode(node))); }
+  prepend(...nodes: (Control | string)[]) { this.children.unshift(...nodes.map(node => this.childNode(node))); }
+  replaceChildren(...nodes: (Control | string)[]) { this.children = []; this.append(...nodes); }
   addEventListener(name: string, fn: (event?: unknown) => void) { this.handlers.set(name, fn); }
   removeEventListener(name: string) { this.handlers.delete(name); }
   fire(name: string, event?: unknown) {
@@ -3142,10 +3147,6 @@ describe("OBS-03a preserves the latest authoritative approval preview", () => {
   function approvalSaveFixture(initialMode: Mode = "follow-host") {
     const f = orchestrationPolicyFixture();
     const approvalNote = f.control("approvalNote");
-    // The fake DOM append only takes controls; the real retry text includes a string.
-    const append = approvalNote.append.bind(approvalNote);
-    approvalNote.append = (...nodes: Array<Control | string>) => append(...nodes.map(node =>
-      typeof node === "string" ? Object.assign(new Control("#text", f.doc), { textContent: node }) : node));
     const saveResult = deferred();
     let readResult: Promise<unknown> = Promise.resolve(approvalResponse(initialMode));
     f.callServerTool.mockImplementation(async (name) => {
@@ -3184,6 +3185,29 @@ describe("OBS-03a preserves the latest authoritative approval preview", () => {
     expect.soft(text).toContain("Leader 自动续跑会被拒绝");
     expect.soft(text).not.toContain("审批状态不可观测");
   }
+
+  it("shows the effective strict mode and separately explains stored choices and errors", async () => {
+    const f = approvalSaveFixture();
+    const choices = {
+      mode: "strict", source: "global", sidecar_enabled: false,
+      workspace_mode: "auto", workspace_state: "valid", global_mode: "strict", global_state: "valid",
+      env_mode: null, env_state: "missing", constraint: "global_strict_floor",
+    };
+    await f.reloadApproval(Promise.resolve({ structuredContent: choices }));
+    const approval = f.control("approvalBlock");
+    expect(approval.text).toContain("当前生效：严格");
+    expect(approval.text).toContain("全局 strict 是审批下限");
+    expect(approval.text).toContain("工作区配置：自动");
+    expect(approval.text).not.toContain("当前生效：自动");
+
+    await f.reloadApproval(Promise.resolve({ structuredContent: {
+      ...choices, global_mode: null, global_state: "read_error", env_mode: "auto", env_state: "valid", constraint: "config_error",
+    } }));
+    expect(approval.text).toContain("当前生效：严格");
+    expect(approval.text).toContain("全局配置：读取失败");
+    expect(approval.text).toContain("AGENT_TEAM_APPROVAL_MODE=auto（存在配置错误，未生效）");
+    expect(approval.text).not.toContain("当前生效：自动");
+  });
 
   it.each([
     ["a stale mode", approvalResponse("follow-host")],

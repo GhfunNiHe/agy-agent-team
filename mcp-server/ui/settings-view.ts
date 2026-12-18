@@ -206,6 +206,96 @@ export function createSettingsView(ctx: ViewContext, actions: {
   let approvalRequestVersion = 0;
   const approvalRefreshAfterSave = new WeakSet<ApprovalState>();
 
+  // The policy DTO (mode/source/env_mode/workspace_mode/global_mode plus the
+  // states and constraint) is read straight from team_ui_approval_get/save.
+  // Keeping this map beside the existing snapshot reader avoids changing the
+  // settings stored by older views; malformed partial details fail closed.
+  type ApprovalSettingState = "missing" | "valid" | "invalid" | "read_error";
+  interface ApprovalDetailView {
+    env_mode: ApprovalMode | null;
+    workspace_mode: ApprovalMode | null;
+    global_mode: ApprovalMode | null;
+    env_state: ApprovalSettingState;
+    workspace_state: ApprovalSettingState;
+    global_state: ApprovalSettingState;
+    constraint: "global_strict_floor" | "config_error" | null;
+  }
+  const approvalDetails = new WeakMap<NonNullable<ApprovalState["settings"]>, ApprovalDetailView>();
+  function readApprovalModeValue(value: unknown): ApprovalMode | null | undefined {
+    if (value === null) return null;
+    return value === "follow-host" || value === "strict" || value === "auto" ? value : undefined;
+  }
+  function readApprovalStateValue(value: unknown): ApprovalSettingState | null {
+    return value === "missing" || value === "valid" || value === "invalid" || value === "read_error" ? value : null;
+  }
+  function readApprovalView(value: unknown): { settings: NonNullable<ApprovalState["settings"]>; detail: ApprovalDetailView | null } | null {
+    const record = readRecord(value);
+    if (!record) return null;
+    const mode = readApprovalModeValue(record.mode);
+    if (mode === null || mode === undefined) return null;
+    const settings = readApprovalSettings(record);
+    if (!settings) return null;
+    // workspace_mode/global_mode exist in the legacy DTO too; only the newly
+    // added fields distinguish the policy DTO that carries states/constraint.
+    const hasNewFields = ["env_mode", "env_state", "workspace_state", "global_state", "constraint"]
+      .some((key) => Object.hasOwn(record, key));
+    if (!hasNewFields) return { settings, detail: null };
+    const envMode = readApprovalModeValue(record.env_mode);
+    const workspaceMode = readApprovalModeValue(record.workspace_mode);
+    const globalMode = readApprovalModeValue(record.global_mode);
+    const envState = readApprovalStateValue(record.env_state);
+    const workspaceState = readApprovalStateValue(record.workspace_state);
+    const globalState = readApprovalStateValue(record.global_state);
+    const constraint = record.constraint === "global_strict_floor" || record.constraint === "config_error"
+      ? record.constraint : record.constraint === null || record.constraint === undefined ? null : undefined;
+    if (envMode === undefined || workspaceMode === undefined || globalMode === undefined
+      || envState === null || workspaceState === null || globalState === null || constraint === undefined) return null;
+    return {
+      settings,
+      detail: {
+        env_mode: envMode, workspace_mode: workspaceMode, global_mode: globalMode,
+        env_state: envState, workspace_state: workspaceState, global_state: globalState, constraint,
+      },
+    };
+  }
+  function approvalStateLabel(scope: "workspace" | "global", state: ApprovalSettingState, mode: ApprovalMode | null): string {
+    const name = scope === "workspace" ? "工作区配置" : "全局配置";
+    if (state === "valid") return name + "：" + (mode === null ? "有效" : approvalLabels[mode]);
+    if (state === "invalid") return name + "：值无效";
+    if (state === "read_error") return name + "：读取失败";
+    return name + "：未设置";
+  }
+  function approvalDetailLines(detail: ApprovalDetailView): string[] {
+    const lines: string[] = [];
+    if (detail.constraint === "global_strict_floor") {
+      lines.push("约束：全局 strict 是审批下限，项目设置不能降低它；只有可信用户或管理员控制的宿主在启动时显式注入的 AGENT_TEAM_APPROVAL_MODE 可以放宽。");
+    } else if (detail.constraint === "config_error") {
+      lines.push("配置错误：审批配置读取失败或值无效，已按 strict 处理，不回退到较宽松模式。请修复配置后重新读取。");
+    }
+    if (detail.env_state === "valid") {
+      lines.push("可信宿主 env 覆盖：AGENT_TEAM_APPROVAL_MODE=" + (detail.env_mode ?? "?")
+        + (detail.constraint === "config_error" ? "（存在配置错误，未生效）" : "（已生效）"));
+    } else if (detail.env_state === "invalid") {
+      lines.push("可信宿主 env 覆盖：值无效，已按配置错误处理。");
+    } else if (detail.env_state === "read_error") {
+      lines.push("可信宿主 env 覆盖：读取失败，已按配置错误处理。");
+    } else {
+      lines.push("可信宿主 env 覆盖：未设置（仅接受可信宿主进程显式注入的值）。");
+    }
+    if (detail.global_state === "valid" && detail.global_mode === "strict") {
+      lines.push("全局 strict 下限：已启用。");
+    } else if (detail.global_state === "missing") {
+      lines.push("全局 strict 下限：未启用（全局审批模式未设置）。");
+    } else if (detail.global_state === "valid") {
+      lines.push("全局 strict 下限：未启用（全局配置为 " + approvalLabels[detail.global_mode ?? "follow-host"] + "）。");
+    } else {
+      lines.push("全局 strict 下限：无法确认（全局配置错误，已按 strict 处理）。");
+    }
+    lines.push(approvalStateLabel("global", detail.global_state, detail.global_mode));
+    lines.push(approvalStateLabel("workspace", detail.workspace_state, detail.workspace_mode));
+    return lines;
+  }
+
   function beginApprovalRequest(token: string, approval: ApprovalState): () => boolean {
     const version = ++approvalRequestVersion;
     const sessionCurrent = settingsActionGuard(token);
@@ -258,7 +348,17 @@ export function createSettingsView(ctx: ViewContext, actions: {
     if (!settings || block.hidden) return;
     const current = settingsRow();
     const source = ({ env: "环境变量优先", workspace: "工作区", global: "全局", default: "默认" } as Record<string, string>)[settings.source] ?? "未知";
-    current.textContent = (confirmed ? "当前生效：" : "审批状态未确认，上次读取：") + approvalLabels[settings.mode] + "（" + source + "）";
+    const detail = approvalDetails.get(settings);
+    const constraintSuffix = detail?.constraint === "global_strict_floor" ? " · 全局 strict 下限"
+      : detail?.constraint === "config_error" ? " · 配置错误" : "";
+    current.textContent = (confirmed ? "当前生效：" : "审批状态未确认，上次读取：") + approvalLabels[settings.mode] + "（" + source + "）" + constraintSuffix;
+    if (detail) {
+      for (const line of approvalDetailLines(detail)) {
+        const lineEl = el("div", "empty-note mode-detail");
+        lineEl.textContent = line;
+        current.append(lineEl);
+      }
+    }
     const scopes = settingsRow();
     for (const option of ["workspace", "global"] as const) {
       const button = actionButton(option === "workspace" ? "工作区" : "全局", () => {
@@ -331,9 +431,10 @@ export function createSettingsView(ctx: ViewContext, actions: {
     try {
       const result = await callServerTool("team_ui_approval_get", { view_token: token });
       if (!current()) return;
-      const settings = !result.isError ? readApprovalSettings(payloadOf(result)) : null;
-      if (!settings) throw new Error("unavailable");
-      approval.settings = settings;
+      const view = !result.isError ? readApprovalView(payloadOf(result)) : null;
+      if (!view) throw new Error("unavailable");
+      approval.settings = view.settings;
+      if (view.detail) approvalDetails.set(view.settings, view.detail);
       approval.status = "ready";
     } catch {
       if (!current()) return;
@@ -366,11 +467,12 @@ export function createSettingsView(ctx: ViewContext, actions: {
     let saved = false;
     try {
       const result = await callServerTool("team_ui_approval_save", { view_token: token, scope, mode });
-      const settings = !result.isError ? readApprovalSettings(payloadOf(result)) : null;
-      if (!settings) throw new Error("unavailable");
+      const view = !result.isError ? readApprovalView(payloadOf(result)) : null;
+      if (!view) throw new Error("unavailable");
       saved = true;
       if (!current()) return;
-      approval.settings = settings;
+      approval.settings = view.settings;
+      if (view.detail) approvalDetails.set(view.settings, view.detail);
       approval.status = "ready";
       approval.message = "已保存。";
     } catch {

@@ -1,4 +1,5 @@
 import type { MemberContinuationEvidence, MemberRuntimeEvidence } from "../external/member-capabilities.js";
+import type { PlanDecisionSource, ReviewDecisionSource, ReviewEligibility } from "../types.js";
 
 /** Shared plugin version constant used across MCP Server and Sidecar Web Bridge. */
 export const PLUGIN_VERSION = "1.0.1";
@@ -221,9 +222,12 @@ export interface UiTask {
   review_model?: string;
   /** Projected by the board, never inferred from the presence of output. */
   accepted?: boolean;
+  /** Only manual_required is actionable. Active/unknown are always read-only. */
+  review_eligibility?: ReviewEligibility;
+  review_source?: ReviewDecisionSource;
   review_output?: string;
   /** Per-round text is available on demand; older attempts may only have metadata. */
-  review_history?: { round: number; status: string; verdict: string; model?: string; at: string; text?: string }[];
+  review_history?: { round: number; status: string; verdict: string; source?: ReviewDecisionSource; model?: string; at: string; text?: string }[];
   verify_summary?: string;
   review_verdict?: "approved" | "changes_requested" | "invalid";
   review_attempts?: number;
@@ -248,6 +252,30 @@ export interface UiModelCostShare {
   share_pct: number;
 }
 
+/** Full, redacted plan task; null explicitly means an optional setting was absent. */
+export interface UiPlanDetailTask {
+  key: string;
+  subject: string;
+  description: string;
+  blocked_by: string[];
+  write_scopes: string[];
+  verify_cmd: string | null;
+  verify_timeout_seconds: number | null;
+  review_model: string | null;
+  max_review_rounds: number | null;
+  task_id: string | null;
+}
+
+export interface UiPlanDetailPage {
+  revision: number;
+  offset: number;
+  total: number;
+  /** Null only on the last page; otherwise offset + draft_tasks.length. */
+  next_offset: number | null;
+  description?: string;
+  draft_tasks: UiPlanDetailTask[];
+}
+
 export interface UiSnapshot {
   board_id: string;
   nodes: UiNode[];
@@ -259,6 +287,7 @@ export interface UiSnapshot {
     status: "draft" | "approved" | "rejected";
     revision: number;
     task_count: number;
+    decision_source?: PlanDecisionSource;
     /** Draft bodies are loaded on demand, never in the polling snapshot. */
     description?: string;
     /** True when the draft preview omitted tasks or task fields under the payload budget. */

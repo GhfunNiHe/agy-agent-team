@@ -98,6 +98,16 @@ function openBoard(workspaceRoot: string, boardId = 'default'): TaskBoard {
   return trackBoard(new TaskBoard({ workspaceRoot, boardId }));
 }
 
+/** Do not add boards to the shared snapshot fixture (which asserts its exact inventory). */
+function decisionWorkspace(board_id: string): string {
+  const workspace_root = makeTemp('sec-decision-ws-');
+  const file = join(home, '.gemini', 'config', 'agent-team', 'recent-boards.json');
+  const document = JSON.parse(readFileSync(file, 'utf8')) as { boards: unknown[] };
+  document.boards.push({ workspace_root, board_id, updated_at: '2001-01-01T00:00:00.000Z' });
+  writeFileSync(file, JSON.stringify(document));
+  return workspace_root;
+}
+
 function isolatedEnv(): NodeJS.ProcessEnv {
   return { ...process.env, HOME: home, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home };
 }
@@ -259,12 +269,13 @@ async function postTool(
   args: Record<string, unknown>,
   context: Record<string, unknown>,
   origin?: string,
+  token = sessionToken,
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   const response = await fetch(baseUrl + '/api/tool', {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
-      'X-Agent-Team-Token': sessionToken,
+      'X-Agent-Team-Token': token,
       origin: origin ?? baseUrl,
     },
     body: JSON.stringify({ name, arguments: args, context }),
@@ -516,6 +527,99 @@ describe('POST /api/tool', () => {
       req.end(JSON.stringify({ name: 'team_ui_bootstrap' }));
     });
     expect(status).toBe(403);
+  });
+
+  it('decides an exact draft only under the independent Sidecar session', async () => {
+    const board_id = 'sidecar-sec-plan';
+    const workspace = decisionWorkspace(board_id);
+    const seed = openBoard(workspace, board_id);
+    const plan = await seed.proposePlan({ tasks: [{ key: 'one', subject: 'Draft', description: 'UI-visible body' }] });
+    const target = { workspace_root: workspace, board_id };
+    const choice = { ...target, expected_revision: plan.revision, decision: 'reject' };
+    expect(await postTool('team_ui_plan_decide', { ...choice, view_token: 'a'.repeat(43) }, {}, baseUrl, 'invalid'))
+      .toMatchObject({ status: 403, body: { ok: false, error: { code: 'TEAM_UNAUTHORIZED' } } });
+    expect(await postTool('team_ui_plan_decide', choice, {}, 'http://localhost:' + server.port))
+      .toMatchObject({ status: 403, body: { ok: false, error: { code: 'TEAM_UNAUTHORIZED' } } });
+    expect(await postTool('team_ui_plan_decide', { ...choice, caller_role: 'lead' }, {}))
+      .toMatchObject({ body: { ok: false, error: { code: 'TEAM_INVALID_ARGUMENT' } } });
+    expect(await seed.getPlan()).toMatchObject({ revision: 1, status: 'draft', decision_source: null });
+    const page = await postTool('team_ui_get_snapshot', { ...target, plan_detail: { revision: 1, offset: 0 } }, {});
+    expect(resultOf(page.body)).toEqual({ revision: 1, offset: 0, total: 1, next_offset: null, draft_tasks: [{
+      key: 'one', subject: 'Draft', description: 'UI-visible body', blocked_by: [], write_scopes: [],
+      verify_cmd: null, verify_timeout_seconds: null, review_model: null, max_review_rounds: null, task_id: null,
+    }] });
+    const decided = await postTool('team_ui_plan_decide', choice, {});
+    expect(decided.body).toEqual({ ok: true, result: {
+      status: 'rejected', revision: 2, decision: 'reject', decision_source: 'ui', task_count: 1,
+    } });
+    expect(await postTool('team_ui_plan_decide', choice, {})).toMatchObject({
+      body: { ok: false, error: { code: 'TEAM_PLAN_STALE_REVISION' } },
+    });
+    expect(await seed.getPlan()).toMatchObject({ revision: 2, status: 'rejected', decision_source: 'ui' });
+  });
+
+  it('requires terminal review evidence for the exact revision and preserves the dependency gate', async () => {
+    const board_id = 'sidecar-sec-review';
+    const workspace = decisionWorkspace(board_id);
+    const seed = openBoard(workspace, board_id);
+    const target = { workspace_root: workspace, board_id };
+    async function submitted(subject: string) {
+      const task = await seed.createTask({ subject, description: 'existing delivery', reviewModel: 'independent', maxReviewRounds: 1 });
+      const state = { taskId: task.id, caller: 'ext:author' };
+      const claimed = await seed.updateTask({ ...state, action: 'claim', expectedRevision: task.revision });
+      const completed = await seed.updateTask({ ...state, action: 'complete', expectedRevision: claimed.revision, output: 'author proof' });
+      return { id: task.id, revision: completed.revision };
+    }
+    const unknown = await submitted('old unresolved reviewer');
+    const exhausted = await submitted('confirmed automatic cap');
+    const capped = await submitted('absolute ten-round cap');
+    const modified = await submitted('new evidence invalidates eligibility');
+    for (const [task, rounds] of [[exhausted, 2], [capped, 10], [modified, 2]] as const) {
+      await seed.recordReviewOutcome({
+        taskId: task.id, expectedRevision: task.revision, reviewStatus: 'changes_requested', reviewVerdict: 'changes_requested',
+        reviewRounds: rounds, model: 'independent', reviewOutput: 'P1 evidence stays in the audit trail',
+        blockReason: 'review_max_rounds_exceeded', manualReviewRequired: true,
+      });
+    }
+    const edit = await seed.updateTask({
+      taskId: modified.id, expectedRevision: modified.revision + 1, action: 'edit',
+      caller: 'lead', callerRole: 'lead', output: 'different delivery',
+    });
+    const dependency = await seed.createTask({ subject: 'Dependent', description: 'waits for accepted evidence', blockedBy: [exhausted.id] });
+    expect(dependency.ready).toBe(false);
+    await expect(seed.updateTask({ taskId: dependency.id, expectedRevision: dependency.revision, action: 'claim', caller: 'next' }))
+      .rejects.toMatchObject({ code: 'TEAM_TASK_BLOCKED' });
+    await seed.close();
+
+    const snapshot = await postTool('team_ui_get_snapshot', target, {});
+    expect(resultOf(snapshot.body).tasks).toMatchObject([
+      { id: unknown.id, review_eligibility: 'unknown', accepted: false },
+      { id: exhausted.id, review_eligibility: 'manual_required', review_source: 'independent_reviewer',
+        review_history: [{ source: 'independent_reviewer', verdict: 'changes_requested' }] },
+      { id: capped.id, review_eligibility: 'not_required', accepted: false },
+      { id: modified.id, review_eligibility: 'unknown', accepted: false },
+      { id: dependency.id, ready: false },
+    ]);
+    const choose = (task_id: string, expected_revision: number, verdict = 'approved') => postTool('team_ui_task_review', {
+      ...target, task_id, expected_revision, review_verdict: verdict, review_output: 'Operator inspected the evidence',
+    }, {});
+    expect(await choose(unknown.id, unknown.revision)).toMatchObject({ body: { ok: false, error: { code: 'TEAM_CONFLICT' } } });
+    expect(await choose(capped.id, capped.revision + 1)).toMatchObject({ body: { ok: false, error: { code: 'TEAM_TASK_BLOCKED' } } });
+    expect(await choose(modified.id, modified.revision + 1)).toMatchObject({ body: { ok: false, error: { code: 'TEAM_TASK_STALE_REVISION' } } });
+    expect(await choose(modified.id, edit.revision)).toMatchObject({ body: { ok: false, error: { code: 'TEAM_CONFLICT' } } });
+    expect(await choose(exhausted.id, exhausted.revision + 1)).toMatchObject({
+      body: { ok: true, result: { task_id: exhausted.id, revision: exhausted.revision + 2, status: 'completed',
+        accepted: true, review_status: 'caught_and_fixed', review_rounds: 3, review_source: 'ui' } },
+    });
+    expect(await choose(exhausted.id, exhausted.revision + 1)).toMatchObject({ body: { ok: false, error: { code: 'TEAM_TASK_STALE_REVISION' } } });
+    const reopened = openBoard(workspace, board_id);
+    expect(await reopened.getTask({ taskId: dependency.id })).toMatchObject({ ready: true });
+    expect(await reopened.getTask({ taskId: exhausted.id, includeReviewText: true })).toMatchObject({
+      accepted: true, output: 'author proof', review_history: [
+        { source: 'independent_reviewer', text: 'P1 evidence stays in the audit trail' },
+        { source: 'ui', text: 'Operator inspected the evidence' },
+      ],
+    });
   });
 
   it('does not authorize a workspace from request context, board arguments or SSE', async () => {

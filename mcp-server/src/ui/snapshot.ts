@@ -16,12 +16,13 @@ import {
   type ActivityMember as StoredActivityMember,
 } from "../activity.js";
 import { MAX_MODEL_ALIAS_LENGTH, loadModelRegistry } from "../external/config.js";
+import { activeReviewTaskIds } from "../review-execution.js";
 import { createWebRedactor } from "../external/web-config.js";
 import { accentForKey } from "./avatars.js";
 import type { TaskBoard } from "../task-board.js";
 import { normalizeArtifactPaths } from "../task-view.js";
-import { isTaskId, TeamError } from "../types.js";
-import type { TaskAction, TaskBoardSnapshot, TaskTransition } from "../types.js";
+import { isDecisionSource, isTaskId, TeamError } from "../types.js";
+import type { PlanDecisionSource, TaskAction, TaskBoardSnapshot, TaskTransition } from "../types.js";
 import {
   ACTIVITY_STATES,
   type ActivityState,
@@ -30,6 +31,7 @@ import {
   type UiLog,
   type UiModelCostShare,
   type UiNode,
+  type UiPlanDetailPage,
   type UiSnapshot,
   type UiTask,
   type UiUsage,
@@ -109,6 +111,7 @@ interface PlanSummary {
   updatedAt: string | null;
   /** Recorded Lead and moment of an approved, rejected or replaced plan decision. */
   decision: "approve" | "reject" | null;
+  decisionSource: PlanDecisionSource | null;
   decidedBy: string | null;
   decidedAt: string | null;
 }
@@ -139,7 +142,7 @@ interface NormalizedTask {
   reviewOutput: string | null;
   verifySummary: string | null;
   reviewHistory: NonNullable<UiTask["review_history"]>;
-  evidence: Pick<UiTask, "accepted" | "review_verdict" | "review_attempts" | "review_rework_count" | "verify_attempts" | "verify_total_failures">;
+  evidence: Pick<UiTask, "accepted" | "review_eligibility" | "review_source" | "review_verdict" | "review_attempts" | "review_rework_count" | "verify_attempts" | "verify_total_failures">;
   reviewRounds: number | null;
   maxReviewRounds: number | null;
 }
@@ -499,8 +502,12 @@ function normalizeTask(value: unknown): NormalizedTask | null {
   const held = status === "completed" && !accepted;
   const evidence: NormalizedTask["evidence"] = {};
   if (needsReview || typeof value.accepted === "boolean") evidence.accepted = status === "completed" && accepted;
+  evidence.review_eligibility = value.review_eligibility === "manual_required" || value.review_eligibility === "unknown"
+    ? value.review_eligibility : held ? "unknown" : "not_required";
   if (value.review_verdict === "approved" || value.review_verdict === "invalid" || value.review_verdict === "changes_requested") {
     evidence.review_verdict = value.review_verdict;
+    evidence.review_source = isDecisionSource(value.review_source) && value.review_source !== "automatic_policy"
+      ? value.review_source : "legacy_unknown";
   }
   for (const key of ["review_attempts", "review_rework_count", "verify_attempts", "verify_total_failures"] as const) {
     const n = nonNegativeInteger(value[key]);
@@ -516,8 +523,9 @@ function normalizeTask(value: unknown): NormalizedTask | null {
     verifySummary: typeof value.verify_summary === "string" ? value.verify_summary : null,
     reviewHistory: Array.isArray(value.review_history) ? value.review_history.slice(-8).flatMap(item => {
       if (!isRecord(item) || typeof item.status !== "string" || typeof item.verdict !== "string") return [];
+      const source = isDecisionSource(item.source) && item.source !== "automatic_policy" ? item.source : "legacy_unknown";
       return [{ round: nonNegativeInteger(item.round) ?? 0, status: item.status, verdict: item.verdict,
-        ...(typeof item.model === "string" ? { model: item.model } : {}), at: isoOrNull(item.at) ?? "" }];
+        source, ...(typeof item.model === "string" ? { model: item.model } : {}), at: isoOrNull(item.at) ?? "" }];
     }) : [],
     owner,
     ready: typeof value.ready === "boolean" ? value.ready : false,
@@ -577,6 +585,8 @@ function normalizePlan(value: unknown): PlanSummary | null {
     task_count: Math.min(tasks.length, 10000),
     updatedAt: isoOrNull(value.updated_at),
     decision,
+    decisionSource: decision === null ? null : (isDecisionSource(value.decision_source) && value.decision_source !== "independent_reviewer"
+      ? value.decision_source : "legacy_unknown"),
     decidedBy,
     decidedAt: isoOrNull(value.decided_at),
   };
@@ -1379,9 +1389,9 @@ function trimTaskLists(task: UiTask, scopes: number, dependencies: number): void
   }
 }
 
-/** Draft bodies stay out of polling snapshots; page whole descriptions in preview order. */
-export async function readPlanDetail(board: TaskBoard, request: unknown, env?: NodeJS.ProcessEnv) {
-  if (!isRecord(request) || !Number.isSafeInteger(request.revision) || !positiveInteger(request.revision)
+/** Paging never uses truncated snapshot previews. Every returned row includes the full settings. */
+export async function readPlanDetail(board: TaskBoard, request: unknown, env?: NodeJS.ProcessEnv): Promise<UiPlanDetailPage> {
+  if (!isRecord(request) || Object.keys(request).length !== 2 || !Number.isSafeInteger(request.revision) || !positiveInteger(request.revision)
     || typeof request.offset !== "number" || !Number.isSafeInteger(request.offset) || request.offset < 0) {
     throw new TeamError("TEAM_INVALID_ARGUMENT", "Invalid plan detail page.");
   }
@@ -1398,18 +1408,28 @@ export async function readPlanDetail(board: TaskBoard, request: unknown, env?: N
   // Current plans store only task descriptions. Do not invent a separate narrative.
   const description = offset === 0 && "description" in plan && typeof plan.description === "string"
     ? markdownText(plan.description, redact) : undefined;
-  const page = {
-    revision: plan.revision, offset, total, ...(description === undefined ? {} : { description }),
-    draft_tasks: [] as { description: string }[],
+  const page: UiPlanDetailPage = {
+    revision: plan.revision, offset, total, next_offset: null,
+    ...(description === undefined ? {} : { description }), draft_tasks: [],
   };
   let bytes = Buffer.byteLength(JSON.stringify(page));
+  const text = (value: string) => markdownText(value, redact);
   for (const task of plan.tasks.slice(offset, offset + MAX_PLAN_DETAIL_ROWS)) {
-    const row = { description: markdownText(task.description, redact) };
+    const row = {
+      key: text(task.key), subject: text(task.subject), description: text(task.description),
+      blocked_by: task.blocked_by.map(text), write_scopes: task.write_scopes.map(text),
+      verify_cmd: task.verify_cmd === undefined ? null : text(task.verify_cmd),
+      verify_timeout_seconds: task.verify_timeout_seconds ?? null,
+      review_model: task.review_model === undefined ? null : text(task.review_model),
+      max_review_rounds: task.max_review_rounds ?? null, task_id: task.task_id ?? null,
+    };
     bytes += Buffer.byteLength(JSON.stringify(row)) + (page.draft_tasks.length ? 1 : 0);
     if (bytes > MAX_PLAN_DETAIL_BYTES) break;
     page.draft_tasks.push(row);
   }
   if (!page.draft_tasks.length) throw new TeamError("TEAM_PLAN_LIMIT_EXCEEDED", "Plan detail exceeds the page limit.");
+  const next = offset + page.draft_tasks.length;
+  if (next < total) page.next_offset = next;
   return page;
 }
 
@@ -1571,6 +1591,15 @@ export async function buildUiSnapshot(
 
   const tasksById = new Map<string, NormalizedTask>();
   for (const task of boardData.tasks) tasksById.set(task.id, task);
+  // Positive liveness can explain an otherwise unknown hold, never grant a
+  // verdict. Absent, stale or damaged execution evidence leaves it unknown.
+  const liveCandidates = new Map(boardData.tasks
+    .filter((task) => task.evidence.review_eligibility === "unknown" && task.reviewStatus === "in_review")
+    .map((task) => [task.id, task.revision]));
+  for (const id of await activeReviewTaskIds(board, liveCandidates, env)) {
+    const task = tasksById.get(id);
+    if (task) task.evidence.review_eligibility = "active";
+  }
   const completedIds = new Set(
     boardData.tasks.filter((task) => task.status === "completed").map((task) => task.id),
   );
@@ -1868,6 +1897,7 @@ export async function buildUiSnapshot(
     if (task.reviewHistory.length) uiTask.review_history = task.reviewHistory.map(entry => ({
       round: entry.round, at: entry.at, status: redactText(entry.status, redact, 64, 128),
       verdict: redactText(entry.verdict, redact, MAX_OUTPUT_CHARS, MAX_OUTPUT_BYTES),
+      ...(entry.source === undefined ? {} : { source: entry.source }),
       ...(entry.model ? { model: redactText(entry.model, redact, MAX_MODEL_ALIAS_LENGTH, MAX_MODEL_ALIAS_LENGTH) } : {}),
     }));
     if (task.reviewStatus !== null) uiTask.review_status = task.reviewStatus;
@@ -1881,6 +1911,7 @@ export async function buildUiSnapshot(
     status: plan.status,
     revision: plan.revision,
     task_count: plan.task_count,
+    ...(plan.decisionSource === null ? {} : { decision_source: plan.decisionSource }),
   };
   if (planView?.status === "draft" && boardData.raw?.plan) {
     const rawTasks = boardData.raw.plan.tasks;

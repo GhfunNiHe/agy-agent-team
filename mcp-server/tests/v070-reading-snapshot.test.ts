@@ -106,7 +106,7 @@ describe("bounded and redacted reading projections", () => {
     expect(preview.review_history?.[0]).toMatchObject({ round: 1, verdict: "approved" });
   });
 
-  it("pages whole task descriptions in order under the byte budget, never in a polling snapshot", async () => {
+  it("pages whole redacted tasks in order under the byte budget, never in a polling snapshot", async () => {
     const secret = "private-credential-for-fixture";
     const env = { DEEPSEEK_API_KEY: secret };
     const tasks = Array.from({ length: 10 }, (_, i) => ({
@@ -123,15 +123,18 @@ describe("bounded and redacted reading projections", () => {
     expect(first.draft_tasks.length).toBeGreaterThan(0);
     expect(first.draft_tasks.length).toBeLessThan(10);
     const offset = first.draft_tasks.length;
+    expect(first.next_offset).toBe(offset);
     const last = await readPlanDetail(board, { revision, offset }, env);
-    expect(last).toMatchObject({ revision, offset, total: 10 });
+    expect(last).toMatchObject({ revision, offset, total: 10, next_offset: null });
     for (const page of [first, last]) {
       const json = JSON.stringify(page);
       expect(Buffer.byteLength(json)).toBeLessThanOrEqual(256 * 1024);
       expect(json).not.toContain(secret);
       expect(json).not.toContain("sk-ant-abcdef0123456789");
     }
-    expect([...first.draft_tasks, ...last.draft_tasks]).toEqual(tasks.map(({ description }) => ({
+    expect([...first.draft_tasks, ...last.draft_tasks]).toEqual(tasks.map(({ key, subject, description }) => ({
+      key, subject, blocked_by: [], write_scopes: [], verify_cmd: null, verify_timeout_seconds: null,
+      review_model: null, max_review_rounds: null, task_id: null,
       description: description.replace(secret, "[redacted]").replace("sk-ant-abcdef0123456789", "[redacted]"),
     })));
   });
@@ -158,10 +161,14 @@ describe("bounded and redacted reading projections", () => {
     const supplied = { ...plan, description: "# Goal\n\npassword=abcdefghij" };
     vi.spyOn(board, "getPlan").mockResolvedValue(supplied);
     const first = await readPlanDetail(board, { revision: plan.revision, offset: 0 }, {});
+    expect(first).toMatchObject({ revision: plan.revision, offset: 0, total: 33, next_offset: 32 });
     expect(first.description).toBe("# Goal\n\npassword=[redacted]");
     expect(first.draft_tasks).toHaveLength(32);
     const last = await readPlanDetail(board, { revision: plan.revision, offset: 32 }, {});
     expect(last).not.toHaveProperty("description");
-    expect(last.draft_tasks).toEqual([{ description: "body 32" }]);
+    expect(last).toEqual({ revision: plan.revision, offset: 32, total: 33, next_offset: null, draft_tasks: [{
+      key: "task-32", subject: "test", description: "body 32", blocked_by: [], write_scopes: [],
+      verify_cmd: null, verify_timeout_seconds: null, review_model: null, max_review_rounds: null, task_id: null,
+    }] });
   });
 });

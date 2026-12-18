@@ -1,10 +1,13 @@
 import { z } from 'zod/v4';
-import { APPROVAL_MODES, approvalStatus, setApprovalMode } from '../approval.js';
+import { decidePlanWithPolicy, proposePlanWithPolicy, readApproval, recordReviewWithPolicy, type ApprovalHost } from '../approval-actions.js';
+import { activeReviewTaskIds } from '../review-execution.js';
+import type { TaskBoard } from '../task-board.js';
 import { normalizeArtifactPaths, toModelTaskListPage, toPlanReceipt } from '../task-view.js';
 import { completeTaskWithGate } from '../external/completion-gate.js';
 import { rememberBoard, unarchiveBoardIfArchived } from '../ui/board-recovery.js';
 import {
   MAX_ARTIFACT_PATHS, MAX_ARTIFACT_PATH_LENGTH, MAX_REVIEW_MODEL_LENGTH, MAX_VERIFY_CMD_LENGTH, MAX_VERIFY_TIMEOUT_SECONDS, TeamError,
+  type CompactTaskView,
 } from '../types.js';
 import { boardFields, describeTool, validateExternal } from './shared.js';
 import type { ToolContext } from './context.js';
@@ -84,14 +87,10 @@ const planDecideArgs = z.strictObject({
   decision: z.enum(['approve', 'reject']),
   caller: z.string().min(1).max(512),
   caller_role: z.literal('lead'),
-  confirmed_by_user: z.literal(true).optional().describe('Strict mode: require explicit human decision on this revision.'),
 });
-const approvalSetArgs = z.strictObject({
-  ...boardFields,
-  scope: z.enum(['workspace', 'global']),
-  mode: z.enum(APPROVAL_MODES),
-  caller_role: z.literal('lead'),
-});
+// Old clients may still send this field. It is neither advertised nor authority.
+const legacyPlanDecideArgs = planDecideArgs.extend({ confirmed_by_user: z.boolean().optional() });
+export const LEGACY_APPROVAL_MODE_TOOL = 'team_approval_set_mode';
 
 // OBS-05: never echo a raw unknown key or a Zod issue message. Only a field that
 // really exists on the object's own schema (proposal root or a task item) and
@@ -139,13 +138,12 @@ export const taskTools = [
   describeTool('team_task_create', 'Create a task with dependencies and advisory write scopes.', createTaskSchema),
   describeTool('team_task_get', 'Read a task and revision.', getTaskArgs, true),
   describeTool('team_task_list', 'Filter tasks by status, owner or readiness.', listTaskArgs, true),
-  describeTool('team_task_update', 'Revision-checked update. Lead only: reassign, delete, change dependencies, verification, write scopes or record a review verdict (action=review).', updateTaskArgs),
+  describeTool('team_task_update', 'Revision-checked update. Lead only: reassign, delete, change dependencies, verification or write scopes. Review recording is model-sourced, requires server eligibility, and is not available to the model in strict mode.', updateTaskArgs),
 ];
 export const planTools = [
   describeTool('team_plan_propose', 'Submit a task DAG. Auto mode approves; otherwise show the draft first. Starts no members.', planProposeArgs),
   describeTool('team_plan_get', 'Read the plan, revision and decision.', planGetArgs, true),
-  describeTool('team_plan_decide', 'Decide an exact revision. Strict: ask the user. Follow-host: defer to host. Approval creates tasks only.', planDecideArgs),
-  describeTool('team_approval_set_mode', 'Lead: change plugin approval only on explicit user request. Host permissions unchanged.', approvalSetArgs),
+  describeTool('team_plan_decide', 'Decide an exact revision in non-strict mode. Strict mode requires the board UI. Approval creates tasks only.', planDecideArgs),
 ];
 
 function validated<T>(schema: z.ZodType<T>, args: unknown): T {
@@ -158,15 +156,27 @@ function validated<T>(schema: z.ZodType<T>, args: unknown): T {
   return result.data;
 }
 
-// MCP/CLI submissions do not own a running reviewer. A fresh read, including
-// after restart, must still explain what is held and who can settle it.
-function withReviewHint<T extends { id: string; revision: number; status: string; accepted?: boolean }>(task: T) {
-  if (task.status !== 'completed' || task.accepted !== false) return task;
+// A fresh read, including after restart, explains the hold without inferring
+// that a missing local reviewer is a terminal reviewer.
+async function withReviewHint(task: CompactTaskView, board: TaskBoard, host: ApprovalHost) {
+  let eligibility = task.review_eligibility;
+  if (eligibility === 'unknown' && task.review_status === 'in_review') {
+    const active = await activeReviewTaskIds(board, new Map([[task.id, task.revision]]), host.env);
+    if (active.has(task.id)) eligibility = 'active';
+  }
+  const hold = `Submitted, not accepted: ${task.id}@${task.revision}. `;
+  if (eligibility === 'active' || eligibility === 'unknown') {
+    const reason = eligibility === 'active' ? 'The independent reviewer is active.' : 'Reviewer termination is unconfirmed.';
+    return { ...task, review_eligibility: eligibility, review_required: true,
+      review_hint: `${hold}${reason} Wait and refresh the task. No manual verdict is allowed until the server reports manual_required. Dependents stay blocked.`,
+    };
+  }
+  if (eligibility !== 'manual_required') return task;
+  const strict = readApproval(board.workspaceRoot, host).mode === 'strict';
+  const path = strict ? 'Strict mode requires a verdict in the board UI.' :
+    'In non-strict mode, an eligible verdict may be recorded in the board UI or via team_task_update(action="review"); tool calls are model-sourced, not human review.';
   return { ...task, review_required: true,
-    review_hint: `Submitted, not accepted: ${task.id}@${task.revision}. Wait for an active reviewer. ` +
-      'If none is active, obtain an independent review. Lead records it with team_task_update ' +
-      `{task_id:"${task.id}", expected_revision:${task.revision}, caller:"lead", caller_role:"lead", action:"review", ` +
-      'review_verdict:"approved"|"changes_requested", review_output:"..."} or uses action:"reopen" to retry. Dependents stay blocked.',
+    review_hint: `${hold}The independent reviewer has reached a verified terminal state. Read its evidence before deciding. ${path} Dependents stay blocked.`,
   };
 }
 
@@ -183,7 +193,8 @@ export interface TaskDispatchOptions {
 }
 
 export function registerBoardTools(context: ToolContext) {
-  const { boardFor, resolveWorkspace, assertActive, verifyRedactorFor } = context;
+  const { boardFor, verifyRedactorFor } = context;
+  const host = (): ApprovalHost => ({ env: context.providerEnv });
 
   /**
    * Single dispatcher shared by the stdio MCP tools and the sandboxed --board
@@ -214,7 +225,7 @@ export function registerBoardTools(context: ToolContext) {
       case 'team_task_get': {
         const args = validated(getTaskArgs, rawArgs);
         const board = await boardFor(args, signal);
-        return withReviewHint(await board.getTask({ taskId: args.task_id }));
+        return withReviewHint(await board.getTask({ taskId: args.task_id }), board, host());
       }
       case 'team_task_list': {
         const args = validated(listTaskArgs, rawArgs);
@@ -258,9 +269,13 @@ export function registerBoardTools(context: ToolContext) {
           });
           await unarchiveBoardIfArchived(board);
           await rememberBoard(board);
-          return withReviewHint(result.task);
+          return withReviewHint(result.task, board, host());
         }
-        const updated = await board.updateTask(updateInput);
+        const updated = args.action === 'review'
+          ? await recordReviewWithPolicy(board, updateInput, {
+              source: 'model', caller: args.caller, callerRole: args.caller_role ?? 'member',
+            }, host())
+          : await board.updateTask(updateInput);
         await unarchiveBoardIfArchived(board);
         await rememberBoard(board);
         return updated;
@@ -275,12 +290,12 @@ export function registerBoardTools(context: ToolContext) {
       case 'team_plan_propose': {
         const args = validateExternal(planProposeArgs, rawArgs, proposalExtraQuotedHint);
         const board = await boardFor(args, signal);
-        const plan = await board.proposePlan({ tasks: args.tasks.map((task) => ({
+        const plan = await proposePlanWithPolicy(board, { tasks: args.tasks.map((task) => ({
           key: task.key, subject: task.subject, description: task.description,
           blockedBy: task.blocked_by, writeScopes: task.write_scopes,
           verifyCmd: task.verify_cmd, verifyTimeoutSeconds: task.verify_timeout_seconds,
           reviewModel: task.review_model, maxReviewRounds: task.max_review_rounds,
-        })) }, approvalStatus(board.workspaceRoot).mode === 'auto').catch(addExistingDraftHint);
+        })) }, host()).catch(addExistingDraftHint);
         await unarchiveBoardIfArchived(board);
         await rememberBoard(board);
         // R14: an auto-approved proposal is an approval receipt, not the full draft.
@@ -292,29 +307,19 @@ export function registerBoardTools(context: ToolContext) {
         return { plan: await board.getPlan() };
       }
       case 'team_plan_decide': {
-        const args = validateExternal(planDecideArgs, rawArgs);
+        const args = validateExternal(legacyPlanDecideArgs, rawArgs);
         const board = await boardFor(args, signal);
-        if (approvalStatus(board.workspaceRoot).mode === 'strict' && args.confirmed_by_user !== true) {
-          throw new TeamError('TEAM_UNAUTHORIZED', 'Strict mode requires user confirmation of this exact plan revision.');
-        }
-        const decided = await board.decidePlan({
-          expectedRevision: args.expected_revision, decision: args.decision, caller: args.caller, callerRole: args.caller_role,
-        });
+        const decided = await decidePlanWithPolicy(board, {
+          expectedRevision: args.expected_revision, decision: args.decision,
+        }, { source: 'model', caller: args.caller, callerRole: args.caller_role }, host());
         await unarchiveBoardIfArchived(board);
         await rememberBoard(board);
         // R14: only the successful approval is throttled; a rejection keeps the full
         // view because the caller must read why the draft was refused.
         return decided.status === 'approved' ? toPlanReceipt(decided) : decided;
       }
-      case 'team_approval_set_mode': {
-        const args = validateExternal(approvalSetArgs, rawArgs);
-        const workspace = args.scope === 'workspace' || args.workspace_root !== undefined
-          ? await resolveWorkspace(args.workspace_root, signal)
-          : undefined;
-        assertActive(signal);
-        const effective = await setApprovalMode(args.scope, args.mode, workspace);
-        return { scope: args.scope, saved_mode: args.mode, ...effective };
-      }
+      case LEGACY_APPROVAL_MODE_TOOL:
+        throw new TeamError('TEAM_UNAUTHORIZED', 'This approval settings tool has been removed. Change the mode in the board UI settings.');
       default: throw new TeamError('TEAM_INVALID_ARGUMENT', 'Unknown planning tool.');
     }
   }

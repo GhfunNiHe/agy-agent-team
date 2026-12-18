@@ -10,9 +10,13 @@ import { TaskBoard } from "../src/task-board.js";
 import { cleanupCompletedBoards } from "../src/ui/board-recovery.js";
 import { buildUiSnapshot, readTaskListPage } from "../src/ui/snapshot.js";
 import type { UiSnapshot } from "../src/ui/contract.js";
+import { planDecisionSourceLabel, planDecisionSourceOf, reviewHistorySourceLabel, reviewHistorySourceOf, reviewRows } from "../ui/review-sections.js";
 
 const UI_DIR = resolve(import.meta.dirname, "../ui");
 const DRAWER_TS = readFileSync(join(UI_DIR, "drawer-view.ts"), "utf8");
+const REVIEW_TS = readFileSync(join(UI_DIR, "review-sections.ts"), "utf8");
+const SETTINGS_TS = readFileSync(join(UI_DIR, "settings-view.ts"), "utf8");
+const SNAPSHOT_READER_TS = readFileSync(join(UI_DIR, "snapshot-reader.ts"), "utf8");
 const SNAPSHOT_TS = readFileSync(resolve(import.meta.dirname, "../src/ui/snapshot.ts"), "utf8");
 
 let readSnapshot: (value: unknown) => UiSnapshot;
@@ -248,20 +252,77 @@ describe("v0.6.3: real persisted state → wire JSON → browser reader", () => 
       write_scopes: ["src"], verify_cmd: "node --test", review_model: "a6api/r", max_review_rounds: 1 });
   });
 
-  it("renders the plan drawer preview with safe DOM APIs and states the approval semantics", () => {
+  it("renders the complete plan detail with safe DOM APIs and gates approval on the loaded revision", () => {
     expect(DRAWER_TS).toContain('subject.textContent = task.key ? task.key + " · " + task.subject : task.subject;');
     expect(DRAWER_TS).toContain('"依赖：" + task.blocked_by.join(", ")');
     expect(DRAWER_TS).toContain('"验证：" + task.verify_cmd');
     expect(DRAWER_TS).toContain('"模型 " + task.review_model');
     expect(DRAWER_TS).toContain('"最多 " + task.max_review_rounds + " 轮"');
     expect(DRAWER_TS).toContain("plan.draft_truncated === true");
-    expect(DRAWER_TS).toContain("预览已省略部分内容，请在 Lead 对话中查看完整草稿。");
-    expect(DRAWER_TS).toContain("请返回 Lead 对话确认审批；批准计划仅创建待领取任务，不会自动开始执行。");
+    expect(DRAWER_TS).toContain("快照预览已省略部分内容，正在从服务端加载完整草案；加载完成前不能批准。");
+    expect(DRAWER_TS).toContain("批准计划仅创建待领取任务，不会自动开始执行");
+    expect(DRAWER_TS).toContain("重新加载完整草案");
+    expect(DRAWER_TS).toContain('callServerTool("team_ui_get_snapshot"');
+    expect(DRAWER_TS).toContain("plan_detail: { revision, offset }");
+    expect(DRAWER_TS).toContain('callServerTool("team_ui_plan_decide"');
+    expect(DRAWER_TS).toContain("expected_revision: expected");
+    expect(DRAWER_TS).toContain("next_offset");
+    expect(DRAWER_TS).toContain("TEAM_PLAN_STALE_REVISION");
+    expect(DRAWER_TS).not.toContain("请返回 Lead 对话确认审批");
     expect(DRAWER_TS).toContain('" · " + plan.task_count + " 项任务"');
     expect(DRAWER_TS).not.toContain("innerHTML");
     expect(DRAWER_TS).not.toContain("outerHTML");
     expect(DRAWER_TS).not.toContain("eval(");
     expect(DRAWER_TS).not.toContain("new Function");
+  });
+
+  it("renders manual verdict controls only when the server confirms this revision is manual_required", () => {
+    expect(DRAWER_TS).toContain("reviewEligibilityOf(task.review_eligibility)");
+    expect(DRAWER_TS).toContain('eligibility === "manual_required"');
+    expect(DRAWER_TS).toContain('callServerTool("team_ui_task_review"');
+    expect(DRAWER_TS).toContain("review_verdict: verdict");
+    expect(DRAWER_TS).toContain("expected_revision: revision");
+    expect(REVIEW_TS).toContain("不能提交人工判词");
+    expect(DRAWER_TS).toContain("reviewEligibilityHint(eligibility)");
+    expect(SETTINGS_TS).toContain("全局 strict 是审批下限");
+    expect(SETTINGS_TS).toContain("配置错误：审批配置读取失败或值无效，已按 strict 处理");
+    expect(SETTINGS_TS).toContain("可信宿主 env 覆盖");
+    expect(SETTINGS_TS).toContain("block.replaceChildren(current, scopes, controls, hint)");
+    expect(DRAWER_TS).not.toContain("请由 Lead 核对独立审阅结果后记录判词");
+    expect(DRAWER_TS).not.toContain("若审阅者已断线");
+  });
+
+  it("keeps the server review eligibility and source only for recognized values", () => {
+    const snap = readSnapshot({ board_id: "b-review", tasks: [
+      { id: "a", subject: "manual", review_eligibility: "manual_required", review_source: "independent_reviewer", review_hint: "server hint" },
+      { id: "b", subject: "active", review_eligibility: "active", review_source: "model" },
+      { id: "c", subject: "bogus", review_eligibility: "human_maybe", review_source: "human", review_hint: 7 },
+      { id: "d", subject: "not required", review_eligibility: "not_required", review_source: "legacy_unknown" },
+    ] });
+    const [a, b, c, d] = snap.tasks;
+    expect(a).toBeDefined();
+    expect(b).toBeDefined();
+    expect(c).toBeDefined();
+    expect(d).toBeDefined();
+    if (!a || !b || !c || !d) throw new Error("expected four review-eligibility tasks");
+    // review_hint is an extra reader capability field, not part of the UiTask contract.
+    const hintOf = (task: object): unknown => Reflect.get(task, "review_hint");
+    expect(a.review_eligibility).toBe("manual_required");
+    expect(a.review_source).toBe("independent_reviewer");
+    expect(hintOf(a)).toBe("server hint");
+    expect(b.review_eligibility).toBe("active");
+    expect(b.review_source).toBe("model");
+    expect(hintOf(b)).toBeUndefined();
+    expect(c.review_eligibility).toBeUndefined();
+    expect(c.review_source).toBeUndefined();
+    expect(hintOf(c)).toBeUndefined();
+    expect(d.review_eligibility).toBe("not_required");
+    expect(d.review_source).toBe("legacy_unknown");
+    const unknown = readSnapshot({ board_id: "b-review", tasks: [{ id: "e", subject: "unknown", review_eligibility: "unknown" }] });
+    const [unknownTask] = unknown.tasks;
+    expect(unknownTask).toBeDefined();
+    if (!unknownTask) throw new Error("expected one unknown review-eligibility task");
+    expect(unknownTask.review_eligibility).toBe("unknown");
   });
 
   it("strips the optional preview fields when the wire snapshot exceeds its budget", async () => {
@@ -354,6 +415,95 @@ describe("v0.6.3: real persisted state → wire JSON → browser reader", () => 
       await hugeBoard.close();
       rmSync(hugeBoard.workspaceRoot, { recursive: true, force: true });
     }
+  });
+});
+
+describe("SEC-002A: audit provenance channels for review history and plan decisions", () => {
+  it("keeps every review-history row's stamped channel and normalizes old or foreign values to legacy_unknown", () => {
+    const snap = readSnapshot({ board_id: "board-provenance", tasks: [{ id: "task-provenance", subject: "provenance",
+      review_history: [
+        { round: 1, status: "passed", verdict: "approved", source: "ui", model: "reviewer-1", at: "2026-12-19T00:00:00Z" },
+        { round: 2, status: "changes_requested", verdict: "changes_requested", source: "model" },
+        { round: 3, status: "passed", verdict: "approved", source: "independent_reviewer" },
+        { round: 4, status: "passed", verdict: "approved", source: "legacy_unknown" },
+        { round: 5, status: "passed", verdict: "approved" },
+        { round: 6, status: "passed", verdict: "approved", source: "automatic_policy" },
+        { round: 7, status: "passed", verdict: "approved", source: "human" },
+        { round: 8, status: "passed", verdict: "approved", source: null },
+      ] }] });
+    const task = snap.tasks[0]!;
+    expect(task.review_history?.map(entry => entry.source)).toEqual([
+      "ui", "model", "independent_reviewer", "legacy_unknown", "legacy_unknown", "legacy_unknown", "legacy_unknown", "legacy_unknown",
+    ]);
+    const rows = reviewRows(task);
+    expect(rows.map(row => row.detail)).toEqual([
+      "状态：通过 · 判词：通过 · 模型：reviewer-1 · 来源：看板 UI 通道",
+      "状态：退回返工 · 判词：退回返工 · 来源：模型判词",
+      "状态：通过 · 判词：通过 · 来源：独立 reviewer",
+      "状态：通过 · 判词：通过 · 来源：历史记录（来源未知）",
+      "状态：通过 · 判词：通过 · 来源：历史记录（来源未知）",
+      "状态：通过 · 判词：通过 · 来源：历史记录（来源未知）",
+      "状态：通过 · 判词：通过 · 来源：历史记录（来源未知）",
+      "状态：通过 · 判词：通过 · 来源：历史记录（来源未知）",
+    ]);
+    for (const row of rows) {
+      expect(row.detail).toMatch(/来源：/u);
+      expect(row.detail).not.toMatch(/自然人|身份|本人|已认证/u);
+    }
+  });
+
+  it("keeps a decided plan's decision_source in the plan channel enum and labels old or foreign values", () => {
+    const cases: Array<[unknown, string]> = [
+      ["ui", "ui"], ["model", "model"], ["automatic_policy", "automatic_policy"], ["legacy_unknown", "legacy_unknown"],
+      [undefined, "legacy_unknown"], [null, "legacy_unknown"], ["independent_reviewer", "legacy_unknown"], ["human", "legacy_unknown"],
+    ];
+    const labels: Record<string, string> = {
+      ui: "来源：看板 UI 通道", model: "来源：模型判词", automatic_policy: "来源：自动审批策略",
+      legacy_unknown: "来源：历史记录（来源未知）",
+    };
+    for (const status of ["approved", "rejected"] as const) {
+      for (const [source, expected] of cases) {
+        const plan = readSnapshot({ board_id: "board-plan-source", plan: {
+          status, revision: 2, task_count: 0, ...(source === undefined ? {} : { decision_source: source }),
+        } }).plan;
+        expect(plan?.decision_source).toBe(expected);
+        expect(planDecisionSourceLabel(plan?.decision_source)).toBe(labels[expected]);
+      }
+    }
+    const draft = readSnapshot({ board_id: "board-plan-source", plan: { status: "draft", revision: 1, task_count: 1,
+      decision_source: "ui", draft_tasks: [{ subject: "draft" }] } }).plan;
+    expect(draft?.decision_source).toBeUndefined();
+  });
+
+  it("labels provenance by channel only and maps cross-domain values to legacy_unknown", () => {
+    expect(reviewHistorySourceLabel("ui")).toBe("来源：看板 UI 通道");
+    expect(reviewHistorySourceLabel("model")).toBe("来源：模型判词");
+    expect(reviewHistorySourceLabel("independent_reviewer")).toBe("来源：独立 reviewer");
+    expect(reviewHistorySourceLabel("legacy_unknown")).toBe("来源：历史记录（来源未知）");
+    expect(reviewHistorySourceLabel("automatic_policy")).toBe("来源：历史记录（来源未知）");
+    expect(planDecisionSourceLabel("automatic_policy")).toBe("来源：自动审批策略");
+    expect(planDecisionSourceLabel("independent_reviewer")).toBe("来源：历史记录（来源未知）");
+    expect(planDecisionSourceLabel(undefined)).toBe("来源：历史记录（来源未知）");
+    expect(reviewHistorySourceOf("automatic_policy")).toBe("legacy_unknown");
+    expect(planDecisionSourceOf("independent_reviewer")).toBe("legacy_unknown");
+    expect(reviewHistorySourceOf(undefined)).toBe("legacy_unknown");
+    expect(planDecisionSourceOf(undefined)).toBe("legacy_unknown");
+    for (const label of ["来源：看板 UI 通道", "来源：模型判词", "来源：自动审批策略", "来源：独立 reviewer", "来源：历史记录（来源未知）"]) {
+      expect(label).not.toMatch(/自然人|身份|本人|已认证/u);
+    }
+  });
+
+  it("wires both provenance labels into the drawer and reads them from the snapshot reader", () => {
+    expect(REVIEW_TS).toContain("export type ReviewHistorySource");
+    expect(REVIEW_TS).toContain("export type PlanDecisionSource");
+    expect(REVIEW_TS).toContain("export function reviewHistorySourceOf");
+    expect(REVIEW_TS).toContain("export function planDecisionSourceOf");
+    expect(REVIEW_TS).toContain("来源：自动审批策略");
+    expect(SNAPSHOT_READER_TS).toContain("reviewHistorySourceOf(entry.source)");
+    expect(SNAPSHOT_READER_TS).toContain("planDecisionSourceOf(plan.decision_source)");
+    expect(DRAWER_TS).toContain("planDecisionSourceLabel(plan.decision_source)");
+    expect(DRAWER_TS).toContain("reviewHistorySourceOf(row.source)");
+    expect(DRAWER_TS).toContain('sourceLabel.classList.add("plan-decision-source")');
   });
 });
 

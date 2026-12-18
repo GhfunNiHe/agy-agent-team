@@ -12,6 +12,8 @@ import {
   MAX_OUTPUT_LENGTH,
   MAX_REVIEW_HISTORY,
   REVIEW_BLOCKING_REASONS,
+  TASK_STATUS_REASONS,
+  type ReviewEligibility,
   type ReviewHistoryEntry,
   type TaskReviewStatus,
   type TaskReviewVerdict,
@@ -82,6 +84,28 @@ export function acceptanceState(
 /** True when the status reason means an unfinished review/verify gate. */
 export function isReviewBlockingReason(reason: string | undefined): boolean {
   return reason !== undefined && REVIEW_BLOCKING_REASONS.includes(reason);
+}
+
+/** Only runtime-confirmed terminal review holds, never verify failures. */
+export function isManualReviewReason(reason: string | undefined): boolean {
+  return reason === TASK_STATUS_REASONS.reviewFailed || reason === TASK_STATUS_REASONS.reviewInterrupted
+    || reason === TASK_STATUS_REASONS.reviewInvalidVerdict || reason === TASK_STATUS_REASONS.reviewMaxRoundsExceeded;
+}
+
+export function nextManualReviewRound(task: TeamTask): number {
+  // Startup/liveness failures can append a history row without advancing the
+  // automated rework counter. A manual verdict still consumes its own round.
+  const lastTerminalRound = task.reviewManualRevision === task.revision ? task.reviewHistory?.at(-1)?.round ?? 0 : 0;
+  return Math.max(task.reviewRounds ?? 0, lastTerminalRound) + 1;
+}
+
+/** Journal authority. Lack of an active runtime/heartbeat is never evidence of termination. */
+export function storedReviewEligibility(task: TeamTask): Exclude<ReviewEligibility, "active"> {
+  if (!reviewRequired(task) || isTaskAccepted(task)) return "not_required";
+  if (task.status === "completed") return "unknown";
+  if (task.status !== "blocked" || !isManualReviewReason(task.statusReason)) return "not_required";
+  if (task.reviewManualRevision !== task.revision || task.reviewStatus !== "changes_requested") return "unknown";
+  return nextManualReviewRound(task) <= 10 ? "manual_required" : "not_required";
 }
 
 export interface ReviewVerdictParse {

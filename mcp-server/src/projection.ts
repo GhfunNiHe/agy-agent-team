@@ -9,13 +9,16 @@ import {
   MAX_VERIFY_SUMMARY_LENGTH,
   MAX_SUBJECT_LENGTH,
   TeamError,
+  isDecisionSource,
   isTaskId,
   taskIdNumber,
   type ArtifactHistoryEntry,
   type ArtifactSource,
   type ArtifactWorkspaceMode,
   type PlanDecision,
+  type PlanDecisionSource,
   type PlanStatus,
+  type ReviewDecisionSource,
   type ReviewHistoryEntry,
   type TaskHandoff,
   type TaskReviewStatus,
@@ -39,7 +42,7 @@ import {
   normalizeWriteScopes,
   TaskGraphError,
 } from "./task-view.js";
-import { isTaskAccepted } from "./task-completion.js";
+import { isManualReviewReason, isTaskAccepted, storedReviewEligibility, taskEvidenceDigest } from "./task-completion.js";
 
 const STATUSES: readonly TaskStatus[] = [
   "pending",
@@ -354,10 +357,15 @@ function checkReviewHistory(value: unknown): ReviewHistoryEntry[] {
       model = item.model;
     }
     const at = checkIso(item.at, `reviewHistory[${index}].at`);
+    const source = item.source;
+    if (source !== undefined && (!isDecisionSource(source) || source === "automatic_policy")) {
+      invalid(`reviewHistory[${index}].source is invalid`);
+    }
     rows.push({
       round, status, verdict,
       ...(text === undefined ? {} : { text }),
       ...(model === undefined ? {} : { model }),
+      ...(source === undefined ? {} : { source }),
       at,
     });
   }
@@ -638,6 +646,16 @@ export class TaskProjection {
     // consistent or the line is corrupt.
     let reviewVerdict: TaskReviewVerdict | undefined;
     if (raw.reviewVerdict !== undefined) reviewVerdict = checkReviewVerdict(raw.reviewVerdict);
+    let reviewSource: ReviewDecisionSource | undefined;
+    if (raw.reviewSource !== undefined) {
+      if (!isDecisionSource(raw.reviewSource) || raw.reviewSource === "automatic_policy") invalid("reviewSource is invalid");
+      reviewSource = raw.reviewSource;
+    }
+    let reviewManualRevision: number | undefined;
+    if (raw.reviewManualRevision !== undefined) {
+      reviewManualRevision = checkNonNegativeInteger(raw.reviewManualRevision, "reviewManualRevision", revision);
+      if (reviewManualRevision < 1) invalid("reviewManualRevision must be positive");
+    }
     let reviewOutput: string | undefined;
     if (raw.reviewOutput !== undefined) {
       if (typeof raw.reviewOutput !== "string") invalid("reviewOutput must be a string");
@@ -693,6 +711,11 @@ export class TaskProjection {
     const updatedAt = checkIso(raw.updatedAt, "updatedAt");
 
     const previous = state.tasks.get(raw.id);
+    if (reviewManualRevision === revision && (previous?.status !== "completed" || previous.reviewStatus !== "in_review"
+      || status !== "blocked" || !isManualReviewReason(statusReason) || reviewStatus !== "changes_requested"
+      || reviewSource !== "independent_reviewer" || reviewVerdict === undefined || reviewVerdict === "approved")) {
+      invalid("reviewManualRevision requires a terminal independent review of the previous submission");
+    }
     if (previous === undefined) {
       if (revision !== 1) invalid("a new task must start at revision 1");
       if (status !== "pending") invalid("a new task must start pending");
@@ -704,7 +727,11 @@ export class TaskProjection {
         invalid("task revision must be exactly the previous revision plus one");
       }
       if (status === "deleted" && previous.status === "deleted") invalid("deleted tasks are terminal");
-      if (!ALLOWED_STATUS_TRANSITIONS[previous.status].includes(status)) {
+      const manualAcceptance = previous.status === "blocked" && status === "completed"
+        && storedReviewEligibility(previous) === "manual_required" && reviewVerdict === "approved"
+        && (reviewSource === "ui" || reviewSource === "model") && reviewAcceptedRevision === revision
+        && reviewEvidenceDigest === taskEvidenceDigest(previous);
+      if (!manualAcceptance && !ALLOWED_STATUS_TRANSITIONS[previous.status].includes(status)) {
         invalid(`status transition ${previous.status} -> ${status} is not allowed`);
       }
       if (previous.createdAt !== createdAt) invalid("createdAt must not change");
@@ -758,6 +785,8 @@ export class TaskProjection {
       ...(reviewRounds === undefined ? {} : { reviewRounds }),
       ...(reviewStatus === undefined ? {} : { reviewStatus }),
       ...(reviewVerdict === undefined ? {} : { reviewVerdict }),
+      ...(reviewVerdict === undefined || reviewSource === undefined ? {} : { reviewSource }),
+      ...(reviewManualRevision === undefined ? {} : { reviewManualRevision }),
       ...(reviewOutput === undefined ? {} : { reviewOutput }),
       ...(reviewHistory === undefined ? {} : { reviewHistory }),
       ...(reviewAttempts === undefined ? {} : { reviewAttempts }),
@@ -828,9 +857,14 @@ export class TaskProjection {
       invalid("plan decision is invalid");
     }
     const decision = raw.decision as PlanDecision | null;
+    let decisionSource: PlanDecisionSource | undefined;
+    if (raw.decisionSource !== undefined) {
+      if (!isDecisionSource(raw.decisionSource) || raw.decisionSource === "independent_reviewer") invalid("plan decisionSource is invalid");
+      decisionSource = raw.decisionSource;
+    }
 
     if (status === "draft") {
-      if (decidedAt !== null || decidedBy !== null || decision !== null) {
+      if (decidedAt !== null || decidedBy !== null || decision !== null || decisionSource !== undefined) {
         invalid("a draft plan must not carry a decision");
       }
     } else if (status === "approved") {
@@ -1023,7 +1057,8 @@ export class TaskProjection {
     }
 
     return {
-      plan: { revision, status, createdAt, updatedAt, decidedAt, decidedBy, decision, tasks: planTasks },
+      plan: { revision, status, createdAt, updatedAt, decidedAt, decidedBy, decision,
+        ...(decisionSource === undefined ? {} : { decisionSource }), tasks: planTasks },
       tasks: materialized,
     };
   }

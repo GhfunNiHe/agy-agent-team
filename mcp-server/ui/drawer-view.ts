@@ -1,11 +1,11 @@
 import { type ViewContext } from "./view-context.js";
 import { canSendHostMessage, HOST_MESSAGE_UNAVAILABLE } from "./host-transport.js";
-import type { UiNode, UiSnapshot, UiTask } from "../src/ui/contract.js";
+import type { UiNode, UiPlanDetailPage, UiPlanDetailTask, UiSnapshot, UiTask } from "../src/ui/contract.js";
 import { renderAvatar } from "./avatar-view.js";
 import { alignSidebar, openSharedTransition, closeSharedTransition, resetSharedTransition, instantMotion } from "./shared-transition.js";
 import { createManualWorktreeControls } from "./worktree-controls.js";
 import { createDiffCache, detailNeedsRender, detailSignature, diffCacheKey, diffResponseMatches, diffResultApplies, diffSourceMatches } from "./detail-refresh.js";
-import { acceptanceLabel, authorOutput, reviewRows, verdictLabel, verdictView, verifyEvidence, verifyStatus, type ReviewEvidenceTask } from "./review-sections.js";
+import { acceptanceLabel, authorOutput, planDecisionSourceLabel, reviewEligibilityHint, reviewEligibilityLabel, reviewEligibilityOf, reviewHistorySourceOf, reviewRows, reviewSourceLabel, verdictLabel, verdictView, verifyEvidence, verifyStatus, type ReviewEvidenceTask } from "./review-sections.js";
 import { renderMarkdown } from "./markdown.js";
 import { readingToggle, updateReadingToggle } from "./reading-mode.js";
 import { createDiffView, diffCoverageNote, diffPatchMatchesFile } from "./diff-view.js";
@@ -16,6 +16,7 @@ import { payloadOf, readRecord, readString } from "./snapshot-reader.js";
 import { actionButton, chip, el, note, section, shortId, TASK_STATUS_LABEL, PLAN_STATUS_LABEL } from "./view-utils.js";
 
 type DrawerMode = "node" | "task" | "plan";
+type PlanDecisionLock = { key: string; phase: "pending" | "recheck" | "decided" };
 
 function markdownBlock(source: string, cls: string, compact = false): HTMLElement {
   const block = el("div", "markdown " + cls + (compact ? " markdown-compact md-compact" : ""));
@@ -31,12 +32,19 @@ function taskEvidence(task: UiTask, value: unknown): ReviewEvidenceTask {
     if (typeof evidence[field] === "string") result[field] = evidence[field];
   }
   if (Array.isArray(evidence.review_history)) {
+    const prior = task.review_history ?? [];
     result.review_history = evidence.review_history.flatMap((item, index) => {
       const row = readRecord(item);
       if (!row) return [];
+      const round = typeof row.round === "number" ? row.round : index + 1;
+      // Diff evidence is a second wire path: keep its stamped channel and fall
+      // back to the normalized snapshot row for an older server that omits it.
+      const source = row.source === undefined
+        ? reviewHistorySourceOf(prior.find(entry => entry.round === round)?.source)
+        : reviewHistorySourceOf(row.source);
       return [{
-        round: typeof row.round === "number" ? row.round : index + 1,
-        status: readString(row.status), verdict: readString(row.verdict),
+        round,
+        status: readString(row.status), verdict: readString(row.verdict), source,
         model: readString(row.model), text: readString(row.text),
       }];
     });
@@ -44,7 +52,14 @@ function taskEvidence(task: UiTask, value: unknown): ReviewEvidenceTask {
   return result;
 }
 
-function renderEvidence(target: HTMLElement, task: UiTask, evidence: ReviewEvidenceTask, expand: () => void): void {
+interface ManualReviewController {
+  state: { output: string; busy: boolean; submitted: boolean; message: string; tone: "" | "ok" | "error" };
+  onChange(value: string): void;
+  onSubmit(verdict: "approved" | "changes_requested"): void;
+}
+
+function renderEvidence(target: HTMLElement, task: UiTask, evidence: ReviewEvidenceTask, expand: () => void,
+  manual?: ManualReviewController): void {
   target.replaceChildren();
   const author = authorOutput(evidence);
   if (author) {
@@ -57,10 +72,12 @@ function renderEvidence(target: HTMLElement, task: UiTask, evidence: ReviewEvide
   }
   const verdict = verdictView(evidence);
   const rounds = reviewRows(evidence);
-  if (verdict || rounds.length > 0 || task.review_status !== undefined) {
+  const eligibility = reviewEligibilityOf(task.review_eligibility);
+  const sourceLabel = reviewSourceLabel(task.review_source);
+  if (verdict || rounds.length > 0 || task.review_status !== undefined || eligibility !== undefined) {
     const review = section("自动审阅门禁（Review Gate）");
-    if (task.accepted === false && task.status_reason === "review_pending") {
-      review.append(note("已提交，尚未验收。若审阅者已断线，请由 Lead 核对独立审阅结果后记录判词，或重新打开任务。"));
+    if (task.accepted === false && task.status_reason === "review_pending" && eligibility === undefined) {
+      review.append(note("已提交，尚未验收。请等待服务端确认审阅状态；在服务端明确可人工处理之前不能记录判词。"));
     }
     const history = el("div", "task-history task-full");
     if (verdict) {
@@ -77,6 +94,43 @@ function renderEvidence(target: HTMLElement, task: UiTask, evidence: ReviewEvide
       if (row.text) history.append(markdownBlock(row.text, "task-round-verdict"));
     }
     review.append(history);
+    if (sourceLabel) review.append(chip(sourceLabel));
+    if (eligibility === "manual_required") review.append(chip(reviewEligibilityLabel(eligibility)));
+    if (eligibility === "active" || eligibility === "unknown") {
+      const hint = note(reviewEligibilityHint(eligibility));
+      hint.classList.add("review-readonly-hint");
+      hint.setAttribute("role", "status");
+      review.append(hint);
+    } else if (eligibility === "manual_required" && manual) {
+      const box = el("div", "manual-review task-full");
+      box.append(note(reviewEligibilityHint(eligibility)));
+      const output = el("textarea", "settings-input manual-review-output") as HTMLTextAreaElement;
+      output.rows = 3;
+      output.maxLength = 16384;
+      output.placeholder = "人工复核说明（可选，最多 16,384 字符）";
+      output.setAttribute("aria-label", "人工复核说明（可选）");
+      output.value = manual.state.output;
+      output.dataset.draftKey = "manual-review:output";
+      output.addEventListener("input", () => manual.onChange(output.value));
+      const approve = actionButton("人工通过", () => { manual.onChange(output.value); manual.onSubmit("approved"); }, "btn btn-gold manual-review-approve");
+      const reject = actionButton("人工退回返工", () => { manual.onChange(output.value); manual.onSubmit("changes_requested"); }, "btn manual-review-reject");
+      approve.disabled = reject.disabled = manual.state.busy || manual.state.submitted;
+      const buttons = el("div", "manual-review-actions");
+      buttons.append(approve, reject);
+      box.append(output, buttons);
+      if (manual.state.message) {
+        const message = note(manual.state.message);
+        message.classList.add("manual-review-status");
+        message.setAttribute("role", manual.state.tone === "error" ? "alert" : "status");
+        box.append(message);
+      }
+      review.append(box);
+    } else if (eligibility === "manual_required") {
+      const hint = note(reviewEligibilityHint(eligibility));
+      hint.classList.add("review-readonly-hint");
+      hint.setAttribute("role", "status");
+      review.append(hint);
+    }
     target.append(review);
   }
   const verify = verifyEvidence(evidence);
@@ -110,6 +164,9 @@ export function createDrawerView(ctx: ViewContext, actions: {
 
   let drawerKey = "";
   let drawerSignature = "";
+  // Scope a decision to the bound draft, not its replaceable DOM or preview.
+  let planDecisionLock: PlanDecisionLock | undefined;
+  let refreshPlanControls: ((key: string) => void) | undefined;
   let mountedLists: Pick<UiTask, "revision" | "write_scopes" | "write_scopes_total" | "blocked_by" | "blocked_by_total"> | undefined;
   let showDiff = false;
   let workspaceRevision: number | undefined;
@@ -459,6 +516,109 @@ export function createDrawerView(ctx: ViewContext, actions: {
       selectTab(false);
       docTab.focus();
     };
+    // Manual review is offered only when the server says this exact revision is
+    // eligible. Active/unknown stay read-only and replies from an old revision
+    // (or another task mount) are dropped before they can paint.
+    let manualReviewKey = "";
+    const manualReview = { output: "", busy: false, submitted: false, message: "", tone: "" as "" | "ok" | "error" };
+    let manualReviewVersion = 0;
+    const manualReviewMountToken = state.token;
+    const manualReviewMountGeneration = state.sessionGeneration ?? 0;
+    function manualReviewMounted(taskId: string): boolean {
+      return !disposed && !state.destroyed && state.drawerOpen && state.token === manualReviewMountToken
+        && (state.sessionGeneration ?? 0) === manualReviewMountGeneration && state.selectedTaskId === taskId
+        && elements.drawerPanel.contains(evidence) && elements.drawerPanel.contains(body);
+    }
+    function manualReviewController(nextTask: UiTask): ManualReviewController {
+      const key = [nextTask.id, nextTask.revision, nextTask.review_eligibility ?? ""].join("|");
+      if (manualReviewKey !== key) {
+        manualReviewKey = key;
+        manualReviewVersion += 1;
+        manualReview.output = "";
+        manualReview.busy = false;
+        manualReview.submitted = false;
+        manualReview.message = "";
+        manualReview.tone = "";
+      }
+      return {
+        state: manualReview,
+        onChange(value) { manualReview.output = value; },
+        onSubmit(verdict) { void submitManualReview(verdict); },
+      };
+    }
+    function rerenderEvidence(): void {
+      renderEvidence(evidence, task, taskEvidence(task, details), expandDocs, manualReviewController(task));
+    }
+    async function submitManualReview(verdict: "approved" | "changes_requested"): Promise<void> {
+      if (manualReview.busy || manualReview.submitted) return;
+      const live = findTask(task.id);
+      if (!live || !manualReviewMounted(live.id)) return;
+      if (live.revision !== task.revision || live.review_eligibility !== "manual_required") {
+        manualReview.message = "任务或审阅状态已变化：请刷新并重读当前修订后再决定。";
+        manualReview.tone = "error";
+        rerenderEvidence();
+        return;
+      }
+      const token = state.token;
+      if (!token) return;
+      const version = ++manualReviewVersion;
+      const taskId = live.id;
+      const revision = live.revision;
+      const output = manualReview.output;
+      const applies = () => version === manualReviewVersion && manualReviewMounted(taskId)
+        && findTask(taskId)?.revision === revision && findTask(taskId)?.review_eligibility === "manual_required";
+      manualReview.busy = true;
+      manualReview.message = verdict === "approved" ? "正在提交人工通过…" : "正在提交人工退回返工…";
+      manualReview.tone = "";
+      rerenderEvidence();
+      try {
+        const result = await callServerTool("team_ui_task_review", {
+          view_token: token, task_id: taskId, expected_revision: revision, review_verdict: verdict,
+          ...(output.length > 0 ? { review_output: output } : {}),
+        }, { timeout: 10_000 });
+        if (!applies()) return;
+        const payload = payloadOf(result);
+        if (result.isError === true || !payload) {
+          const error = readRecord(payload?.error);
+          const code = readString(error?.code);
+          const text = code === "TEAM_TASK_STALE_REVISION" ? "任务或审阅状态已变化，请刷新后重读当前修订。"
+            : code === "TEAM_CONFLICT" ? "服务端未确认当前状态可人工处理（可能审阅进行中、状态未知或已被处理）。请刷新后重读。"
+            : readString(error?.message) || "提交人工判词失败，请刷新后重试。";
+          manualReview.busy = false;
+          manualReview.message = text;
+          manualReview.tone = "error";
+          rerenderEvidence();
+          showToast(text, "error");
+          if (runPoll) void runPoll();
+          return;
+        }
+        const taskIdOk = payload.task_id === taskId;
+        const revisionOk = typeof payload.revision === "number" && Number.isSafeInteger(payload.revision) && payload.revision > revision;
+        if (!taskIdOk || !revisionOk) {
+          manualReview.busy = false;
+          manualReview.message = "服务端回执不完整，未确认人工判词已记录；请刷新后重读。";
+          manualReview.tone = "error";
+          rerenderEvidence();
+          if (runPoll) void runPoll();
+          return;
+        }
+        manualReview.busy = false;
+        manualReview.submitted = true;
+        manualReview.output = "";
+        manualReview.message = verdict === "approved" ? "已记录人工通过；正在刷新任务状态…" : "已记录人工退回返工；正在刷新任务状态…";
+        manualReview.tone = "ok";
+        rerenderEvidence();
+        showToast("已记录人工判词。", "ok");
+        if (runPoll) void runPoll();
+      } catch {
+        if (!applies()) return;
+        manualReview.busy = false;
+        manualReview.message = "提交人工判词失败，未确认成功；请刷新后重试。";
+        manualReview.tone = "error";
+        rerenderEvidence();
+        showToast("提交人工判词失败。", "error");
+      }
+    }
     // A Git result is mutable even without a task revision. Only this mount owns these successes.
     const diffCache = createDiffCache();
     let settleAnchor: (() => void) | undefined;
@@ -577,7 +737,7 @@ export function createDrawerView(ctx: ViewContext, actions: {
       const stamp = JSON.stringify(evidenceFields);
       if (evidenceStamp !== stamp) {
         evidenceStamp = stamp;
-        renderEvidence(evidence, next, taskEvidence(next, details), expandDocs);
+        renderEvidence(evidence, next, taskEvidence(next, details), expandDocs, manualReviewController(next));
       }
       if (!Array.isArray(details?.artifact_paths) && JSON.stringify(artifact_paths) !== JSON.stringify(task.artifact_paths)) {
         artifactSlot.replaceChildren();
@@ -626,7 +786,7 @@ export function createDrawerView(ctx: ViewContext, actions: {
         ready = true;
         details = readRecord(payload.evidence);
         if (details) {
-          renderEvidence(evidence, task, taskEvidence(task, details), expandDocs);
+          renderEvidence(evidence, task, taskEvidence(task, details), expandDocs, manualReviewController(task));
           if (Array.isArray(details.artifact_paths)) renderArtifacts(details.artifact_paths);
         }
         diffBody.replaceChildren();
@@ -787,62 +947,82 @@ export function createDrawerView(ctx: ViewContext, actions: {
     return undefined;
   }
 
-  function loadPlanText(plan: NonNullable<UiSnapshot["plan"]>, intro: HTMLElement, rows: HTMLElement[], remaining?: HTMLElement): void {
-    const token = state.token;
-    if (!token || plan.status !== "draft" || !plan.task_count || !rows.length) return;
-    const signature = planSignature(plan);
-    const current = () => !disposed && !state.destroyed && state.selectedPlan && state.drawerOpen && state.token === token
-      && signature === planSignature(state.snapshot?.plan) && elements.drawerPanel.contains(intro);
-    const status = note("");
-    const more = (offset: number) => {
-      if (offset >= plan.task_count) return status.remove();
-      if (offset < rows.length) {
-        status.replaceChildren(actionButton("继续读取计划说明", () => void load(offset)));
-      } else if (remaining) {
-        status.remove();
-        status.replaceChildren(actionButton(`读取剩余说明（从第 ${offset + 1} 项开始）`, () => void load(offset)));
-        remaining.append(status);
-      } else status.remove();
+  function readPlanDetailTask(value: unknown): { task: UiPlanDetailTask | null; invalid: string[] } {
+    const record = readRecord(value);
+    if (!record) return { task: null, invalid: ["任务记录"] };
+    const invalid: string[] = [];
+    const isString = (item: unknown): item is string => typeof item === "string";
+    const isNullableString = (item: unknown): item is string | null => item === null || typeof item === "string";
+    const isNullablePositiveInt = (item: unknown): item is number | null => item === null
+      || (typeof item === "number" && Number.isSafeInteger(item) && item > 0);
+    const isNullableRoundLimit = (item: unknown): item is number | null => item === null
+      || (typeof item === "number" && Number.isSafeInteger(item) && item >= 0);
+    if (!isString(record.key) || record.key.length === 0) invalid.push("key");
+    if (!isString(record.subject) || record.subject.length === 0) invalid.push("subject");
+    if (!isString(record.description)) invalid.push("description");
+    if (!Array.isArray(record.blocked_by) || !record.blocked_by.every(isString)) invalid.push("blocked_by");
+    if (!Array.isArray(record.write_scopes) || !record.write_scopes.every(isString)) invalid.push("write_scopes");
+    if (!isNullableString(record.verify_cmd)) invalid.push("verify_cmd");
+    if (!isNullablePositiveInt(record.verify_timeout_seconds)) invalid.push("verify_timeout_seconds");
+    if (!isNullableString(record.review_model)) invalid.push("review_model");
+    if (!isNullableRoundLimit(record.max_review_rounds)) invalid.push("max_review_rounds");
+    if (!isNullableString(record.task_id)) invalid.push("task_id");
+    if (invalid.length > 0) return { task: null, invalid };
+    return {
+      task: {
+        key: record.key as string,
+        subject: record.subject as string,
+        description: record.description as string,
+        blocked_by: record.blocked_by as string[],
+        write_scopes: record.write_scopes as string[],
+        verify_cmd: record.verify_cmd as string | null,
+        verify_timeout_seconds: record.verify_timeout_seconds as number | null,
+        review_model: record.review_model as string | null,
+        max_review_rounds: record.max_review_rounds as number | null,
+        task_id: record.task_id as string | null,
+      },
+      invalid: [],
     };
-    intro.append(status);
-    const load = async (offset: number) => {
-      if (!current()) return;
-      status.replaceChildren(note("正在读取计划说明…"));
-      try {
-        const result = await callServerTool("team_ui_get_snapshot", {
-          view_token: token, plan_detail: { revision: plan.revision, offset },
-        }, { timeout: 10_000 });
-        if (!current()) return;
-        const payload = payloadOf(result);
-        if (result.isError || !payload || payload.revision !== plan.revision || payload.offset !== offset
-          || payload.total !== plan.task_count || !Array.isArray(payload.draft_tasks)
-          || payload.draft_tasks.length > 32 || offset + payload.draft_tasks.length > plan.task_count || !payload.draft_tasks.length
-          || payload.draft_tasks.some(item => typeof readRecord(item)?.description !== "string")) throw new Error("invalid plan page");
-        if (offset === 0 && !plan.description && readString(payload.description)) {
-          intro.append(markdownBlock(readString(payload.description), "plan-description"));
-        }
-        for (const [index, entry] of payload.draft_tasks.entries()) {
-          const text = readString(readRecord(entry)?.description);
-          const position = offset + index;
-          if (position < rows.length) {
-            if (text.trim()) rows[position]!.replaceChildren(markdownBlock(text, "plan-task-description"));
-          } else if (remaining) {
-            // Detail pages contain descriptions only, and a byte-limited page can cross the preview boundary.
-            const item = section(`第 ${position + 1} 项说明`);
-            item.append(text.trim() ? markdownBlock(text, "plan-task-description") : note("暂无说明。"));
-            remaining.append(item);
-          }
-        }
-        more(offset + payload.draft_tasks.length);
-      } catch {
-        if (current()) status.replaceChildren(note("暂时无法读取计划说明。"), actionButton("重试", () => void load(offset)));
+  }
+
+  function readPlanDetailPage(value: unknown, expected: { revision: number; offset: number; total: number }): { page: UiPlanDetailPage | null; error: string; stale?: boolean } {
+    const record = readRecord(value);
+    if (!record) return { page: null, error: "响应不是对象" };
+    if (record.revision !== expected.revision) {
+      const { revision } = record;
+      return { page: null, error: "修订不一致（预期 v" + expected.revision + "，收到 " + String(revision) + "）",
+        stale: typeof revision === "number" && Number.isSafeInteger(revision) && revision > 0 };
+    }
+    if (record.offset !== expected.offset) return { page: null, error: "offset 不连续（预期 " + expected.offset + "，收到 " + String(record.offset) + "）" };
+    if (record.total !== expected.total) return { page: null, error: "total 不一致（预期 " + expected.total + "，收到 " + String(record.total) + "）" };
+    const rows = record.draft_tasks;
+    if (!Array.isArray(rows) || rows.length === 0) return { page: null, error: "页面没有任务" };
+    if (rows.length > expected.total - expected.offset) return { page: null, error: "本页任务数超过剩余总数" };
+    const tasks: UiPlanDetailTask[] = [];
+    for (const [index, raw] of rows.entries()) {
+      const parsed = readPlanDetailTask(raw);
+      if (!parsed.task) {
+        return { page: null, error: "第 " + (expected.offset + index + 1) + " 项字段缺失或无效（" + parsed.invalid.join("、") + "）" };
       }
+      tasks.push(parsed.task);
+    }
+    const next = record.next_offset;
+    const end = expected.offset + tasks.length;
+    if (next === null) {
+      if (end !== expected.total) return { page: null, error: "next_offset 提前结束（已加载 " + end + " / " + expected.total + "）" };
+    } else if (next === undefined) return { page: null, error: "缺少 next_offset 字段" };
+    else if (end === expected.total) return { page: null, error: "末页的 next_offset 必须为 null" };
+    else if (typeof next !== "number" || !Number.isSafeInteger(next) || next <= expected.offset || next > expected.total || next !== end) {
+      return { page: null, error: "next_offset 未连续前进（预期 " + end + "，收到 " + String(next) + "）" };
+    }
+    return {
+      page: {
+        revision: expected.revision, offset: expected.offset, total: expected.total, next_offset: next,
+        ...(typeof record.description === "string" ? { description: record.description } : {}),
+        draft_tasks: tasks,
+      },
+      error: "",
     };
-    // Older snapshots can supply the descriptions inline. Do not page known blanks.
-    const inline = plan.draft_tasks?.every(task => task.description !== undefined);
-    if (inline && (plan.description !== undefined || plan.draft_tasks?.every(task => !task.description?.trim()))) {
-      more(rows.length);
-    } else void load(0);
   }
 
   function buildPlanDetail(plan: NonNullable<UiSnapshot["plan"]>): void {
@@ -857,57 +1037,287 @@ export function createDrawerView(ctx: ViewContext, actions: {
     header.append(id, detailClose());
     const intro = el("div", "plan-intro");
     if (plan.status === "draft" && plan.description) intro.append(markdownBlock(plan.description, "plan-description"));
-    const rows: HTMLElement[] = [];
     body.append(header, intro);
-    if (plan.draft_tasks?.length) {
-      const tasks = el("ul", "plan-draft-tasks");
-      for (const task of plan.draft_tasks) {
-        const row = el("li", "detail-section");
-        const subject = el("div", "detail-name");
-        subject.textContent = task.key ? task.key + " · " + task.subject : task.subject;
-        row.append(subject);
-        const description = el("div", "plan-task-text");
-        if (task.description) description.append(markdownBlock(task.description, "plan-task-description"));
-        rows.push(description);
-        row.append(description);
-        if (task.blocked_by?.length) {
-          const deps = el("div", "task-chips");
-          deps.append(chip("依赖：" + task.blocked_by.join(", ")));
-          row.append(deps);
-        }
-        if (task.write_scopes?.length) {
-          const scopes = el("div", "task-chips");
-          for (const scope of task.write_scopes) scopes.append(chip(scope));
-          row.append(scopes);
-        }
-        if (task.verify_cmd) {
-          row.append(note("验证：" + task.verify_cmd));
-        }
-        if (task.review_model || task.max_review_rounds !== undefined) {
-          const reviewParts: string[] = [];
-          if (task.review_model) reviewParts.push("模型 " + task.review_model);
-          if (task.max_review_rounds !== undefined) {
-            reviewParts.push(task.max_review_rounds === 0 ? "自动审阅 0 轮" : "最多 " + task.max_review_rounds + " 轮");
-          }
-          row.append(note("审阅：" + reviewParts.join(" · ")));
-        }
-        tasks.append(row);
-      }
-      body.append(tasks);
+    if (plan.status !== "draft") {
+      body.append(note("计划已决定，不再接受批准或驳回。批准计划仅创建待领取任务，不会自动开始执行。"));
+      const sourceLabel = note(planDecisionSourceLabel(plan.decision_source));
+      sourceLabel.classList.add("plan-decision-source");
+      sourceLabel.setAttribute("role", "status");
+      body.append(sourceLabel);
+      elements.drawerPanel.replaceChildren(body);
+      return;
     }
-    // Only the server-capped draft has an ordered suffix without preview rows.
-    const remaining = plan.status === "draft" && plan.draft_truncated && rows.length === 256 && plan.task_count > rows.length
-      ? el("div", "plan-remaining") : undefined;
-    if (remaining) body.append(remaining);
-    if (plan.status === "draft") {
-      const tasks = plan.draft_tasks ?? [];
-      if (plan.draft_truncated === true || tasks.length < plan.task_count || tasks.some((task) => task.write_scopes === undefined)) {
-        body.append(note("预览已省略部分内容，请在 Lead 对话中查看完整草稿。"));
-      }
-      body.append(note("请返回 Lead 对话确认审批；批准计划仅创建待领取任务，不会自动开始执行。"));
-    }
+    const previewNote = plan.draft_truncated === true
+      ? note("快照预览已省略部分内容，正在从服务端加载完整草案；加载完成前不能批准。") : undefined;
+    if (previewNote) body.append(previewNote);
+    const status = note("正在加载完整草案… 全部字段可见前不能批准。");
+    status.classList.add("plan-load-status");
+    status.setAttribute("role", "status");
+    const list = el("ul", "plan-draft-tasks");
+    list.hidden = true;
+    const decisions = el("div", "plan-decision");
+    const approve = actionButton("批准计划", () => void decide("approve"), "btn btn-gold plan-approve");
+    const reject = actionButton("驳回计划", () => void decide("reject"), "btn plan-reject");
+    const reload = actionButton("重新加载完整草案", () => restart(), "btn btn-ghost plan-reload");
+    const decisionNote = note("");
+    decisionNote.classList.add("plan-decision-note");
+    decisionNote.setAttribute("role", "status");
+    decisionNote.hidden = true;
+    decisions.append(approve, reject, reload, decisionNote);
+    body.append(status, list, decisions);
     elements.drawerPanel.replaceChildren(body);
-    loadPlanText(plan, intro, rows, remaining);
+
+    const token = state.token;
+    const { workspaceRoot, boardId, generation } = currentDiffScope();
+    const revision = plan.revision;
+    const key = drawerKey; // Revision plus workspace, board, session generation and token.
+    const total = plan.task_count;
+    let phase: "loading" | "ready" | "error" | "stale" = "loading";
+    let loaded = 0;
+    let errorText = "";
+    let decisionNoteText = "";
+    let decisionTone: "" | "ok" | "error" = "";
+    let loadVersion = 0;
+
+    const bound = () => !disposed && !state.destroyed && Boolean(token) && state.token === token
+      && (state.sessionGeneration ?? 0) === generation && boardId !== "" && state.boardId === boardId && state.workspaceRoot === workspaceRoot;
+    const mounted = () => bound() && state.surface === "main" && state.drawerOpen && state.selectedPlan && elements.drawerPanel.contains(body);
+    const samePlan = () => state.snapshot?.board_id === boardId && state.snapshot.plan?.status === "draft"
+      && Number.isSafeInteger(revision) && revision > 0 && state.snapshot.plan.revision === revision;
+    const sameTaskCount = () => state.snapshot?.plan?.task_count === total;
+    const lockForPlan = () => planDecisionLock?.key === key ? planDecisionLock : undefined;
+    const blocksReload = () => {
+      const lock = lockForPlan()?.phase;
+      return lock === "pending" || lock === "decided";
+    };
+    const canSubmitDecision = () => !lockForPlan() && mounted() && samePlan();
+    const allTasksRendered = () => total > 0
+      && loaded === total && list.children.length === total && !list.hidden && elements.drawerPanel.contains(list);
+    const canApprove = () => canSubmitDecision() && phase === "ready" && sameTaskCount() && allTasksRendered();
+    const canReject = () => canSubmitDecision() && phase !== "stale";
+    const invalidatesPlan = (code: string) => code === "TEAM_PLAN_STALE_REVISION" || code === "TEAM_PLAN_ALREADY_DECIDED"
+      || code === "TEAM_PLAN_NOT_FOUND" || code === "TEAM_UI_VIEW_EXPIRED";
+
+    function refreshControls(): void {
+      const lock = lockForPlan()?.phase;
+      approve.disabled = !canApprove();
+      reject.disabled = !canReject();
+      reload.disabled = !mounted() || blocksReload();
+      if (previewNote) previewNote.hidden = phase !== "loading" || lock === "decided";
+      if (lock === "decided") status.textContent = "已提交计划决定，等待看板刷新…";
+      else if (phase === "loading") status.textContent = "正在加载完整草案 " + loaded + " / " + total + " 项… 全部字段可见前不能批准。";
+      else if (phase === "ready") status.textContent = "完整草案已加载 " + loaded + " / " + total + " 项（v" + revision + "）。请核对全部任务后再决定。";
+      else if (phase === "error") status.textContent = errorText + " 已禁止批准；请重新加载完整草案。";
+      else status.textContent = (errorText ? errorText + "。" : "")
+        + "计划已变化、修订不一致或会话失效，已停止加载并禁止批准或驳回。请重新加载完整草案。";
+      const message = decisionNoteText || (lock === "pending" ? "正在提交计划决定…"
+        : lock === "recheck" && phase !== "stale" ? "上次计划决定尚未核实，请重新加载完整草案。" : "");
+      decisionNote.textContent = message;
+      decisionNote.setAttribute("role", decisionTone === "error" ? "alert" : "status");
+      decisionNote.hidden = message === "";
+    }
+
+    function appendTask(task: UiPlanDetailTask, index: number): void {
+      const row = el("li", "detail-section");
+      row.dataset.planIndex = String(index);
+      const subject = el("div", "detail-name");
+      subject.textContent = task.key ? task.key + " · " + task.subject : task.subject;
+      row.append(subject);
+      const description = el("div", "plan-task-text");
+      if (task.description.trim()) description.append(markdownBlock(task.description, "plan-task-description"));
+      else description.append(note("暂无说明。"));
+      row.append(description);
+      const deps = el("div", "task-chips");
+      deps.append(chip(task.blocked_by.length ? "依赖：" + task.blocked_by.join(", ") : "依赖：无"));
+      row.append(deps);
+      if (task.write_scopes.length) {
+        const scopes = el("div", "task-chips");
+        for (const scope of task.write_scopes) scopes.append(chip(scope));
+        row.append(scopes);
+      } else row.append(note("未声明写域。"));
+      row.append(note(task.verify_cmd ? "验证：" + task.verify_cmd : "验证：未设置验证命令"));
+      if (task.verify_timeout_seconds !== null) row.append(note("验证超时：" + task.verify_timeout_seconds + " 秒"));
+      const reviewParts: string[] = [];
+      if (task.review_model) reviewParts.push("模型 " + task.review_model);
+      else reviewParts.push("模型：未设置（不自动审阅）");
+      if (task.max_review_rounds !== null) {
+        reviewParts.push(task.max_review_rounds === 0 ? "自动审阅 0 轮" : "最多 " + task.max_review_rounds + " 轮");
+      } else reviewParts.push("审阅轮数：默认");
+      row.append(note("审阅：" + reviewParts.join(" · ")));
+      if (task.task_id !== null) row.append(note("任务 ID：" + task.task_id));
+      list.append(row);
+    }
+
+    function fail(version: number, message: string): void {
+      if (version !== loadVersion || !mounted()) return;
+      phase = "error";
+      errorText = message;
+      refreshControls();
+    }
+
+    function failStale(version: number, message = ""): void {
+      if (version !== loadVersion || !mounted()) return;
+      if (!lockForPlan()) planDecisionLock = { key, phase: "recheck" };
+      phase = "stale";
+      errorText = message;
+      refreshControls();
+    }
+
+    function loadApplies(version: number): boolean {
+      if (version !== loadVersion || lockForPlan()?.phase === "decided") return false;
+      if (!mounted()) {
+        if (elements.drawerPanel.contains(body)) refreshControls();
+        return false;
+      }
+      if (!samePlan()) { failStale(version); return false; }
+      if (!sameTaskCount()) { fail(version, "草案任务总数与当前快照不一致"); return false; }
+      return true;
+    }
+
+    async function loadAll(): Promise<void> {
+      const lock = lockForPlan();
+      if (lock?.phase === "decided") return;
+      // A page requested while the decision was pending cannot confirm its outcome.
+      const recheck = lock?.phase === "recheck" ? lock : undefined;
+      const version = ++loadVersion;
+      let offset = 0;
+      let descriptionSeen = plan.description !== undefined || Boolean(intro.querySelector(".plan-description"));
+      phase = "loading";
+      loaded = 0;
+      errorText = "";
+      decisionNoteText = "";
+      decisionTone = "";
+      list.replaceChildren();
+      list.hidden = true;
+      refreshControls();
+      if (!loadApplies(version)) return;
+      if (total <= 0) { fail(version, "计划未声明任何任务"); return; }
+      while (offset < total) {
+        try {
+          const result = await callServerTool("team_ui_get_snapshot", {
+            view_token: token, plan_detail: { revision, offset },
+          }, { timeout: 10_000 });
+          if (!loadApplies(version)) return;
+          const rawPayload = payloadOf(result);
+          if (result.isError === true || !rawPayload) {
+            const errorRecord = readRecord(rawPayload?.error);
+            const code = readString(errorRecord?.code);
+            if (invalidatesPlan(code)) { failStale(version); return; }
+            const message = readString(errorRecord?.message);
+            fail(version, "加载第 " + (offset + 1) + " 项起的草案失败" + (message ? "：" + message : ""));
+            return;
+          }
+          const parsed = readPlanDetailPage(rawPayload, { revision, offset, total });
+          if (!parsed.page) {
+            const message = "第 " + offset + " 项起的页面无效：" + parsed.error;
+            if (parsed.stale) failStale(version, message);
+            else fail(version, message);
+            return;
+          }
+          const page = parsed.page;
+          if (offset === 0 && typeof page.description === "string" && !descriptionSeen) {
+            descriptionSeen = true;
+            intro.append(markdownBlock(page.description, "plan-description"));
+          }
+          for (const [index, task] of page.draft_tasks.entries()) appendTask(task, offset + index);
+          loaded += page.draft_tasks.length;
+          if (loaded > total) { fail(version, "任务总数超过计划声明的 total"); return; }
+          list.hidden = loaded === 0;
+          if (page.next_offset === null || loaded >= total) {
+            if (loaded !== total) { fail(version, "页面在全部任务加载完成前结束"); return; }
+            break;
+          }
+          offset = page.next_offset;
+          refreshControls();
+        } catch {
+          if (!loadApplies(version)) return;
+          fail(version, "无法读取第 " + (offset + 1) + " 项起的页面");
+          return;
+        }
+      }
+      if (!loadApplies(version)) return;
+      if (!allTasksRendered()) { fail(version, "草案任务未全部显示"); return; }
+      phase = "ready";
+      // A recheck confirms the current draft only after all pages validate and render.
+      if (recheck && planDecisionLock === recheck) planDecisionLock = undefined;
+      refreshControls();
+    }
+
+    function restart(): void {
+      if (!mounted() || blocksReload()) return;
+      void loadAll();
+    }
+
+    async function decide(decision: "approve" | "reject"): Promise<void> {
+      if (!(decision === "approve" ? canApprove() : canReject())) { refreshControls(); return; }
+      const expected = revision;
+      const sameDecisionPlan = () => samePlan() && (decision === "reject" || sameTaskCount());
+      const version = ++loadVersion; // Reject can start before a detail request finishes.
+      const attempt: PlanDecisionLock = { key, phase: "pending" };
+      planDecisionLock = attempt;
+      decisionNoteText = decision === "approve" ? "正在提交批准…" : "正在提交驳回…";
+      decisionTone = "";
+      refreshControls();
+      try {
+        const result = await callServerTool("team_ui_plan_decide", {
+          view_token: token, expected_revision: expected, decision,
+        }, { timeout: 10_000 });
+        if (version !== loadVersion || !bound() || planDecisionLock !== attempt) return;
+        if (!sameDecisionPlan()) { failStale(version); return; }
+        const payload = payloadOf(result);
+        if (result.isError === true || !payload) {
+          if (!mounted()) return;
+          const error = readRecord(payload?.error);
+          const code = readString(error?.code);
+          if (invalidatesPlan(code)) {
+            decisionNoteText = "";
+            decisionTone = "";
+            failStale(version);
+            if (runPoll) void runPoll();
+            return;
+          }
+          phase = "error";
+          errorText = "计划决定未成功";
+          decisionNoteText = "决定失败：" + (readString(error?.message) || "服务端未确认") + "。请重新加载完整草案后重试。";
+          decisionTone = "error";
+          showToast("计划决定失败。", "error");
+          return;
+        }
+        const wantedStatus = decision === "approve" ? "approved" : "rejected";
+        if (payload.status !== wantedStatus || payload.decision !== decision || typeof payload.revision !== "number"
+          || !Number.isSafeInteger(payload.revision) || payload.revision <= revision) {
+          if (!mounted()) return;
+          phase = "error";
+          errorText = "服务端回执与请求不一致，未确认决定成功。";
+          decisionNoteText = "服务端回执与请求不一致，未确认决定成功；请重新加载完整草案后重读。";
+          decisionTone = "error";
+          return;
+        }
+        // The receipt can lock the same draft after a remount, but cannot apply
+        // the old mount’s notifications or reload side effects to the new one.
+        attempt.phase = "decided";
+        if (!mounted()) return;
+        decisionNoteText = decision === "approve" ? "计划已批准；批准仅创建待领取任务，不会自动开始执行。" : "计划已驳回；可修改草案后重新提交。";
+        decisionTone = "ok";
+        showToast(decision === "approve" ? "计划已批准。" : "计划已驳回。", "ok");
+        if (runPoll) void runPoll();
+      } catch {
+        if (version !== loadVersion || !mounted()) return;
+        if (!sameDecisionPlan()) { failStale(version); return; }
+        phase = "error";
+        errorText = "计划决定未得到服务端确认";
+        decisionNoteText = "计划决定未得到服务端确认；请重新加载完整草案后重试。";
+        decisionTone = "error";
+      } finally {
+        if (planDecisionLock === attempt && (!bound() || !samePlan())) planDecisionLock = undefined;
+        else if (attempt.phase === "pending") attempt.phase = "recheck";
+        if (version === loadVersion) refreshPlanControls?.(key);
+      }
+    }
+
+    refreshPlanControls = changedKey => { if (key === changedKey && mounted()) refreshControls(); };
+    refreshControls();
+    void loadAll();
   }
 
   function syncTaskWorktree(): void {
@@ -943,6 +1353,7 @@ export function createDrawerView(ctx: ViewContext, actions: {
     if (!shared || previous === drawerKey) alignSidebar(ctx, elements.drawer, open);
     if (!open) {
       disposeReading?.();
+      refreshPlanControls = undefined;
       elements.drawerPanel.replaceChildren();
       drawerSignature = "";
       return;
@@ -968,6 +1379,7 @@ export function createDrawerView(ctx: ViewContext, actions: {
       const snapshot = sameTask ? captureDetailState() : null;
       const anchor = sameTask && readingAnchor();
       disposeReading?.();
+      refreshPlanControls = undefined;
       if (drawerSignature) showDiff = false;
       drawerSignature = signature;
       elements.drawerPanel.scrollTop = elements.drawerPanel.scrollLeft = 0;
@@ -1139,6 +1551,8 @@ export function createDrawerView(ctx: ViewContext, actions: {
   function dispose(): void {
     if (disposed) return;
     disposed = true;
+    planDecisionLock = undefined;
+    refreshPlanControls = undefined;
     disposeReading?.();
     for (const type of inputEvents) elements.drawerPanel.removeEventListener?.(type, takeOver);
     elements.scrim.removeEventListener?.("click", onScrim);

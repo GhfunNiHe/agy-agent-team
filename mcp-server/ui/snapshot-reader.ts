@@ -14,6 +14,7 @@ import {
 import { memberContinuationEvidenceOf } from "../src/external/member-capabilities.js";
 import { readAvatarAccent } from "./avatar-view.js";
 import { registerSnapshotCompleteness, type NodeCompleteness } from "./attention.js";
+import { planDecisionSourceOf, reviewHistorySourceOf } from "./review-sections.js";
 
 const MAX_NODES = 160;
 const MAX_EDGES = 320;
@@ -343,7 +344,19 @@ function readArtifactPaths(value: unknown): string[] | undefined {
   return unique.size > 0 ? [...unique] : undefined;
 }
 
-function readTask(value: unknown): UiTask | null {
+type UiTaskRead = UiTask & { review_hint?: string };
+
+function readReviewEligibility(value: unknown): "not_required" | "active" | "unknown" | "manual_required" | undefined {
+  return value === "not_required" || value === "active" || value === "unknown" || value === "manual_required"
+    ? value : undefined;
+}
+
+function readReviewSource(value: unknown): "ui" | "model" | "independent_reviewer" | "legacy_unknown" | undefined {
+  return value === "ui" || value === "model" || value === "independent_reviewer" || value === "legacy_unknown"
+    ? value : undefined;
+}
+
+function readTask(value: unknown): UiTaskRead | null {
   const task = readRecord(value);
   if (!task) return null;
   const id = readString(task.id);
@@ -376,7 +389,8 @@ function readTask(value: unknown): UiTask | null {
       if (!entry || !readString(entry.verdict)) return [];
       return [{ round: Math.max(0, Math.round(readNumber(entry.round, 0))), status: readString(entry.status),
         ...(typeof entry.text === "string" ? { text: entry.text } : {}),
-        verdict: readString(entry.verdict), model: readString(entry.model) || undefined, at: readTime(entry.at) }];
+        verdict: readString(entry.verdict), source: reviewHistorySourceOf(entry.source),
+        model: readString(entry.model) || undefined, at: readTime(entry.at) }];
     }) : undefined,
     review_verdict: task.review_verdict === "approved" || task.review_verdict === "changes_requested" || task.review_verdict === "invalid"
       ? task.review_verdict : undefined,
@@ -391,6 +405,9 @@ function readTask(value: unknown): UiTask | null {
     max_review_rounds: typeof task.max_review_rounds === "number" && Number.isFinite(task.max_review_rounds)
       ? Math.max(0, Math.round(task.max_review_rounds))
       : undefined,
+    review_eligibility: readReviewEligibility(task.review_eligibility),
+    review_source: readReviewSource(task.review_source),
+    review_hint: readString(task.review_hint) || undefined,
   };
 }
 
@@ -430,10 +447,14 @@ function readPlan(value: unknown): UiSnapshot["plan"] | undefined {
         }];
       })
     : undefined;
+  // A decided plan records its stamped channel; old rows without it are
+  // historical, and independent-reviewer/unknown values are never echoed.
+  const decisionSource = status === "draft" ? undefined : planDecisionSourceOf(plan.decision_source);
   return {
     status,
     revision: Math.max(0, Math.round(readNumber(plan.revision, 0))),
     task_count: Math.max(0, Math.round(readNumber(plan.task_count, 0))),
+    ...(decisionSource === undefined ? {} : { decision_source: decisionSource }),
     ...(status === "draft" && typeof plan.description === "string" ? { description: plan.description } : {}),
     ...(readBool(plan.draft_truncated) ? { draft_truncated: true } : {}),
     ...(draftTasks !== undefined ? { draft_tasks: draftTasks } : {}),

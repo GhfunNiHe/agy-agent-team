@@ -413,26 +413,68 @@ describe("v0.7.0 single-file task diff", () => {
     }
   });
 
-  it("only returns a draft page through a bound request and keeps its text out of tool content", async () => {
+  it("returns complete contiguous draft pages only to a bound view and keeps their text out of tool content", async () => {
     const name = "team_ui_get_snapshot";
     const { workspaceRoot } = board;
     const draft = new TaskBoard({ workspaceRoot, boardId: "draft", stateDir: ".agent-team" });
     const bridge = createSidecarWebBridge({ home, env: { AGENT_TEAM_WORKSPACE_ROOT: workspaceRoot } });
     const remember = vi.spyOn(recovery, "rememberBoard").mockResolvedValue(undefined);
     try {
-      const plan = await draft.proposePlan({ tasks: [{ key: "one", subject: "First", description: "full body" }] });
+      const siblings = Array.from({ length: 32 }, (_, index) => ({
+        key: `step-${index}`, subject: `Step ${index}`, description: `Full ${index}`,
+      }));
+      const plan = await draft.proposePlan({ tasks: [
+        { key: "one", subject: "First", description: "full body" }, ...siblings,
+        {
+          key: "last", subject: "Final task", description: "Complete final body\nSecond line",
+          blockedBy: ["one", "step-31"], writeScopes: ["src/a", "tests/a"],
+          verifyCmd: "npm test -- some-test", verifyTimeoutSeconds: 103, reviewModel: "auditor", maxReviewRounds: 0,
+        },
+      ] });
       const plan_detail = { revision: plan.revision, offset: 0 };
       const tools = registerUiTools({ ...context, boardFor: async () => draft } as unknown as ToolContext);
       const opened = await tools.dispatchUiTool("team_ui_open", { workspace_root: workspaceRoot, board_id: draft.boardId }, signal);
       const bound = { view_token: opened._meta?.view_token, plan_detail };
       const page = await tools.dispatchUiTool(name, bound, signal);
-      expect(page.structuredContent).toMatchObject({ ...plan_detail, total: 1, draft_tasks: [{ description: "full body" }] });
+      expect(page.structuredContent).toMatchObject({ ...plan_detail, total: 34, next_offset: 32 });
+      expect(page.structuredContent?.draft_tasks).toHaveLength(32);
+      expect((page.structuredContent?.draft_tasks as unknown[])[0]).toEqual({
+        key: "one", subject: "First", description: "full body", blocked_by: [], write_scopes: [],
+        verify_cmd: null, verify_timeout_seconds: null, review_model: null, max_review_rounds: null, task_id: null,
+      });
       expect(JSON.stringify(page.content)).not.toContain("full body");
       await expect(tools.dispatchUiTool(name, { plan_detail }, signal)).rejects.toMatchObject(invalid);
       const args = { workspace_root: workspaceRoot, board_id: draft.boardId, plan_detail };
       expect(await bridge.handleTool(name, args)).toEqual(page.structuredContent);
+      const lastRequest = { revision: plan.revision, offset: 32 };
+      const last = await tools.dispatchUiTool(name, { ...bound, plan_detail: lastRequest }, signal);
+      expect(last.structuredContent).toMatchObject({ ...lastRequest, total: 34, next_offset: null });
+      expect(last.structuredContent?.draft_tasks).toHaveLength(2);
+      expect((last.structuredContent?.draft_tasks as unknown[])[1]).toEqual({
+        key: "last", subject: "Final task", description: "Complete final body\nSecond line",
+        blocked_by: ["one", "step-31"], write_scopes: ["src/a", "tests/a"],
+        verify_cmd: "npm test -- some-test", verify_timeout_seconds: 103, review_model: "auditor", max_review_rounds: 0, task_id: null,
+      });
+      expect(await bridge.handleTool(name, { ...args, plan_detail: lastRequest })).toEqual(last.structuredContent);
+      expect(JSON.stringify(last.content)).not.toContain("Final task");
+      await expect(bridge.handleTool(name, { ...args, plan_detail: { ...plan_detail, offset: 34 } })).rejects.toMatchObject(invalid);
+      await expect(tools.dispatchUiTool(name, { ...bound, plan_detail: { ...plan_detail, revision: 99 } }, signal))
+        .rejects.toMatchObject({ code: "TEAM_PLAN_STALE_REVISION" });
       await expect(bridge.handleTool(name, { ...args, plan_detail: { ...plan_detail, revision: 99 } }))
         .rejects.toMatchObject({ code: "TEAM_PLAN_STALE_REVISION" });
+
+      const oversized = new TaskBoard({ workspaceRoot, boardId: "oversized-detail" });
+      try {
+        const scopes = Array.from({ length: 384 }, (_, n) => `docs/${n}/${"界".repeat(242)}`);
+        const big = await oversized.proposePlan({ tasks: [{
+          key: "big", subject: "Big", description: "A valid plan whose row exceeds the transport page limit", writeScopes: scopes,
+        }] });
+        await expect(bridge.handleTool(name, {
+          ...args, board_id: oversized.boardId, plan_detail: { revision: big.revision, offset: 0 },
+        })).rejects.toMatchObject({ code: "TEAM_PLAN_LIMIT_EXCEEDED" });
+      } finally {
+        await oversized.close();
+      }
     } finally {
       remember.mockRestore();
       await bridge.close();

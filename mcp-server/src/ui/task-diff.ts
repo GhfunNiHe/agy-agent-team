@@ -76,7 +76,7 @@ export interface TaskDiffResult {
   file_path?: string;
   /** Only on a bound UI detail request, never the review prompt or board snapshot. */
   description?: string;
-  evidence?: Pick<UiTask, "output" | "review_output" | "verify_cmd" | "verify_summary" | "review_history" | "artifact_paths">;
+  evidence?: Pick<UiTask, "output" | "review_output" | "review_source" | "verify_cmd" | "verify_summary" | "review_history" | "artifact_paths">;
   /** Task revision at read time, so the UI can tell when a displayed diff has gone stale. */
   revision?: number;
   /** True when the diff was read from a member worktree instead of the main workspace. */
@@ -444,12 +444,14 @@ function taskEvidence(task: CompactTaskView, redact?: Sanitize): TaskDiffResult[
   return {
     ...(output && { output: text(output) }),
     ...(task.review_output && { review_output: text(task.review_output) }),
+    ...(task.review_source && { review_source: task.review_source }),
     ...(task.verify_cmd && { verify_cmd: text(task.verify_cmd) }),
     ...(task.artifact_paths?.length && { artifact_paths: task.artifact_paths.map(value => text(value)) }),
     ...(task.verify_summary && { verify_summary: text(task.verify_summary) }),
     ...(task.review_history?.length && {
       review_history: task.review_history.slice(-MAX_REVIEW_HISTORY).map(entry => ({
         round: entry.round, status: text(entry.status, 128), verdict: text(entry.verdict, 128), at: text(entry.at, 128),
+        ...(entry.source && { source: entry.source }),
         ...(entry.model && { model: text(entry.model, 512) }),
         ...(entry.text && { text: text(entry.text) }),
       })),

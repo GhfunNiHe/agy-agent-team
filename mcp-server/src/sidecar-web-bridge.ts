@@ -31,7 +31,9 @@ import type { FileHandle } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, resolve } from "node:path";
 
-import { APPROVAL_MODES, approvalSettings, setApprovalMode } from "./approval.js";
+import { APPROVAL_MODES } from "./approval.js";
+import { decideUiPlan, readApproval, reviewUiTask, saveApproval, uiPlanDecideArgs, uiTaskReviewArgs } from "./approval-actions.js";
+import { validateExternal } from "./tools/shared.js";
 import { redactCredentialShapes, loadModelRegistry } from "./external/config.js";
 import type { Redactor } from "./external/config.js";
 import { executionDirectory, scanExecutionSnapshots, type ExecutionSnapshot } from "./external/execution-registry.js";
@@ -338,6 +340,7 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
   const stateDir = options.stateDir ?? ".agent-team";
   const env = options.env ?? process.env;
   const home = options.home ?? homedir();
+  const approvalHost = { env, home };
   const globalConfigPath = join(home, ".gemini", "config", "agent-team", "models.json");
   const brainDir = options.brainDir ?? join(home, DEFAULT_BRAIN_DIR);
   const boards = new Map<string, TaskBoard>();
@@ -881,7 +884,7 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
 
   function approvalOf(workspaceRoot: unknown): Record<string, unknown> {
     const root = requireRoot(workspaceRoot);
-    return { ...approvalSettings(root, home), ...wakeSidecarSettings(home) };
+    return { ...readApproval(root, approvalHost), ...wakeSidecarSettings(home) };
   }
 
   async function avatarTool(
@@ -1220,8 +1223,18 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
           if (typeof mode !== "string" || !APPROVAL_MODES.includes(mode as typeof APPROVAL_MODES[number])) {
             throw invalid("mode must be a supported approval mode", { field: "mode" });
           }
-          await setApprovalMode(scope, mode as typeof APPROVAL_MODES[number], root, home);
-          return approvalOf(root);
+          const settings = await saveApproval(root, scope, mode as typeof APPROVAL_MODES[number], approvalHost);
+          return { ...settings, ...wakeSidecarSettings(home) };
+        }
+        case "team_ui_plan_decide":
+        case "team_ui_task_review": {
+          // Origin and the Sidecar session header have already been checked by
+          // the HTTP adapter. An MCP App token is never authority in this bridge.
+          const { view_token: _view, workspace_root: _root, board_id: _board, ...payload } = values;
+          const board = boardOf(values);
+          return name === "team_ui_plan_decide"
+            ? decideUiPlan(board, validateExternal(uiPlanDecideArgs, payload), approvalHost)
+            : reviewUiTask(board, validateExternal(uiTaskReviewArgs, payload), approvalHost);
         }
         case "team_ui_sidecar_enable":
           return plain(await enableSidecarConfig(home));

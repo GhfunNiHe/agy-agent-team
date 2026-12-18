@@ -4,7 +4,8 @@ import { lstat, open } from 'node:fs/promises';
 import { basename, resolve } from 'node:path';
 import { ErrorCode, McpError, type CallToolResult, type Tool } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod/v4';
-import { APPROVAL_MODES, approvalSettings, setApprovalMode } from '../approval.js';
+import { APPROVAL_MODES } from '../approval.js';
+import { decideUiPlan, readApproval, reviewUiTask, saveApproval, uiPlanDecideArgs, uiTaskReviewArgs } from '../approval-actions.js';
 import { archiveBoard, isBoardArchived, isTempWorkspacePath, pickPreferredBoard, readActiveWorkspace, recentBoards, rememberActiveWorkspace, rememberBoard, sameWorkspace, scanWorkspaceBoards, type AvailableBoard } from '../ui/board-recovery.js';
 import type { TaskBoard } from '../task-board.js';
 import { normalizeBoardId, TeamError } from '../types.js';
@@ -50,6 +51,8 @@ const uiSelectBoardArgs = z.strictObject({
   view_token: opaqueViewToken.optional(),
 });
 const uiApprovalSaveArgs = uiBoundArgs.extend({ scope: z.enum(['workspace', 'global']).default('global'), mode: z.enum(APPROVAL_MODES) });
+const uiBoundPlanDecideArgs = uiBoundArgs.extend(uiPlanDecideArgs.shape);
+const uiBoundTaskReviewArgs = uiBoundArgs.extend(uiTaskReviewArgs.shape);
 const uiTranscriptArgs = uiBoundArgs.extend({
   member_id: externalMemberId, after_index: z.int().min(-1).optional(),
   before_index: z.int().min(0).max(1_000_000).optional(),
@@ -165,6 +168,8 @@ export const uiTools: Tool[] = [
   { ...describeTool('team_ui_select_board', 'Select an available board and issue a view token.', uiSelectBoardArgs), _meta: appOnly },
   { ...describeTool('team_ui_approval_get', 'Read effective and saved approval modes.', uiBoundArgs, true), _meta: appOnly },
   { ...describeTool('team_ui_approval_save', 'Save scoped approval mode.', uiApprovalSaveArgs), _meta: appOnly },
+  { ...describeTool('team_ui_plan_decide', 'Decide an exact draft revision from the bound board UI.', uiBoundPlanDecideArgs), _meta: appOnly },
+  { ...describeTool('team_ui_task_review', 'Record a verdict for an eligible task revision from the bound board UI.', uiBoundTaskReviewArgs), _meta: appOnly },
   { ...describeTool('team_ui_get_avatars', 'Load active avatar page.', uiAvatarPlaneArgs, true), _meta: appOnly },
   { ...describeTool('team_ui_avatar_settings_get', 'List packs, selections and models.', uiBoundArgs, true), _meta: appOnly },
   { ...describeTool('team_ui_avatar_pack_get', 'Preview one avatar pack page.', uiAvatarPackArgs, true), _meta: appOnly },
@@ -758,13 +763,26 @@ export function registerUiTools(context: ToolContext) {
       }
       case 'team_ui_approval_get': {
         const { view_token } = validateExternal(uiBoundArgs, rawArgs);
-        return uiResult({ ...approvalSettings(requireView(view_token).workspaceRoot), ...wakeSidecarSettings() });
+        return uiResult({ ...readApproval(requireView(view_token).workspaceRoot, { env: context.providerEnv }), ...wakeSidecarSettings() });
       }
       case 'team_ui_approval_save': {
         const args = validateExternal(uiApprovalSaveArgs, rawArgs);
         const board = requireView(args.view_token);
-        await setApprovalMode(args.scope, args.mode, board.workspaceRoot);
-        return uiResult({ ...approvalSettings(board.workspaceRoot), ...wakeSidecarSettings() });
+        assertActive(signal);
+        const settings = await saveApproval(board.workspaceRoot, args.scope, args.mode, { env: context.providerEnv });
+        return uiResult({ ...settings, ...wakeSidecarSettings() });
+      }
+      case 'team_ui_plan_decide': {
+        const { view_token, ...args } = validateExternal(uiBoundPlanDecideArgs, rawArgs);
+        const board = requireView(view_token);
+        assertActive(signal);
+        return uiResult(await decideUiPlan(board, args, { env: context.providerEnv }));
+      }
+      case 'team_ui_task_review': {
+        const { view_token, ...args } = validateExternal(uiBoundTaskReviewArgs, rawArgs);
+        const board = requireView(view_token);
+        assertActive(signal);
+        return uiResult(await reviewUiTask(board, args, { env: context.providerEnv }));
       }
       case 'team_ui_get_snapshot': {
         const args = validateExternal(uiSnapshotArgs, rawArgs);
@@ -774,7 +792,8 @@ export function registerUiTools(context: ToolContext) {
             if (args.task_list) throw new TeamError('TEAM_INVALID_ARGUMENT', 'Request only one snapshot page.');
             const { readPlanDetail } = await import('../ui/snapshot.js');
             const page = await readPlanDetail(board, args.plan_detail, context.providerEnv);
-            return uiResult({ ...page }, { text: { revision: page.revision, offset: page.offset, total: page.total } });
+            const { revision, offset, total, next_offset } = page;
+            return uiResult({ ...page }, { text: { revision, offset, total, next_offset } });
           }
           if (args.task_list) {
             const { readTaskListPage } = await import('../ui/snapshot.js');

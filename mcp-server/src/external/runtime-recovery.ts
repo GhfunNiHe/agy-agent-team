@@ -233,6 +233,7 @@ export class RuntimeRecovery {
             const held = await board.recordReviewOutcome({
               taskId: task.id, expectedRevision: task.revision, reviewStatus: "changes_requested",
               reviewVerdict: "invalid", reviewOutput: reason, blockReason: TASK_STATUS_REASONS.reviewInterrupted,
+              manualReviewRequired: true,
             });
             // Only the CAS winner notifies, using the normal serialized wake queue.
             if (held) await this.deps.queueWake({ state, memberId, redact: state.redact }, "error", reason);
@@ -591,7 +592,7 @@ export class RuntimeRecovery {
     }
   }
 
-  async acquireRecoveryLock(state: BoardState): Promise<(() => Promise<void>) | null> {
+  async acquireRecoveryLock(state: BoardState, waitForStartup = false): Promise<(() => Promise<void>) | null> {
     // A fixed timestamp lock expired mid-handover on slow volumes. Use the
     // same renewable primitive as the journal, under a separate lock name.
     try {
@@ -603,7 +604,8 @@ export class RuntimeRecovery {
       });
       if (stats && (!stats.isDirectory() || stats.isSymbolicLink())) return null;
       const release = await lockfile.lock(target, { realpath: false, stale: RECOVERY_LOCK_STALE_MS,
-        update: RECOVERY_LOCK_STALE_MS / 3, retries: 0 });
+        update: RECOVERY_LOCK_STALE_MS / 3,
+        retries: waitForStartup ? { retries: 8, minTimeout: 25, maxTimeout: 750 } : 0 });
       return async () => { await release().catch(() => undefined); };
     } catch {
       return null;
