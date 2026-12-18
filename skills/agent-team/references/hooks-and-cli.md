@@ -50,23 +50,34 @@ Both Hooks are best-effort:
   even if the environment value is valid. Only the trusted host override can
   explicitly lower an existing global `strict` policy when configuration is
   valid. Check the effective mode and any constraint in Settings.
-- In `strict`, the board UI must show the complete plan for one current
-  revision before you decide, including every task’s description,
-  dependencies, write scopes, verification command and timeout, and review
-  settings. A matching task count is not sufficient. Refresh if fields are missing,
-  loading fails, or the revision changes. A chat reply or a Hook prompt
+- **Old entry points**: `team_approval_set_mode` is removed; old calls return
+  `TEAM_UNAUTHORIZED`. Use board Settings to change modes. Remove
+  `confirmed_by_user` from clients: the model plan tool no longer advertises
+  it and ignores the legacy boolean. In `follow-host`, the Lead still uses
+  `team_plan_decide` subject to host authorization; `auto` approves on proposal.
+- In `strict`, approve or reject the current plan revision only in the board UI.
+  Approval requires the board to show all tasks from that revision, with each
+  description, dependencies, write scopes, verification command and timeout, and
+  review settings. A matching task count is not sufficient. Refresh if fields
+  are missing, loading fails, or the revision changes. An ordinary detail-load
+  failure can still allow rejection of a known-current draft. If a previous
+  decision is unconfirmed, check the board state; if still a draft, fully reload
+  it before either decision is available again. A chat reply or Hook prompt
   cannot substitute for the board decision.
 - For a held submission, strict `review_hint` directs users to the board UI
-  when the server determines the current submission is eligible for manual
-  review. Active or unknown reviewer status blocks a manual verdict; do not
-  try another entry point. Other modes’ model verdicts are model-sourced, not
-  human confirmation. A UI audit source means the request came through the MCP
-  App or Sidecar board channel. It does not prove a natural person’s identity,
-  intent, presence, or click.
-- **SEC-002A closure condition**: verify in the real Antigravity host that the
-  ordinary model toolchain cannot execute `team_ui_approval_save`,
-  `team_ui_plan_decide`, or `team_ui_task_review`. These writes are UI-only.
-  This real-host check is pending; local automation cannot substitute for it.
+  when the server marks the current task revision `manual_required`. An active
+  or unknown reviewer status blocks a manual verdict, and the round limit
+  still applies (manual verdicts cannot exceed round 10 within a review cycle).
+  Do not try another entry point. `team_task_update(action=review)` is blocked
+  in `strict`; in other modes, verdicts through it require server eligibility
+  and are model-sourced, not human confirmation.
+- A UI audit source means the request came through the MCP App or Sidecar board
+  channel. It does not prove a natural person’s identity, intent, presence, or click.
+- **SEC-002A (closed with risk accepted)**: `team_ui_approval_save`,
+  `team_ui_plan_decide`, and `team_ui_task_review` are intended for the board UI
+  only, not for ordinary model tools. Real Antigravity host isolation testing
+  was skipped for this version; the actual isolation remains unverified.
+  Local automation does not establish that the host enforces the separation.
 - **SEC-002B product boundary**: this work does not defend the plugin against
   tampering by same-account processes with arbitrary shell or disk-write access
   or provide strong identity or natural-person guarantees.

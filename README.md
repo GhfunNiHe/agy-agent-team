@@ -22,7 +22,7 @@
 
 版本 `1.0.1`。Lead 先提交计划，计划获批后系统创建任务。成员在同一块持久化任务板上按依赖、任务版本和写入范围协作；验证与必要的独立复核通过后才放行下游。原生成员无需额外 API Key；外部模型须经项目级明确授权。1.0.1 的正式状态与最终附件以 [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) 的 `v1.0.1` 条目为准。
 
-> **最快上手**：从 [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) 的 `v1.0.1` 条目下载 `agent-team-v1.0.1.zip`（手动安装首选，不要选 Source code）→ 解压到直接包含 `plugin.json` 和 `dist/` 的目录 → 在该目录运行 `agy plugin validate . --strict` 与 `agy plugin install .` → 重启 MCP 并新开对话。详细步骤见[安装](#安装)，随后可直接复制[示例提示词](#一次协作示例)发起首次协作。
+> **最快上手**：`v1.0.1` 正式发布后，从 [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) 的对应条目下载 `agent-team-v1.0.1.zip`（手动安装首选，不要选 Source code）→ 解压到直接包含 `plugin.json` 和 `dist/` 的目录 → 在该目录运行 `agy plugin validate . --strict` 与 `agy plugin install .` → 重启 MCP 并新开对话。详细步骤见[安装](#安装)，随后可直接复制[示例提示词](#一次协作示例)发起首次协作。
 
 <p align="center">
   <img src="assets/screenshots/board.png" alt="深色协作看板：团队拓扑和任务分列" width="100%" />
@@ -36,7 +36,7 @@
 
 ### 预构建 ZIP（手动安装首选）
 
-1. 从 [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) 的 `v1.0.1` 条目的 **Assets** 下下载 `agent-team-v1.0.1.zip`；**不要选 GitHub 自动生成的 `Source code (zip)` / `Source code (tar.gz)`**（二者只是未构建的源码快照，不含 `dist/`）。1.0.1 的四件附件固定为 `agent-team-v1.0.1.zip`、`agent-team-v1.0.1.zip.sha256`、`agent-team.tar.gz`、`agent-team.tar.gz.sha256`。
+1. `v1.0.1` 正式发布后，从 [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) 的对应条目的 **Assets** 下载 `agent-team-v1.0.1.zip`；**不要选 GitHub 自动生成的 `Source code (zip)` / `Source code (tar.gz)`**（二者只是未构建的源码快照，不含 `dist/`）。1.0.1 的四件附件固定为 `agent-team-v1.0.1.zip`、`agent-team-v1.0.1.zip.sha256`、`agent-team.tar.gz`、`agent-team.tar.gz.sha256`。
 2. 建议先校验：用 `Get-FileHash .\agent-team-v1.0.1.zip -Algorithm SHA256`（或 `sha256sum -c agent-team-v1.0.1.zip.sha256`）比对同目录的 `agent-team-v1.0.1.zip.sha256`；tar.gz 使用 `agent-team.tar.gz.sha256`。每个校验文件只对应自己的归档。
 3. 解压到独立目录，确认该目录**直接包含** `plugin.json`、`mcp_config.json` 与 `dist/`。若解压多出一层目录，进入里层再执行命令。
 4. 在该目录运行：
@@ -133,6 +133,7 @@ npm run build
 - **受保护的搜索与抓取凭证**：设置界面不能新增、改绑、清除或删除这类全局绑定，也不能改动全局复用授权；保存项目不会复制全局手填凭证。「待全局确认」表示该绑定未获全局授权，并非缺少 Key。启用或保留受保护凭证前，先核实已有全局配置的来源与授权；未获准的旧项目项不会自动迁移或复制凭据，可在原条目上修正为受支持的绑定或删除。
 - **审批优先级**：配置无误时，只有用户或可信宿主显式设置到 MCP 服务进程中的有效 `AGENT_TEAM_APPROVAL_MODE`，才能让已设为 `strict` 的全局策略以较宽松的模式生效。该覆盖来自实际进程环境，不从项目策略文件、项目 `.env` 或请求参数读取；服务不能仅凭变量值验证注入来源，不要把项目可控制的启动环境当成可信来源。已设置但为空或非法的值是配置错误：按 `strict` 处理并在界面或日志报告，不静默回退。
 - **环境变量未设置时**：全局 `strict` 是下限；否则按项目、全局、默认 `follow-host` 的顺序取值。项目设置不能用 `follow-host` 或 `auto` 降低全局 `strict`，发生冲突时按全局 `strict` 执行。配置文件缺失或未设置审批模式不是错误；任一作用域的文件读取失败、解析失败或模式非法时，即使环境变量有效，也按 `strict` 处理并报告配置错误，不回退。使用设置页查看实际生效模式与约束原因；三种模式的行为见[一次协作示例](#一次协作示例)。
+- **1.0.1 审批兼容性**：请在看板的「编排与策略」设置中修改审批模式；旧模型工具 `team_approval_set_mode` 已移除，`confirmed_by_user` 不再具有授权效力。`strict` 下计划决定和符合条件的人工复核均走看板，而不是模型工具。这是流程控制，不是已验证的宿主安全隔离。
 - **运行策略**：自动续跑参考护栏为最多 2 次 / 累计 120 轮。全局表单不展示项目覆盖，项目表单在全局值之上展示覆盖；勾选自动续跑仅更新草稿，点「保存策略」才会提交；编辑期间暂缓自动跟随看板。
 - **手动合入控件**：该开关仅控制界面显示，本身不触发合入。开启后，外部成员及其任务详情中会出现「冲突预检」与「合入主工作区」，可选择 Squash 或 Merge 并确认执行。
 
@@ -158,13 +159,13 @@ npm run build
 - 只领已就绪的 `pending` 任务；`claim` / `edit` / `complete` 都带最新 `expected_revision`（CLI `--board progress` 映射到 MCP `edit`）。过期版本或持久化未确认先重读，不盲重试。`release` 放回任务池，Lead-only `reassign` 带 `handoff` 交接，`set_dependencies` 改 DAG，已删除 ID 不复用；上游 `reopen` 后，下游恢复或完成前须重新满足依赖。
 - `write_scopes` 是告警边界，不是文件锁。只在范围内改；需越界、发现重叠或接口缺失时先联系负责人或 Lead。`output` 最多 16,384 字符；长内容放 `.agent-team/artifacts/<board_id>/` 并登记到 `artifact_paths`（去重，最多 8 条、每条 1–240 字符、工作区相对路径；禁绝对路径、`..`、控制字符与工作区外链接）。CLI 的 `progress` / `complete` 可重复 `--artifact <路径>`。
 - Lead 绑定原生成员的真实会话 UUID（`team_native_bind`）后才发消息；不编造 UUID 或挖会话文件；模型不可用或未确认时问用户，不静默替换；同模型的施工与复核也要分开成员。无 MCP 的成员可在现有沙箱内使用 `--board` 命令行（见 [Hooks 与 CLI](skills/agent-team/references/hooks-and-cli.md)）。输出被明确标记为截断时，重读目标与状态后小段续写并核对，不要用提高预算“解决”截断。
-- **审批、验证与历史补审。** `strict` 只接受看板 UI 对当前 `revision` 的决定，模型调用 `team_plan_decide` 不能代批。决定前，看板必须展示同一修订的全部任务及其完整描述、依赖关系、写入范围、验证配置（命令与超时）和审阅配置；任务数量一致本身不能证明内容完整。缺失、加载失败或修订变化时先刷新重读。`follow-host` 下 Lead 的 `team_plan_decide` 使用最新 `expected_revision` 并遵循宿主授权；`auto` 提案即通过。不要绕过要求的审阅或擅自改审批模式。Hooks 的询问只是辅助控制，不会替代 UI 决定、改写 `journal.jsonl` 或改变宿主权限；活动事件会写 `activity.json`。
+- **审批、验证与历史补审。** `strict` 只接受看板 UI 对当前 `revision` 的决定，模型调用 `team_plan_decide` 不能代为批准或驳回。批准前，看板必须展示同一修订的全部任务及其完整描述、依赖关系、写入范围、验证配置（命令与超时）和审阅配置；任务数量一致本身不能证明内容完整。缺失、加载失败或修订变化时先刷新重读。上次决定结果未确认时，先核对看板状态；如仍是草案，须完整重载后再决定，不盲目重试。`follow-host` 下 Lead 的 `team_plan_decide` 使用最新 `expected_revision` 并遵循宿主授权；`auto` 提案即通过。不要绕过要求的审阅或擅自改审批模式。Hooks 的询问只是辅助控制，不会替代 UI 决定、改写 `journal.jsonl` 或改变宿主权限；活动事件会写 `activity.json`。
 - **UI 决定来源。** 审计中的 UI 来源仅表示请求来自看板的 MCP App 或 Sidecar 通道，不证明自然人的身份、意图、在场或实际点击。
-- **SEC-002A 关闭条件。** 必须在真实 Antigravity 宿主上验证：普通模型工具链不能执行仅供 UI 使用的写操作 `team_ui_approval_save`、`team_ui_plan_decide` 和 `team_ui_task_review`。这项实机验证仍待完成，本地自动化测试不能替代。
+- **SEC-002A（风险接受关闭）。** `team_ui_approval_save`、`team_ui_plan_decide` 和 `team_ui_task_review` 预期只供看板 UI 使用，不供普通模型工具调用。本版接受剩余风险，跳过真实 Antigravity 宿主隔离实测；该隔离未获确认，本地自动化不能替代实机证据。
 - **SEC-002B 产品边界。** 本轮不防御同一账户下拥有任意 Shell 或磁盘写权限的进程篡改插件，也不提供强身份认证或自然人操作保证。
 - 验证失败先重读最新修订并修复；`reopen` 后旧结论失效，必须重新验证与审阅。`review_model` 有效且审阅轮数非零才要求独立复核；审阅者全新、只读，拿到目标、产物、范围内 Diff 与验证结果，不改被审阅文件。
 - `TEAM_REVIEW_EXECUTOR_UNAVAILABLE`：任务保持进行中；成员只补存一次未登记进展与产物路径（`edit` 或 `--board progress`），保存失败也停；随后向 Lead 报任务 ID、最新版本、路径与错误。不要重复 `complete`、换入口重试、冒充 Lead 或关闭审阅；Lead 核实证据后使用已授权且能执行审阅的路径，或报告阻塞。
-- 待审提交尚未验收（`accepted: false`）。审阅者仍在运行或审阅状态不明时，不得放行。`strict` 下按 `review_hint` 查看提交；仅当服务端确认可人工处理时，由你在看板核对当前修订的产物与验证记录，并记录判词，Lead 与普通模型不能代做人审。其他模式下的模型审阅判词是模型来源，不是人工确认。
+- 待审提交尚未验收（`accepted: false`）。审阅者仍在运行或审阅状态不明时，不得放行或录入人工判词。按 `review_hint` 查看提交；仅当服务端将当前修订标为 `manual_required` 才能在看板核对产物、验证记录并记录人工判词。`strict` 下模型不能用 `team_task_update(action=review)` 代录；其他模式下该入口的判词是模型来源，不是人工确认。
 - **工作树、合入与清理。** `workspace_mode: "worktree"` 需 Git，在独立工作树执行，不自动合并。先看实际 Diff、提交必要改动并验收，再冲突预检，Squash 或 Merge 并确认；任务级确认只对那次预检有效，改派、改稿、切换策略或任一侧 HEAD 变化后重预检。Squash 后按本次净变更判断范围；预检失败、工作区不干净或冲突先解决。
 - 自动清理仅考虑：有插件创建证据、已释放、无活跃或暂停成员引用、状态干净、HEAD 已是主工作区 HEAD 祖先。证据不足就保留。`squash` 内容相同也可能不满足祖先条件；用 `git worktree list` 核实，别强制删除。
 - 任务 Diff 对已有 HEAD 同时展示已暂存与未暂存修改。手动合入控件默认关闭，由 Lead 负责收尾；开关本身不执行合入，也不改后端策略。
