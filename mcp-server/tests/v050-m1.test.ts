@@ -11,9 +11,12 @@
  */
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import * as http from "node:http";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { fileURLToPath } from "node:url";
+import { build } from "esbuild";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { createAssistantMessageEventStream, type Api, type AssistantMessage, type Model } from "@earendil-works/pi-ai";
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 
@@ -45,6 +48,7 @@ import { registerMemberTools } from "../src/tools/member-tools.js";
 import type { ToolContext } from "../src/tools/context.js";
 import { registerUiControls } from "../src/tools/ui-controls.js";
 import { TeamError } from "../src/types.js";
+import { PLUGIN_VERSION } from "../src/ui/contract.js";
 
 const tempDirs: string[] = [];
 
@@ -937,6 +941,156 @@ describe("v0.5.0 M1 — One-Click Environment Doctor", () => {
     const fix3 = await applyDoctorFix("clean_stale_recent_boards", { workspaceRoot: ws, home, env: {}, runningVersion: "0.5.0" });
     expect(fix3.fixed).toBe(true);
     expect(fix3.report.checks.find((c) => c.id === "config_board_health")?.details?.stale_recent_boards).toBe(0);
+  });
+});
+
+describe("DIAG-001 — Doctor version sources", () => {
+  const otherPackageVersion = "17.23.41";
+  const otherPluginVersion = "28.37.59";
+  const ownPackageName = "antigravity-agent-team";
+  const ownPluginName = "agent-team";
+  const fixtureRequire = createRequire(import.meta.url);
+  let doctorBundle: Uint8Array;
+
+  beforeAll(async () => {
+    // Exercise real module-relative paths without touching the repo or an installed host.
+    const { outputFiles } = await build({
+      entryPoints: [fileURLToPath(new URL("../src/doctor.ts", import.meta.url))],
+      bundle: true, platform: "node", target: "node22", format: "cjs", write: false,
+      plugins: [{
+        name: "share-fixture-lockfile",
+        setup(builder) {
+          // Resolve from the test, not the temporary bundle. Every fixture then
+          // shares one Node module instead of installing its own exit listeners.
+          builder.onResolve({ filter: /^proper-lockfile$/ }, () => ({
+            path: fixtureRequire.resolve("proper-lockfile"), external: true,
+          }));
+        },
+      }],
+    });
+    doctorBundle = outputFiles[0]!.contents;
+  }, 20_000);
+
+  function manifests(root: string, pkg: Record<string, unknown>, plugin: Record<string, unknown>): void {
+    writeFileSync(join(root, "package.json"), JSON.stringify(pkg), "utf8");
+    writeFileSync(join(root, "plugin.json"), JSON.stringify(plugin), "utf8");
+  }
+
+  function versioned(root: string, pkg = PLUGIN_VERSION, plugin = PLUGIN_VERSION): void {
+    manifests(root, { name: ownPackageName, version: pkg }, { name: ownPluginName, version: plugin });
+  }
+
+  function loadAt(root: string, layout: "mcp-server/src" | "dist/mcp-server" | "dist/sidecar" = "dist/mcp-server") {
+    const bundleDir = join(root, ...layout.split("/"));
+    mkdirSync(bundleDir, { recursive: true });
+    const entry = join(bundleDir, "doctor.cjs");
+    writeFileSync(entry, doctorBundle);
+    return (fixtureRequire(entry) as { runTeamDoctor: typeof runTeamDoctor }).runTeamDoctor;
+  }
+
+  function versionCheck(report: Awaited<ReturnType<typeof runTeamDoctor>>) {
+    expect(report.checks.map(({ id }) => id)).toEqual(["version_consistency", "sidecar_readiness", "network_proxy", "config_board_health"]);
+    return report.checks[0];
+  }
+
+  it.each([["business-package", "other-plugin"], [ownPackageName, ownPluginName]])(
+    "does not derive plugin versions from workspace manifests named %s and %s", async (packageName, pluginName) => {
+      const install = makeTempDir("diag-installed-");
+      const workspaceRoot = makeTempDir("diag-business-");
+      versioned(install);
+      manifests(workspaceRoot, { name: packageName, version: otherPackageVersion }, { name: pluginName, version: otherPluginVersion });
+      const report = await loadAt(install)({ workspaceRoot, home: makeTempDir("diag-home-"),
+        env: { PLUGIN_ROOT: workspaceRoot }, inMcpProcess: true, runningVersion: PLUGIN_VERSION });
+      expect(versionCheck(report)).toEqual({
+        id: "version_consistency", category: "version", title: "插件版本一致性", status: "ok",
+        summary: `运行版本 v${PLUGIN_VERSION} 与插件清单一致`,
+        details: { running_version: PLUGIN_VERSION, package_version: PLUGIN_VERSION, plugin_version: PLUGIN_VERSION, mcp_version: PLUGIN_VERSION },
+      });
+    },
+  );
+
+  it.each(["missing files", "missing version fields"] as const)("does not warn with %s", async (missing) => {
+    const install = makeTempDir("diag-installed-");
+    const workspaceRoot = makeTempDir("diag-no-manifests-");
+    if (missing === "missing version fields") {
+      manifests(install, { name: ownPackageName }, { name: ownPluginName });
+      manifests(workspaceRoot, { name: "business-package" }, { name: "other-plugin" });
+    }
+    const report = await loadAt(install)({ workspaceRoot, home: makeTempDir("diag-home-"), env: {},
+      inMcpProcess: true, runningVersion: PLUGIN_VERSION });
+    expect(versionCheck(report)).toEqual({
+      id: "version_consistency", category: "version", title: "插件版本一致性", status: "ok",
+      summary: `运行版本 v${PLUGIN_VERSION}`,
+      details: { running_version: PLUGIN_VERSION, package_version: null, plugin_version: null, mcp_version: PLUGIN_VERSION },
+    });
+  });
+
+  it.each(["missing own manifests", "invalid own versions"] as const)("does not fall back to workspace manifests with %s", async (state) => {
+    const install = makeTempDir("diag-installed-");
+    const workspaceRoot = makeTempDir("diag-foreign-");
+    versioned(workspaceRoot, otherPackageVersion, otherPluginVersion);
+    if (state === "invalid own versions") manifests(install, { name: ownPackageName, version: 123 }, { name: ownPluginName, version: " " });
+    const report = await loadAt(install)({ workspaceRoot, home: makeTempDir("diag-home-"),
+      env: { PLUGIN_ROOT: workspaceRoot }, inMcpProcess: true, runningVersion: PLUGIN_VERSION });
+    expect(versionCheck(report)).toEqual({
+      id: "version_consistency", category: "version", title: "插件版本一致性", status: "ok",
+      summary: `运行版本 v${PLUGIN_VERSION}`,
+      details: { running_version: PLUGIN_VERSION, package_version: null, plugin_version: null, mcp_version: PLUGIN_VERSION },
+    });
+  });
+
+  it("recognizes the running plugin source checkout even without workspace manifests", async () => {
+    const report = await runTeamDoctor({ workspaceRoot: makeTempDir("diag-workspace-"), home: makeTempDir("diag-home-"),
+      env: {}, inMcpProcess: true, runningVersion: PLUGIN_VERSION });
+    expect(versionCheck(report)).toEqual({
+      id: "version_consistency", category: "version", title: "插件版本一致性", status: "ok",
+      summary: `运行版本 v${PLUGIN_VERSION} 与插件清单一致`,
+      details: { running_version: PLUGIN_VERSION, package_version: PLUGIN_VERSION, plugin_version: PLUGIN_VERSION, mcp_version: PLUGIN_VERSION },
+    });
+  });
+
+  it("recognizes a plugin source project with matching manifests", async () => {
+    const source = makeTempDir("diag-source-");
+    versioned(source);
+    const report = await loadAt(source, "mcp-server/src")({ workspaceRoot: source, home: makeTempDir("diag-home-"), env: {},
+      inMcpProcess: true, runningVersion: PLUGIN_VERSION });
+    expect(versionCheck(report)).toEqual({
+      id: "version_consistency", category: "version", title: "插件版本一致性", status: "ok",
+      summary: `运行版本 v${PLUGIN_VERSION} 与插件清单一致`,
+      details: { running_version: PLUGIN_VERSION, package_version: PLUGIN_VERSION, plugin_version: PLUGIN_VERSION, mcp_version: PLUGIN_VERSION },
+    });
+  });
+
+  it.each([
+    ["package.json", otherPackageVersion, PLUGIN_VERSION, `package.json=${otherPackageVersion}`],
+    ["plugin.json", PLUGIN_VERSION, otherPluginVersion, `plugin.json=${otherPluginVersion}`],
+  ] as const)("warns when only the running bundle’s %s has a version mismatch", async (_file, pkgVersion, pluginVersion, mismatch) => {
+    const install = makeTempDir("diag-installed-");
+    versioned(install, pkgVersion, pluginVersion);
+    const report = await loadAt(install, "dist/sidecar")({ home: makeTempDir("diag-home-"), env: {},
+      inMcpProcess: true, runningVersion: PLUGIN_VERSION });
+    expect(versionCheck(report)).toEqual({
+      id: "version_consistency", category: "version", title: "插件版本一致性", status: "warn",
+      summary: `运行版本 v${PLUGIN_VERSION} 与 ${mismatch} 不一致，建议重新构建或重启宿主`,
+      details: { running_version: PLUGIN_VERSION, package_version: pkgVersion, plugin_version: pluginVersion, mcp_version: PLUGIN_VERSION },
+    });
+  });
+
+  it("still warns when the live loopback MCP runtime reports a different version", async () => {
+    const workspaceRoot = makeTempDir("diag-runtime-workspace-");
+    const home = makeTempDir("diag-runtime-home-");
+    const handle = await startRuntimeControlServer({ version: otherPackageVersion, workspaceRoot, home, handler: async () => ({}) });
+    try {
+      const report = await loadAt(makeTempDir("diag-no-manifests-"))({ workspaceRoot, home, env: {}, runningVersion: PLUGIN_VERSION });
+      expect(report.runtime_connected).toBe(true);
+      expect(versionCheck(report)).toEqual({
+        id: "version_consistency", category: "version", title: "插件版本一致性", status: "warn",
+        summary: `运行版本 v${PLUGIN_VERSION} 与 mcp=${otherPackageVersion} 不一致，建议重新构建或重启宿主`,
+        details: { running_version: PLUGIN_VERSION, package_version: null, plugin_version: null, mcp_version: otherPackageVersion },
+      });
+    } finally {
+      await handle.close();
+    }
   });
 });
 
