@@ -22,7 +22,7 @@ import {
 } from './runtime-control.js';
 import { createToolContext } from './tools/context.js';
 import { errorEnvelope, toolResult } from './tools/shared.js';
-import { registerBoardTools, taskTools, planTools } from './tools/board-tools.js';
+import { LEGACY_APPROVAL_MODE_TOOL, registerBoardTools, taskTools, planTools } from './tools/board-tools.js';
 import { registerMemberTools, externalTools, nativeBindTool } from './tools/member-tools.js';
 import { registerUiTools, uiTools, htmlResource, readUiResource, providerProbeTools } from './tools/ui-tools.js';
 import { runBoardCli } from './tools/board-cli.js';
@@ -128,7 +128,7 @@ async function startMcpServer(): Promise<void> {
     const plan = planToolNames.has(name);
     try {
       if (ui) return await dispatchUiTool(name, rawArgs, signal);
-      if (plan) return toolResult(await dispatchPlanTool(name, rawArgs, signal));
+      if (plan || name === LEGACY_APPROVAL_MODE_TOOL) return toolResult(await dispatchPlanTool(name, rawArgs, signal));
       return toolResult(external ? await dispatchMemberTool(name, rawArgs, signal) : await dispatchTaskTool(name, rawArgs, signal));
     } catch (error) {
       // Do not emit provider, file-system or runtime errors with sensitive details.

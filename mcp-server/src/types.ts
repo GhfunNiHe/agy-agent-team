@@ -69,6 +69,16 @@ export type TaskReviewStatus =
  */
 export type TaskReviewVerdict = "approved" | "changes_requested" | "invalid";
 
+/** Server-stamped route provenance, not authentication of a natural person. */
+export type DecisionSource = "ui" | "model" | "automatic_policy" | "independent_reviewer" | "legacy_unknown";
+export type PlanDecisionSource = Exclude<DecisionSource, "independent_reviewer">;
+export type ReviewDecisionSource = Exclude<DecisionSource, "automatic_policy">;
+export type ReviewEligibility = "not_required" | "active" | "unknown" | "manual_required";
+export function isDecisionSource(value: unknown): value is DecisionSource {
+  return value === "ui" || value === "model" || value === "automatic_policy"
+    || value === "independent_reviewer" || value === "legacy_unknown";
+}
+
 /** One immutable row per review attempt, retained across rework for audit. */
 export interface ReviewHistoryEntry {
   /** 1-based review attempt number. */
@@ -80,6 +90,8 @@ export interface ReviewHistoryEntry {
   text?: string;
   /** Reviewer model alias, when the attempt was automated. */
   model?: string;
+  /** Missing on historical journal rows; never infer authorship from a model alias. */
+  source?: ReviewDecisionSource;
   /** ISO-8601 timestamp of the verdict. */
   at: string;
 }
@@ -181,6 +193,9 @@ export interface TeamTask {
   reviewStatus?: TaskReviewStatus;
   /** Explicit independent verdict parsed from the latest valid review reply. */
   reviewVerdict?: TaskReviewVerdict;
+  reviewSource?: ReviewDecisionSource;
+  /** Revision on which the runtime durably proved a terminal automated outcome. */
+  reviewManualRevision?: number;
   /** Reviewer verdict text, stored separately from the author's output (P1-03). */
   reviewOutput?: string;
   /** Bounded trail of review attempts; rework rounds are auditable after edits. */
@@ -251,6 +266,9 @@ export interface CompactTaskView {
   review_rounds?: number;
   /** Automated review gate badge state. */
   review_status?: TaskReviewStatus;
+  /** Server-side review availability; only manual_required permits an operator verdict. */
+  review_eligibility?: ReviewEligibility;
+  review_source?: ReviewDecisionSource;
   /** True only when the board accepted this exact revision (P1-02/P1-09). */
   accepted?: boolean;
   /** Reviewer verdict text; never the author's completion output. */
@@ -294,6 +312,7 @@ export interface TaskListModelTaskView {
   status_reason?: string;
   review_status?: TaskReviewStatus;
   review_verdict?: TaskReviewVerdict;
+  review_source?: ReviewDecisionSource;
   review_rounds?: number;
   max_review_rounds?: number;
   review_model?: string;
@@ -349,6 +368,7 @@ export interface TeamPlan {
   /** Recorded caller, evidence only; never treated as authentication. */
   decidedBy: string | null;
   decision: PlanDecision | null;
+  decisionSource?: PlanDecisionSource;
   tasks: TeamPlanTask[];
 }
 
@@ -391,6 +411,7 @@ export interface TeamPlanView {
   decided_at: string | null;
   decided_by: string | null;
   decision: PlanDecision | null;
+  decision_source: PlanDecisionSource | null;
   tasks: TeamPlanTaskView[];
 }
 
@@ -426,6 +447,7 @@ export interface TeamPlanReceipt {
   decided_at: string | null;
   decided_by: string | null;
   decision: PlanDecision | null;
+  decision_source: PlanDecisionSource | null;
   tasks: TeamPlanTaskReceipt[];
   /** How to read the omitted task descriptions. */
   note: string;

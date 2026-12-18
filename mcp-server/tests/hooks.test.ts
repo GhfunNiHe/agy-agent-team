@@ -64,10 +64,14 @@ let pluginManifest: { name: string };
 
 function runHook(hookPath: string, stdin: HookStdin, options: HookOptions): Promise<HookResult> {
   return new Promise((resolve, reject) => {
+    // An absent fixture mode is not an empty (invalid) host override.
+    const inheritedEnv = { ...process.env };
+    delete inheritedEnv.AGENT_TEAM_APPROVAL_MODE;
     const child = spawn(process.execPath, [hookPath, ...(options.args ?? [])], {
       cwd: options.processCwd ?? options.workspace,
-      env: { ...process.env, ...options.env, HOME: artifactRoot, USERPROFILE: artifactRoot,
-        AGENT_TEAM_STATE_DIR: options.stateDir, AGENT_TEAM_APPROVAL_MODE: options.approvalMode ?? "" },
+      env: { ...inheritedEnv, ...options.env, HOME: artifactRoot, USERPROFILE: artifactRoot,
+        AGENT_TEAM_STATE_DIR: options.stateDir,
+        ...(options.approvalMode == null ? {} : { AGENT_TEAM_APPROVAL_MODE: options.approvalMode }) },
       stdio: [stdin === "ignored" ? "ignore" : "pipe", "pipe", "pipe"],
       windowsHide: true,
     });

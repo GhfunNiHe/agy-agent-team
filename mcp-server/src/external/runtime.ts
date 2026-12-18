@@ -233,6 +233,7 @@ export class ExternalRuntime {
       delivery,
       members,
       runs,
+      get recovery(): RuntimeRecovery { return recovery; },
       queueWake,
       deliverReviewRework: (...args) => this.deliverReviewRework(...args),
       retireReviewer: (record) => this.retireReviewer(record),

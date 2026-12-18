@@ -49,7 +49,10 @@ export class ConfigFiles {
   read(name: string): JsonObject | null {
     try {
       const target = this.location(name);
-      const before = lstatSync(target);
+      // Only absence at the initial lookup is a missing config. An ENOENT
+      // while opening/reading a file already observed here is a read failure.
+      const before = lstatSync(target, { throwIfNoEntry: false });
+      if (before === undefined) return null;
       if (!before.isFile() || before.nlink !== 1 || before.size > MAX_BYTES) throw new Error("Invalid configuration file.");
       const fd = openSync(target, FILE_FLAGS);
       let text: string;
@@ -73,8 +76,7 @@ export class ConfigFiles {
       const value: unknown = JSON.parse(text.trimStart());
       if (!isJsonObject(value)) throw new Error("Configuration must be a JSON object.");
       return value;
-    } catch (error) {
-      if (missing(error)) return null;
+    } catch {
       throw new TeamError("TEAM_INVALID_ARGUMENT", `Unable to read ${name} safely.`);
     }
   }

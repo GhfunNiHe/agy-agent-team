@@ -22,16 +22,83 @@ Both Hooks are best-effort:
 - `stdout` is one compact JSON line (`decision: allow|ask|force_ask|deny` for
   PreToolUse, `{}` for PostToolUse, `{"decision":"continue"}` only when Stop
   must continue, else `{}`).
-- In `strict`, `force_ask` asks the user to review a plan decision or a known
-  out-of-scope native write even with a prior grant. In `follow-host` and
-  `auto` the Hook defers to host policy; scope conflicts are still logged.
-- The guard never approves a plan, writes `confirmed_by_user`, edits the
-  journal, or changes host permissions.
-- `team_approval_set_mode` is Lead-only and requires a direct user request.
-  Pass `scope: workspace|global` and `mode: strict|follow-host|auto`. The
-  environment override outranks workspace, which outranks global.
+- In `strict`, `force_ask` can prompt on a model plan-decision attempt or a
+  known out-of-scope native write even with a prior grant. This does not allow
+  a model plan decision; strict plan decisions require the board UI. In
+  `follow-host` and `auto` the Hook defers to host policy; scope conflicts
+  are still logged.
+- The guard does not approve plans, edit the journal, or change host permissions.
 - Activity events go to `.agent-team/<board_id>/activity.json`; without Hooks
   the UI falls back to board `in_progress`/`completed`.
+
+## Approval configuration and decision source
+
+- When configuration is valid, the effective mode first honors a valid `AGENT_TEAM_APPROVAL_MODE` explicitly
+  set by the user or a trusted host in the MCP server process. It is not loaded
+  from project policy files, a project `.env`, or request arguments. The process
+  cannot verify who injected the variable from its value alone; do not trust a
+  project-controlled launch environment. Restart the applicable host/plugin
+  processes after changing their launch environment. If the variable is set
+  but empty or invalid, report the configuration error in the UI or logs and
+  fail closed to `strict` rather than falling back.
+- Only when that environment variable is unset, global `strict` in
+  `~/.gemini/config/agent-team/config.json` is the minimum: a lower
+  `approvalMode` in `.agent-team/config.json` does not take effect. Otherwise,
+  use the project `approvalMode`, then the global value, then `follow-host`
+  by default. A missing file or mode is not an error. An unreadable or
+  malformed file or invalid mode in either scope fails closed to `strict`
+  even if the environment value is valid. Only the trusted host override can
+  explicitly lower an existing global `strict` policy when configuration is
+  valid. Check the effective mode and any constraint in Settings.
+- **Old entry points**: `team_approval_set_mode` is removed; old calls return
+  `TEAM_UNAUTHORIZED`. Use board Settings to change modes. Remove
+  `confirmed_by_user` from clients: the model plan tool no longer advertises
+  it and ignores the legacy boolean. In `follow-host`, the Lead still uses
+  `team_plan_decide` subject to host authorization; `auto` approves on proposal.
+- In `strict`, approve or reject the current plan revision only in the board UI.
+  Approval requires the board to show all tasks from that revision, with each
+  description, dependencies, write scopes, verification command and timeout, and
+  review settings. A matching task count is not sufficient. Refresh if fields
+  are missing, loading fails, or the revision changes. An ordinary detail-load
+  failure can still allow rejection of a known-current draft. If a previous
+  decision is unconfirmed, check the board state; if still a draft, fully reload
+  it before either decision is available again. A chat reply or Hook prompt
+  cannot substitute for the board decision.
+- For a held submission, strict `review_hint` directs users to the board UI
+  when the server marks the current task revision `manual_required`. An active
+  or unknown reviewer status blocks a manual verdict, and the round limit
+  still applies (manual verdicts cannot exceed round 10 within a review cycle).
+  Do not try another entry point. `team_task_update(action=review)` is blocked
+  in `strict`; in other modes, verdicts through it require server eligibility
+  and are model-sourced, not human confirmation.
+- A UI audit source means the request came through the MCP App or Sidecar board
+  channel. It does not prove a natural person’s identity, intent, presence, or click.
+- **SEC-002A (closed with risk accepted)**: `team_ui_approval_save`,
+  `team_ui_plan_decide`, and `team_ui_task_review` are intended for the board UI
+  only, not for ordinary model tools. Real Antigravity host isolation testing
+  was skipped for this version; the actual isolation remains unverified.
+  Local automation does not establish that the host enforces the separation.
+- **SEC-002B product boundary**: this work does not defend the plugin against
+  tampering by same-account processes with arbitrary shell or disk-write access
+  or provide strong identity or natural-person guarantees.
+
+## Plan payload notes
+
+Use plain JSON keys: quotes are syntax, not part of a key. Do not stringify
+nested objects or add quotes inside key names. `subject` is a title, not a
+label; previews show `key · subject`, and approval copies the title verbatim.
+Do not duplicate the key prefix. Keep deliberate repetition, historical
+titles and stable task IDs.
+
+## Truncation recovery
+
+Generate long text or large arguments in small chunks. Treat output as
+truncated only when the host or tool explicitly reports it (`truncated`,
+`*_truncated`, a truncation marker or an output-limit stop), not just because
+it is long. Before resuming, re-read the target and state, then continue in
+small non-overlapping chunks and verify what already exists. Task turns,
+file bytes and model output are distinct caps; do not raise budgets, caps or
+defaults to work around truncation.
 
 ## Board command for native teammates without MCP tools
 
@@ -86,10 +153,11 @@ node "ENTRY" --board complete "WORKSPACE" "BOARD" "TASK" REVISION "CALLER" "EVID
     switch model aliases without approval.
   - `budget_limit_reached` / `blocked` / `interrupted`: inspect status/reason,
     and either continue with `continue_turns` / `message` or reassign/retry.
-- **Plan / CAS errors**: stale revision → re-read plan or task before retrying;
-  `TEAM_PLAN_NOT_APPROVED` → obtain explicit user confirmation; draft/approved
-  plan payload cap is 400 KiB. For a failed `verify_cmd`, re-read the task,
-  save `progress`, fix the failure, then retry CAS `complete`.
+- **Plan / CAS errors**: stale revision → re-read the plan or task before
+  retrying; `TEAM_PLAN_NOT_APPROVED` → check the plan and effective mode; in
+  `strict`, direct the user to the board UI for a decision. The plan payload
+  cap is 400 KiB. For a failed `verify_cmd`, re-read the task, save
+  `progress`, fix the failure, then retry CAS `complete`.
 - **UI token expired / avatar fallback**: reopen via `team_ui_open` (or use the
   persistent Aux Pane Sidecar). Invalid or legacy removed avatar pack IDs
   automatically fall back to `chibi-doll`.

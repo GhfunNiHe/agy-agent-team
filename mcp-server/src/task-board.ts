@@ -24,6 +24,8 @@ import {
   type ArtifactHistoryEntry,
   type ArtifactSource,
   type ArtifactWorkspaceMode,
+  type PlanDecisionSource,
+  type ReviewDecisionSource,
   type TaskAction,
   type TaskBoardSnapshot,
   type TaskReviewStatus,
@@ -35,8 +37,11 @@ import {
 } from "./types.js";
 import {
   appendReviewHistory,
+  isManualReviewReason,
   isReviewBlockingReason,
   isTaskAccepted,
+  nextManualReviewRound,
+  storedReviewEligibility,
   taskEvidenceDigest,
 } from "./task-completion.js";
 import { TaskJournal, type JournalFs, type JournalTransaction } from "./journal.js";
@@ -158,10 +163,12 @@ export interface UpdateTaskInput {
   verifyCmd?: string;
   /** Lead-only on edit: change or clear the verify_cmd timeout. */
   verifyTimeoutSeconds?: number;
-  /** Lead-only manual verdict for action "review" (human acceptance path). */
+  /** Lead-only verdict for action "review". */
   reviewVerdict?: Exclude<TaskReviewVerdict, "invalid">;
   /** Reviewer verdict text recorded by a manual review; never the author's output. */
   reviewOutput?: string;
+  /** Internal transport provenance and policy check, never client arguments. */
+  reviewDecision?: BoardDecisionAuthorization;
   /** INTERNAL (not an MCP input): review round cap normalized against runtime policy on completion. */
   effectiveMaxReviewRounds?: number;
   /** INTERNAL: only settle verification if its dependency baseline still matches under the lock. */
@@ -244,6 +251,13 @@ export interface DecidePlanInput {
   decision: "approve" | "reject";
   caller: string;
   callerRole: "lead" | "member";
+  authorization?: BoardDecisionAuthorization;
+}
+
+export interface BoardDecisionAuthorization {
+  source: "ui" | "model";
+  /** Resolves current policy under the same journal lock as the decision. */
+  check: () => void;
 }
 
 const TASK_ACTIONS: readonly TaskAction[] = [
@@ -926,6 +940,7 @@ export class TaskBoard {
         let nextReviewRounds = existing.reviewRounds;
         let nextReviewStatus = existing.reviewStatus;
         let nextReviewVerdict = existing.reviewVerdict;
+        let nextReviewSource = existing.reviewSource;
         let nextReviewOutput = existing.reviewOutput;
         let nextReviewHistory = existing.reviewHistory;
         let nextReviewAttempts = existing.reviewAttempts;
@@ -1013,35 +1028,53 @@ export class TaskBoard {
           if (existing.reviewModel !== undefined && effectiveMaxReviewRounds !== 0) {
             nextReviewStatus = "in_review";
             nextReviewVerdict = undefined;
+            nextReviewSource = undefined;
             nextReviewOutput = undefined;
             nextReviewAcceptedRevision = undefined;
             nextReviewEvidenceDigest = undefined;
           }
         } else if (action === "review") {
-          if (existing.status !== "completed") {
+          const authorization = input.reviewDecision;
+          authorization?.check();
+          // Public UI/model routes never infer eligibility from an absent local
+          // reviewer or from a caller flag. Keep in-process historical callers
+          // separate from the externally reachable decision service.
+          const eligibility = storedReviewEligibility(existing);
+          if (authorization !== undefined && eligibility !== "manual_required") {
+            throw new TeamError(eligibility === "unknown" ? "TEAM_CONFLICT" : "TEAM_TASK_BLOCKED",
+              eligibility === "unknown"
+                ? "The independent reviewer is active or its termination is unconfirmed. This revision cannot be reviewed manually."
+                : "This revision is not eligible for manual review. Check the task state and review round limit.",
+              { task_id: taskId, review_eligibility: eligibility });
+          }
+          if (authorization === undefined && existing.status !== "completed") {
             this.blocked(existing, "review_requires_completed");
           }
           if (isTaskAccepted(existing)) {
             this.blocked(existing, "review_requires_pending_acceptance");
           }
           const verdict = reviewVerdictValue as Exclude<TaskReviewVerdict, "invalid">;
-          const round = (existing.reviewRounds ?? 0) + 1;
+          const round = nextManualReviewRound(existing);
           if (round > 10) {
             invalidArgument("review limit of 10 rounds reached; use action=reopen to start a new review cycle", { field: "review_rounds", max: 10 });
           }
           nextReviewRounds = round;
           nextReviewAttempts = (existing.reviewAttempts ?? 0) + 1;
           nextReviewVerdict = verdict;
+          nextReviewSource = authorization?.source ?? "legacy_unknown";
           nextReviewOutput = reviewOutputValue;
           nextReviewHistory = appendReviewHistory(existing.reviewHistory, {
             round,
             status: verdict === "approved" ? (existing.reviewRounds !== undefined && existing.reviewRounds > 0 ? "caught_and_fixed" : "passed") : "changes_requested",
             verdict,
+            source: nextReviewSource,
             ...(reviewOutputValue === undefined ? {} : { text: reviewOutputValue }),
             at: this.timestamp(),
           });
           nextStatusReason = undefined;
           if (verdict === "approved") {
+            this.assertDependenciesCompleted(tx, existing);
+            nextStatus = "completed";
             // Acceptance binds to the revision that was actually reviewed; a later
             // substantive edit invalidates it until the Lead records a new verdict.
             nextReviewStatus = existing.reviewRounds !== undefined && existing.reviewRounds > 0 ? "caught_and_fixed" : "passed";
@@ -1216,6 +1249,7 @@ export class TaskBoard {
           ...(nextReviewRounds === undefined ? {} : { reviewRounds: nextReviewRounds }),
           ...(nextReviewStatus === undefined ? {} : { reviewStatus: nextReviewStatus }),
           ...(nextReviewVerdict === undefined ? {} : { reviewVerdict: nextReviewVerdict }),
+          ...(nextReviewVerdict === undefined || nextReviewSource === undefined ? {} : { reviewSource: nextReviewSource }),
           ...(nextReviewOutput === undefined ? {} : { reviewOutput: nextReviewOutput }),
           ...(nextReviewHistory === undefined ? {} : { reviewHistory: nextReviewHistory }),
           ...(nextReviewAttempts === undefined ? {} : { reviewAttempts: nextReviewAttempts }),
@@ -1242,7 +1276,7 @@ export class TaskBoard {
   }
 
   /** Record a draft on a new board or after rejection, with optional automatic approval. */
-  async proposePlan(input: ProposePlanInput, autoApprove = false): Promise<TeamPlanView> {
+  async proposePlan(input: ProposePlanInput, autoApprove: boolean | (() => boolean) = false): Promise<TeamPlanView> {
     if (input === null || typeof input !== "object") {
       invalidArgument("proposePlan input must be an object", { field: "input" });
     }
@@ -1295,7 +1329,8 @@ export class TaskBoard {
           tasks: planTasks,
         };
         tx.append(this.serializePlanEvent(timestamp, plan, []));
-        return autoApprove ? this.approveDraft(tx, plan, "lead (auto)", timestamp) : toPlanView(plan);
+        const automatic = typeof autoApprove === "function" ? autoApprove() : autoApprove;
+        return automatic ? this.approveDraft(tx, plan, "lead (auto)", timestamp, "automatic_policy") : toPlanView(plan);
       });
     } catch (error) {
       throw this.persistenceFailure(error);
@@ -1331,6 +1366,7 @@ export class TaskBoard {
     }
     try {
       return await this.journal.transact((tx) => {
+        input.authorization?.check();
         const plan = tx.plan;
         if (plan === null) {
           throw new TeamError("TEAM_PLAN_NOT_FOUND", "the board has no plan", {});
@@ -1357,20 +1393,23 @@ export class TaskBoard {
             decidedAt: timestamp,
             decidedBy: caller,
             decision: "reject",
+            decisionSource: input.authorization?.source ?? "legacy_unknown",
             tasks: plan.tasks,
           };
           tx.append(this.serializePlanEvent(timestamp, rejected, []));
           return toPlanView(rejected);
         }
 
-        return this.approveDraft(tx, plan, caller, timestamp);
+        return this.approveDraft(tx, plan, caller, timestamp, input.authorization?.source ?? "legacy_unknown");
       });
     } catch (error) {
       throw this.persistenceFailure(error);
     }
   }
 
-  private approveDraft(tx: JournalTransaction, plan: TeamPlan, caller: string, timestamp: string): TeamPlanView {
+  private approveDraft(
+    tx: JournalTransaction, plan: TeamPlan, caller: string, timestamp: string, decisionSource: PlanDecisionSource,
+  ): TeamPlanView {
     if (tx.activeTaskCount + plan.tasks.length > this.maxTasks) {
       throw new TeamError(
         "TEAM_PLAN_LIMIT_EXCEEDED",
@@ -1448,6 +1487,7 @@ export class TaskBoard {
       decidedAt: timestamp,
       decidedBy: caller,
       decision: "approve",
+      decisionSource,
       tasks: approvedTasks,
     };
     tx.append(this.serializePlanEvent(timestamp, approved, batch));
@@ -1717,6 +1757,8 @@ export class TaskBoard {
      */
     reworkOwner?: string;
     blockReason?: string;
+    /** Only confirmed terminal runtime outcomes can hand off to an operator. */
+    manualReviewRequired?: boolean;
   }): Promise<CompactTaskView | null> {
     const taskId = normalizeTaskIdValue(input.taskId, "task_id");
     const expectedRevision = normalizeExpectedRevision(input.expectedRevision);
@@ -1744,6 +1786,10 @@ export class TaskBoard {
       const blockReason = input.blockReason?.trim();
       if ((reopen && blockReason) || ((reopen || blockReason) && input.reviewStatus !== "changes_requested")) {
         invalidArgument("only changes_requested may reopen or block a task, not both", { field: "review_status" });
+      }
+      if (input.manualReviewRequired === true && (existing.reviewStatus !== "in_review" || isTaskAccepted(existing)
+        || !isManualReviewReason(blockReason) || input.reviewStatus !== "changes_requested")) {
+        invalidArgument("manual review requires a confirmed terminal independent review", { field: "review_status" });
       }
       if (reworkOwner !== undefined && (!reopen || input.reviewStatus !== "changes_requested")) {
         invalidArgument("rework_owner is only valid for a changes_requested reopen", { field: "rework_owner" });
@@ -1795,15 +1841,19 @@ export class TaskBoard {
       };
       if (verdict !== undefined) {
         task.reviewVerdict = verdict;
+        task.reviewSource = "independent_reviewer";
         task.reviewHistory = appendReviewHistory(existing.reviewHistory, {
           round: historyRound,
           status: input.reviewStatus,
           verdict,
+          source: "independent_reviewer",
           ...(reviewOutput === undefined ? {} : { text: reviewOutput }),
           ...(model === undefined || model.length === 0 ? {} : { model }),
           at: timestamp,
         });
       }
+      if (input.manualReviewRequired === true) task.reviewManualRevision = task.revision;
+      else delete task.reviewManualRevision;
       // P1-03: an attempt is one recorded review outcome, not a completion.
       // `in_review` is a reservation only, so replaying it never inflates the count.
       if (input.reviewStatus !== "in_review") {

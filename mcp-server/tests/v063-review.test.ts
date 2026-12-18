@@ -782,8 +782,8 @@ describe('P1-04 rework handoff is atomic, owner-guarded and recoverable', () => 
   });
 });
 describe('P1-02 a submission requires a review executor or an explicit handoff', () => {
-  it('keeps existing submissions visible over MCP and dependents blocked until a Lead verdict', async () => {
-    const { board, workspaceRoot } = fixture();
+  it('keeps existing submissions visible and dependents blocked until an eligible verdict', async () => {
+    const { board, workspaceRoot, journal } = fixture();
     const dispatch = dispatcher(board, workspaceRoot);
     const created = (await dispatch('team_task_create', {
       subject: 'Write report', description: 'Report findings', review_model: 'independent', max_review_rounds: 2,
@@ -801,10 +801,10 @@ describe('P1-02 a submission requires a review executor or an explicit handoff',
     await complete(board, claimed, 'author note');
     const completed = (await dispatch('team_task_get', { task_id: created.id })) as Record<string, unknown>;
     expect(completed).toMatchObject({
-      status: 'completed', review_status: 'in_review', review_required: true,
+      status: 'completed', review_status: 'in_review', review_required: true, review_eligibility: 'unknown',
       accepted: false, output: 'author note',
     });
-    expect(completed.review_hint).toEqual(expect.stringContaining('action:"review"'));
+    expect(completed.review_hint).toEqual(expect.stringContaining('No manual verdict is allowed until the server reports manual_required.'));
     expect(completed.review_accepted_revision).toBeUndefined();
     expect(completed.review_attempts).toBeUndefined();
     const inReview = (await dispatch('team_task_get', { task_id: created.id })) as CompactTaskView;
@@ -815,17 +815,32 @@ describe('P1-02 a submission requires a review executor or an explicit handoff',
       task_id: dependent.id, expected_revision: dependent.revision, action: 'claim', caller: worker, caller_role: 'member',
     })).rejects.toMatchObject({ code: 'TEAM_TASK_BLOCKED' });
     // A member can never record the verdict that releases the task.
+    const before = journal();
     await expect(dispatch('team_task_update', {
       task_id: created.id, expected_revision: inReview.revision, action: 'review',
       caller: worker, caller_role: 'member', review_verdict: 'approved',
     })).rejects.toMatchObject({ code: 'TEAM_UNAUTHORIZED' });
+    const choice = { task_id: created.id, action: 'review', caller: 'lead', caller_role: 'lead',
+      review_verdict: 'approved', review_output: 'Inspected terminal reviewer evidence.' };
+    await expect(dispatch('team_task_update', { ...choice, expected_revision: inReview.revision }))
+      .rejects.toMatchObject({ code: 'TEAM_CONFLICT' });
+    expect(journal()).toBe(before);
+    expect(await board.getTask({ taskId: created.id })).toMatchObject({
+      accepted: false, review_status: 'in_review', review_eligibility: 'unknown', revision: inReview.revision,
+    });
+    expect(await board.getTask({ taskId: dependent.id })).toMatchObject({ ready: false });
+    const terminal = await board.recordReviewOutcome({
+      taskId: created.id, expectedRevision: inReview.revision, reviewStatus: 'changes_requested', reviewVerdict: 'invalid',
+      blockReason: TASK_STATUS_REASONS.reviewInvalidVerdict, manualReviewRequired: true, reviewOutput: 'No valid independent verdict',
+    });
+    expect(terminal).toMatchObject({ review_eligibility: 'manual_required', accepted: false, review_source: 'independent_reviewer' });
     const reviewed = (await dispatch('team_task_update', {
-      task_id: created.id, expected_revision: inReview.revision, action: 'review',
-      caller: 'lead', caller_role: 'lead', review_verdict: 'approved', review_output: 'Reviewed independently.',
+      ...choice, expected_revision: terminal!.revision,
     })) as CompactTaskView;
     expect(reviewed).toMatchObject({
-      status: 'completed', review_status: 'passed', review_verdict: 'approved',
-      accepted: true, output: 'author note', review_output: 'Reviewed independently.',
+      status: 'completed', review_status: 'passed', review_verdict: 'approved', review_source: 'model',
+      accepted: true, output: 'author note', review_output: 'Inspected terminal reviewer evidence.',
+      review_history: [{ verdict: 'invalid', source: 'independent_reviewer' }, { verdict: 'approved', source: 'model' }],
     });
     expect(reviewed.review_accepted_revision).toBe(reviewed.revision);
     const claimedDependent = settled(await board.updateTask({
@@ -850,8 +865,9 @@ describe('P1-02 a submission requires a review executor or an explicit handoff',
 
     const cli = cliRunner(board, workspaceRoot);
     const cliDone = await cli(['get', workspaceRoot, 'default', created.id], 0);
-    expect(cliDone).toMatchObject({ status: 'completed', review_status: 'in_review', accepted: false, output: 'bridge note' });
-    expect(cliDone.review_hint).toEqual(expect.stringContaining('reopen'));
+    expect(cliDone).toMatchObject({ status: 'completed', review_status: 'in_review', review_eligibility: 'unknown',
+      accepted: false, output: 'bridge note' });
+    expect(cliDone.review_hint).toEqual(expect.stringContaining('Reviewer termination is unconfirmed. Wait and refresh the task.'));
   });
 
   it('rebuilds the pending review scan after a restart so a held completion is recoverable', async () => {
@@ -865,8 +881,8 @@ describe('P1-02 a submission requires a review executor or an explicit handoff',
     expect(pending.tasks.map((task) => task.id)).toEqual([created.id]);
     expect(pending.tasks[0]).toMatchObject({ accepted: false, status: 'completed', review_status: 'in_review' });
     const read = await dispatcher(restarted, restarted.workspaceRoot)('team_task_get', { task_id: created.id });
-    expect(read).toMatchObject({ accepted: false, revision: done.revision, review_required: true,
-      review_hint: expect.stringContaining('action:"review"') });
+    expect(read).toMatchObject({ accepted: false, revision: done.revision, review_required: true, review_eligibility: 'unknown',
+      review_hint: expect.stringContaining('Reviewer termination is unconfirmed. Wait and refresh the task.') });
   });
 });
 
@@ -972,7 +988,8 @@ describe('P1-09 acceptance evidence is revision-bound and cannot be edited aroun
     expect(snapshot.tasks.map(t => t.accepted)).toEqual([true, true, true, true, false, false, false, false]);
     expect(snapshot.events.filter(e => e.type === 'complete').map(e => e.task_id).sort()).toEqual(['task-1', 'task-2', 'task-3', 'task-4']);
     const held = await dispatcher(restarted, workspaceRoot)('team_task_get', { task_id: 'task-5' });
-    expect(held).toMatchObject({ accepted: false, review_required: true, review_hint: expect.stringContaining('reopen') });
+    expect(held).toMatchObject({ accepted: false, review_required: true, review_eligibility: 'unknown',
+      review_hint: expect.stringContaining('Reviewer termination is unconfirmed. Wait and refresh the task.') });
     expect(journal()).toBe(legacy);
   });
 
@@ -1106,9 +1123,16 @@ describe('U012 manual review round limit', () => {
       review_verdict: 'approved' };
     await expect(dispatch('team_task_update', { ...args, expected_revision: 32 })).rejects.toMatchObject({ code: 'TEAM_TASK_STALE_REVISION' });
     await expect(dispatch('team_task_update', { ...args, caller: worker, caller_role: 'member' })).rejects.toMatchObject({ code: 'TEAM_UNAUTHORIZED' });
-    for (const verdict of ['approved', 'changes_requested']) {
+    for (const verdict of ['approved', 'changes_requested'] as const) {
+      // This fixture has no proven terminal reviewer, even at round ten.
+      // Keep the public gate and the board's absolute storage limit explicit.
       await expect(dispatch('team_task_update', { ...args, review_verdict: verdict })).rejects.toMatchObject({
-        message: expect.stringMatching(/10.*reopen/iu), details: { field: 'review_rounds', max: 10 },
+        code: 'TEAM_CONFLICT', details: { review_eligibility: 'unknown' },
+      });
+      await expect(restarted.updateTask({ taskId, expectedRevision: done.revision, ...lead,
+        action: 'review', reviewVerdict: verdict,
+      })).rejects.toMatchObject({
+        code: 'TEAM_INVALID_ARGUMENT', message: expect.stringMatching(/10.*reopen/iu), details: { field: 'review_rounds', max: 10 },
       });
       expect(journal()).toBe(saved);
       expect(await restarted.getTask({ taskId, includeReviewText: true })).toEqual(before);

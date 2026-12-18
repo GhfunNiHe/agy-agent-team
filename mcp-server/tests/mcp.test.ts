@@ -21,7 +21,7 @@ import * as recovery from '../src/ui/board-recovery.js';
 
 const toolNames = ['team_task_create', 'team_task_get', 'team_task_list', 'team_task_update'] as const;
 const externalToolNames = ['team_external_kill', 'team_external_list_models', 'team_external_message', 'team_external_spawn', 'team_external_status', 'team_external_wait'] as const;
-const managementToolNames = ['team_plan_propose', 'team_plan_get', 'team_plan_decide', 'team_approval_set_mode', 'team_native_bind'] as const;
+const managementToolNames = ['team_plan_propose', 'team_plan_get', 'team_plan_decide', 'team_native_bind'] as const;
 const connectionTools = [
   'team_ui_models_list', 'team_ui_models_fetch', 'team_ui_models_save', 'team_ui_models_delete', 'team_ui_models_test',
   'team_ui_web_config_get', 'team_ui_web_config_save', 'team_ui_web_config_delete', 'team_ui_web_config_test',
@@ -36,6 +36,7 @@ const uiToolNames = [
   ...connectionTools, ...avatarTools,
   'team_ui_open', 'team_ui_get_snapshot', 'team_ui_member_action', 'team_ui_member_transcript',
   'team_ui_bootstrap', 'team_ui_select_board', 'team_ui_approval_get', 'team_ui_approval_save',
+  'team_ui_plan_decide', 'team_ui_task_review',
   'team_ui_sidecar_enable', 'team_ui_task_diff',
   'team_ui_task_reassign_retry', 'team_ui_member_switch_model',
   'team_ui_board_archive', 'team_ui_boards_cleanup',
@@ -158,7 +159,7 @@ async function connect(options: {
   return client;
 }
 
-async function call(client: Client, name: ToolName, args: Record<string, unknown>) {
+async function call(client: Client, name: ToolName | 'team_approval_set_mode', args: Record<string, unknown>) {
   const response = await client.callTool({ name, arguments: args }, undefined, { timeout: 7_000 });
   expect(response.content).toHaveLength(1);
   const block = (response.content as { type: string; text?: unknown }[])[0];
@@ -281,8 +282,16 @@ describe('Antigravity stdio MCP task board', () => {
     const config = JSON.parse(await readFile(new URL('../../mcp_config.json', import.meta.url), 'utf8'));
     expect(tools.map(({ name }) => name).sort()).toEqual(Object.keys(config.mcpServers['task-board'].tools).sort());
     expect(tools.map(({ name }) => name).sort()).toEqual([...externalToolNames, ...toolNames, ...managementToolNames, ...uiToolNames].sort());
-    expect(tools).toHaveLength(56);
-    expect(tools.filter((tool) => (tool._meta?.ui as { visibility?: string[] } | undefined)?.visibility?.join(',') === 'app')).toHaveLength(40);
+    expect(tools).toHaveLength(57);
+    expect(tools.filter((tool) => (tool._meta?.ui as { visibility?: string[] } | undefined)?.visibility?.join(',') === 'app')).toHaveLength(42);
+    expect(tools.find((tool) => tool.name === 'team_plan_decide')?.inputSchema.properties).not.toHaveProperty('confirmed_by_user');
+    for (const name of ['team_ui_plan_decide', 'team_ui_task_review']) {
+      const tool = tools.find((candidate) => candidate.name === name);
+      expect(tool?._meta?.ui).toMatchObject({ visibility: ['app'] });
+      expect(tool?.inputSchema.required).toEqual(expect.arrayContaining(['view_token', 'expected_revision']));
+      expect(tool?.inputSchema.properties).not.toHaveProperty('caller_role');
+      expect(config.mcpServers['task-board'].tools[name]).toEqual({ eager: false });
+    }
     for (const name of ['team_ui_avatar_import_begin', 'team_ui_avatar_import_files', 'team_ui_avatar_import_commit', 'team_ui_avatar_import_abort']) {
       expect(config.mcpServers['task-board'].tools[name]).toEqual({ eager: false });
     }
@@ -291,6 +300,7 @@ describe('Antigravity stdio MCP task board', () => {
         ...connectionTools, ...avatarTools,
         'team_ui_member_action', 'team_ui_member_transcript', 'team_ui_bootstrap',
         'team_ui_approval_get', 'team_ui_approval_save',
+        'team_ui_plan_decide', 'team_ui_task_review',
         'team_ui_sidecar_enable', 'team_ui_task_diff',
         'team_ui_task_reassign_retry', 'team_ui_member_switch_model',
         'team_ui_board_archive', 'team_ui_boards_cleanup',
@@ -394,6 +404,7 @@ describe('Antigravity stdio MCP task board', () => {
         await writeExecutionSnapshot(instances, {
           schema: EXECUTION_SCHEMA, board_key: JSON.stringify([canonical(seed.workspaceRoot), canonical(seed.stateDir), boardId]),
           workspace_root: seed.workspaceRoot, state_root: seed.stateDir, board_id: boardId, review_task_id: task.id,
+          ...(mode === 'live' ? { review_task_revision: 3 } : {}),
           member_id: `ext:rev-${task.id.replace('-', '')}-r1-v${mode === 'older' ? 2 : 3}`,
           instance_id: 'review-peer', status: mode === 'terminated' ? 'terminated' : 'running',
           pid: mode === 'dead' || mode === 'older' ? 999999 : process.pid, workspace_mode: 'inherit',
@@ -407,14 +418,26 @@ describe('Antigravity stdio MCP task board', () => {
     expect(expectCliSuccess(await runBoard('get', [workspace, boardId, 'task-6']))).toMatchObject(held);
     const journal = journalPath(workspace, boardId);
     const before = await journalLines(journal);
-    const clients = await Promise.all([connect({ home: session }), connect({ home: session })]);
+    const strict = { home: session, uiHost: true, env: { AGENT_TEAM_APPROVAL_MODE: 'strict' } } as const;
+    const clients = await Promise.all([connect(strict), connect(strict)]);
     const board = { workspace_root: workspace, board_id: boardId };
     await Promise.all(clients.map(client => call(client, 'team_task_list', board)));
     for (const [i, mode] of modes.entries()) {
       const read = await call(clients[0]!, 'team_task_get', { ...board, task_id: `task-${i + 1}` });
       expect(read, mode).toMatchObject({ error: false, body: mode === 'terminated' || mode === 'dead' ? {
         status: 'blocked', status_reason: 'review_interrupted', review_verdict: 'invalid', accepted: false, revision: 4, output: 'evidence',
+        review_source: 'independent_reviewer', review_eligibility: 'manual_required',
       } : held });
+      if (mode === 'terminated' || mode === 'dead') {
+        expect(read.body, mode).toMatchObject({ review_hint: expect.stringContaining('Strict mode requires a verdict in the board UI.') });
+      } else {
+        expect(read.body, mode).toMatchObject({
+          review_eligibility: mode === 'live' ? 'active' : 'unknown',
+          review_hint: expect.stringContaining('No manual verdict is allowed until the server reports manual_required.'),
+        });
+        expect(JSON.stringify(read.body), mode).not.toContain('verdict in the board UI');
+      }
+      expect(JSON.stringify(read.body), mode).not.toContain('team_task_update');
     }
     expect(await journalLines(journal)).toBe(before + 2);
     const queue = await readFile(join(session, '.gemini', 'config', 'agent-team', 'wake-queue.jsonl'), 'utf8');
@@ -423,7 +446,66 @@ describe('Antigravity stdio MCP task board', () => {
     for (const id of ['task-5', 'task-6']) {
       expect(wakes.filter(w => w.summary.includes(id))).toMatchObject([{ kind: 'error', conversationId, summary: expect.stringContaining('Lead') }]);
     }
-  });
+    const [a, b] = clients;
+    const [aToken, bToken] = await Promise.all(clients.map(async client => {
+      const opened = await client.callTool({ name: 'team_ui_open', arguments: board });
+      expect(opened._meta?.view_token).toEqual(expect.any(String));
+      return opened._meta?.view_token;
+    }));
+    const snapshot = await a!.callTool({ name: 'team_ui_get_snapshot', arguments: { view_token: aToken } });
+    const content = snapshot.structuredContent;
+    if (typeof content !== 'object' || content === null || !('tasks' in content) || !Array.isArray(content.tasks)) {
+      throw new Error('Expected structured task snapshot.');
+    }
+    expect(content.tasks).toMatchObject(modes.map((_, i) => ({
+      id: `task-${i + 1}`, review_eligibility: i === 0 ? 'active' : i < 4 ? 'unknown' : 'manual_required',
+    })));
+    const verdict = { task_id: 'task-5', expected_revision: 4, review_verdict: 'approved', review_output: 'operator inspected evidence' };
+    for (const id of ['task-1', 'task-2', 'task-3', 'task-4']) {
+      expect(await call(a!, 'team_ui_task_review', { ...verdict, task_id: id, expected_revision: 3, view_token: aToken }))
+        .toMatchObject({ error: true, body: { error: { code: 'TEAM_CONFLICT' } } });
+    }
+    expect(await call(a!, 'team_task_update', { ...board, ...verdict, action: 'review', caller: 'lead', caller_role: 'lead' }))
+      .toMatchObject({ error: true, body: { error: { code: 'TEAM_UNAUTHORIZED' } } });
+    expect(await call(a!, 'team_ui_task_review', { ...verdict, view_token: bToken }))
+      .toMatchObject({ error: true, body: { error: { code: 'TEAM_UI_VIEW_EXPIRED' } } });
+    const raced = await Promise.all([
+      call(a!, 'team_ui_task_review', { ...verdict, view_token: aToken }),
+      call(b!, 'team_ui_task_review', { ...verdict, view_token: bToken }),
+    ]);
+    expect(raced.filter(result => result.error)).toMatchObject([{ body: { error: { code: 'TEAM_TASK_STALE_REVISION' } } }]);
+    expect(raced.filter(result => !result.error)).toEqual([{ error: false, body: {
+      task_id: 'task-5', status: 'completed', accepted: true, revision: 5,
+      review_status: 'passed', review_rounds: 2, review_source: 'ui',
+    } }]);
+    const reopened = new TaskBoard({ workspaceRoot: workspace, boardId });
+    try {
+      await expect(reopened.recordReviewOutcome({
+        taskId: 'task-5', expectedRevision: 3, reviewStatus: 'passed', reviewVerdict: 'approved', reviewRounds: 1,
+      })).rejects.toMatchObject({ code: 'TEAM_TASK_STALE_REVISION' });
+      expect(await reopened.getTask({ taskId: 'task-5', includeReviewText: true })).toMatchObject({
+        accepted: true, output: 'evidence', review_history: [
+          { verdict: 'invalid', source: 'independent_reviewer', text: expect.stringContaining('interrupted') },
+          { verdict: 'approved', source: 'ui', text: 'operator inspected evidence' },
+        ],
+      });
+    } finally {
+      await reopened.close();
+    }
+    expect(await journalLines(journal)).toBe(before + 3);
+    // An explicitly non-strict process can record a model verdict, but it is
+    // never presented as a human/UI review. It uses the same eligibility and CAS.
+    const model = await connect({ home: session, env: { AGENT_TEAM_APPROVAL_MODE: 'follow-host' } });
+    const modelReview = { ...board, ...verdict, action: 'review', caller: 'lead', caller_role: 'lead' };
+    expect(await call(model, 'team_task_get', { ...board, task_id: 'task-6' })).toMatchObject({
+      error: false, body: { review_hint: expect.stringContaining('model-sourced, not human review') },
+    });
+    expect(await call(model, 'team_task_update', { ...modelReview, task_id: 'task-4', expected_revision: 3 }))
+      .toMatchObject({ error: true, body: { error: { code: 'TEAM_CONFLICT' } } });
+    expect(await call(model, 'team_task_update', { ...modelReview, task_id: 'task-6', review_verdict: 'changes_requested' }))
+      .toMatchObject({ error: false, body: { status: 'pending', accepted: false, revision: 5, review_source: 'model' } });
+    expect(await journalLines(journal)).toBe(before + 4);
+  }, 30_000);
 
   it('recovers external tasks beyond page one on first MCP access but not from the CLI', async () => {
     const { workspace, session } = await newSession();
@@ -500,9 +582,9 @@ describe('Antigravity stdio MCP task board', () => {
     expect((await readFile(journalPath(workspace, 'native-case'), 'utf8')).trimEnd().split('\n')).toHaveLength(2);
   });
 
-  it('applies the Lead approval policy to exact decisions and automatic materialization', async () => {
+  it('enforces the strict floor, App-only decisions, and authorized automatic materialization', async () => {
     const { workspace, separateWorkspace: home } = await newSession();
-    const client = await connect({ home });
+    const client = await connect({ home, uiHost: true });
     const root = { workspace_root: workspace };
     const mode = (value: string, role = 'lead') => call(client, 'team_approval_set_mode', {
       ...root, scope: 'workspace', mode: value, caller_role: role,
@@ -514,19 +596,56 @@ describe('Antigravity stdio MCP task board', () => {
       ...root, board_id, expected_revision: 1, decision: 'approve', caller: 'lead', caller_role: 'lead',
       ...(confirmed ? { confirmed_by_user: true } : {}),
     });
-    expect(await mode('auto', 'worker')).toMatchObject({ error: true });
+    for (const role of ['worker', 'lead']) {
+      expect(await mode('auto', role)).toMatchObject({
+        error: true, body: { error: { code: 'TEAM_UNAUTHORIZED', message: expect.stringContaining('board UI settings') } },
+      });
+    }
+    await expect(readFile(join(workspace, '.agent-team', 'config.json'))).rejects.toMatchObject({ code: 'ENOENT' });
     expect(await propose('host-default')).toMatchObject({ error: false, body: { status: 'draft' } });
-    expect(await decide('host-default')).toMatchObject({ error: false, body: { status: 'approved' } });
-    expect(await mode('strict')).toMatchObject({ error: false, body: { mode: 'strict', source: 'workspace' } });
+    expect(await decide('host-default')).toMatchObject({ error: false, body: { status: 'approved', decision_source: 'model' } });
+    const strictBoard = { ...root, board_id: 'strict-mode' };
+    const opened = await client.callTool({ name: 'team_ui_open', arguments: strictBoard });
+    const view_token = opened._meta?.view_token;
+    expect(view_token).toEqual(expect.any(String));
+    const save = (scope: 'global' | 'workspace', mode: string) =>
+      call(client, 'team_ui_approval_save', { view_token, scope, mode });
+    expect(await save('global', 'strict')).toMatchObject({ error: false, body: { mode: 'strict', source: 'global' } });
+    expect(await save('workspace', 'auto')).toMatchObject({
+      error: false, body: { mode: 'strict', source: 'global', workspace_mode: 'auto', constraint: 'global_strict_floor' },
+    });
     expect(await propose('strict-mode')).toMatchObject({ error: false, body: { status: 'draft' } });
     expect(await decide('strict-mode')).toMatchObject({ error: true, body: { error: { code: 'TEAM_UNAUTHORIZED' } } });
-    expect(await decide('strict-mode', true)).toMatchObject({ error: false, body: { status: 'approved', revision: 2 } });
-    expect(await mode('auto')).toMatchObject({ error: false, body: { mode: 'auto', source: 'workspace' } });
-    expect(await propose('auto-mode')).toMatchObject({ error: false, body: { status: 'approved', revision: 2 } });
+    expect(await decide('strict-mode', true)).toMatchObject({ error: true, body: { error: { code: 'TEAM_UNAUTHORIZED' } } });
+    const ui = { expected_revision: 1, decision: 'approve' };
+    expect(await call(client, 'team_ui_plan_decide', ui)).toMatchObject({ error: true, body: { error: { code: 'TEAM_INVALID_ARGUMENT' } } });
+    expect(await call(client, 'team_ui_plan_decide', { ...ui, view_token: 'a'.repeat(43) }))
+      .toMatchObject({ error: true, body: { error: { code: 'TEAM_UI_VIEW_EXPIRED' } } });
+    expect(await call(client, 'team_ui_plan_decide', { ...ui, view_token, confirmed_by_user: true }))
+      .toMatchObject({ error: true, body: { error: { code: 'TEAM_INVALID_ARGUMENT' } } });
+    expect(await journalLines(journalPath(workspace, 'strict-mode'))).toBe(1);
+    expect(await call(client, 'team_ui_plan_decide', { ...ui, view_token })).toEqual({
+      error: false, body: { status: 'approved', revision: 2, decision: 'approve', decision_source: 'ui', task_count: 2 },
+    });
+    expect(await call(client, 'team_ui_plan_decide', { ...ui, view_token })).toMatchObject({
+      error: true, body: { error: { code: 'TEAM_PLAN_STALE_REVISION' } },
+    });
+    expect(await journalLines(journalPath(workspace, 'strict-mode'))).toBe(2);
+    const trusted = await connect({ home, env: { AGENT_TEAM_APPROVAL_MODE: 'auto' } });
+    expect(await call(trusted, 'team_plan_propose', { ...root, board_id: 'host-override', tasks: [{ key: 'A', ...task }] }))
+      .toMatchObject({ error: false, body: { status: 'approved', revision: 2, decision_source: 'automatic_policy' } });
+    expect(await save('global', 'follow-host')).toMatchObject({ error: false, body: { mode: 'auto', source: 'workspace' } });
+    expect(await propose('auto-mode')).toMatchObject({ error: false, body: { status: 'approved', revision: 2, decision_source: 'automatic_policy' } });
     expect(await call(client, 'team_task_list', { ...root, board_id: 'auto-mode' })).toMatchObject({
       error: false, body: { tasks: [{ id: 'task-1', ready: true }, { id: 'task-2', ready: false, blocked_by: ['task-1'] }] },
     });
     expect((await readFile(journalPath(workspace, 'auto-mode'), 'utf8')).trimEnd().split('\n')).toHaveLength(2);
+    await writeFile(join(home, '.gemini', 'config', 'agent-team', 'config.json'), '{bad');
+    expect(await call(client, 'team_ui_approval_get', { view_token })).toMatchObject({
+      error: false, body: { mode: 'strict', global_state: 'read_error', constraint: 'config_error' },
+    });
+    expect(await propose('broken-global')).toMatchObject({ error: false, body: { status: 'draft' } });
+    expect(await decide('broken-global', true)).toMatchObject({ error: true, body: { error: { code: 'TEAM_UNAUTHORIZED' } } });
   });
 
   it('OBS-05 extra-quoted proposal keys get a key-name hint and never create a draft', async () => {

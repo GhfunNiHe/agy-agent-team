@@ -1,5 +1,6 @@
 // Run against the workspace build with node scripts/smoke-team-lifecycle.mjs.
-// The hosted app calls are simulated over MCP. Both HTTP routes are loopback fixtures.
+// App calls run directly over MCP; this does not test real host UI isolation.
+// Both HTTP routes are loopback fixtures.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -211,33 +212,64 @@ async function checkCliReview() {
   await tool("team_task_update", { ...root, task_id: child.id, expected_revision: child.revision,
     caller: "worker", action: "claim" }, "TEAM_TASK_BLOCKED");
   await tool("team_task_update", { ...root, task_id: work.id, action: "review", expected_revision: saved.revision,
-    caller: "lead", caller_role: "lead", review_verdict: "approved" }, "TEAM_TASK_BLOCKED");
+    caller: "lead", caller_role: "lead", review_verdict: "approved" }, "TEAM_UNAUTHORIZED");
   assert.equal(await check(), false);
-  // Exercise the retained manual verdict contract on a separate, pre-upgrade fixture.
+  // A pre-upgrade fixture has no reliable evidence that its reviewer finished.
   const legacy = { ...board, board_id: "legacy-review" };
   const dir = join(workspace, ".agent-team", legacy.board_id);
   await mkdir(dir);
   const history = await readFile(join(workspace, ".agent-team", root.board_id, "journal.jsonl"), "utf8");
   const last = JSON.parse(history.trimEnd().split("\n").at(-1));
   Object.assign(last.task, { revision: saved.revision + 1, status: "completed", reviewStatus: "in_review" });
-  await writeFile(join(dir, "journal.jsonl"), history + JSON.stringify(last) + "\n", { flag: "wx" });
+  const legacyJournal = join(dir, "journal.jsonl");
+  const legacyHistory = history + JSON.stringify(last) + "\n";
+  await writeFile(legacyJournal, legacyHistory, { flag: "wx" });
   const submitted = await get(legacy);
   assert.equal(submitted.review_required, true);
   assert.equal(submitted.accepted, false);
+  assert.equal(submitted.review_eligibility, "unknown");
   const ready = async () => (await tool("team_task_get", { ...legacy, task_id: child.id })).body.ready;
   assert.equal(await ready(), false);
-  const { body: reviewed } = await tool("team_task_update", { ...legacy, task_id: work.id, action: "review",
-    expected_revision: submitted.revision, caller: "lead", caller_role: "lead", review_verdict: "approved", review_output: "reviewed proof" });
-  assert.equal(reviewed.accepted, true);
-  assert.equal(reviewed.output, "author proof");
-  assert.equal(reviewed.review_output, "reviewed proof");
-  assert.equal(await ready(), true);
-  console.log("CLI handoff and legacy MCP review passed: no early claim; separate author and verdict evidence.");
+  const verdict = { task_id: work.id, expected_revision: submitted.revision,
+    review_verdict: "approved", review_output: "reviewed proof" };
+  await tool("team_task_update", { ...legacy, ...verdict, action: "review", caller: "lead", caller_role: "lead" }, "TEAM_UNAUTHORIZED");
+  const { token: legacyToken } = await tool("team_ui_open", legacy);
+  assert.equal(typeof legacyToken, "string");
+  await tool("team_ui_task_review", { view_token: legacyToken, ...verdict }, "TEAM_CONFLICT");
+  assert.deepEqual(await get(legacy), submitted);
+  assert.equal(submitted.output, "author proof");
+  assert.equal(await readFile(legacyJournal, "utf8"), legacyHistory, "a denied review must not alter the submission journal");
+  assert.equal(await ready(), false);
+  console.log("CLI handoff and strict legacy review passed: author evidence retained, unknown reviewer and downstream remain blocked.");
+}
+
+async function readDraftTasks(viewToken, revision, taskCount) {
+  const tasks = [];
+  let offset = 0;
+  for (;;) {
+    const { body: page } = await tool("team_ui_get_snapshot", { view_token: viewToken, plan_detail: { revision, offset } });
+    assert.equal(page.revision, revision);
+    assert.equal(page.offset, offset);
+    assert.equal(page.total, taskCount);
+    assert(Array.isArray(page.draft_tasks) && page.draft_tasks.length > 0, "The draft page must contain complete rows");
+    tasks.push(...page.draft_tasks);
+    const next = offset + page.draft_tasks.length;
+    assert(next <= page.total, "Draft page exceeds the declared total");
+    assert.equal(page.next_offset, next === page.total ? null : next);
+    if (page.next_offset === null) return tasks;
+    offset = page.next_offset;
+  }
 }
 
 async function exerciseLifecycle() {
-  await Promise.all([mkdir(config, { recursive: true }), mkdir(workspace)]);
-  await writeFile(join(config, "config.json"), JSON.stringify({ sidecars: { "agent-team/team-wake": { enabled: true } } }));
+  const userSettings = join(config, "agent-team");
+  const projectSettings = join(workspace, ".agent-team");
+  await Promise.all([mkdir(userSettings, { recursive: true }), mkdir(projectSettings, { recursive: true })]);
+  await Promise.all([
+    writeFile(join(config, "config.json"), JSON.stringify({ sidecars: { "agent-team/team-wake": { enabled: true } } })),
+    writeFile(join(userSettings, "config.json"), JSON.stringify({ approvalMode: "strict" })),
+    writeFile(join(projectSettings, "config.json"), JSON.stringify({ approvalMode: "auto" })),
+  ]);
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   const endpoint = `http://127.0.0.1:${server.address().port}`;
@@ -265,20 +297,25 @@ async function exerciseLifecycle() {
   const web = await tool("team_ui_web_config_save", { ...scope, change: { provider: search, routes: { search: search.id, fallback: false } } });
   assert.equal(web.body.routes.search, search.id);
   assert.deepEqual((await tool("team_ui_web_config_test", { ...scope, draft: search })).body, { ok: true, count: 1 });
-  assert.equal((await tool("team_ui_approval_get", { view_token: setupToken })).body.sidecar_enabled, true);
+  const { body: approval } = await tool("team_ui_approval_get", { view_token: setupToken });
+  assert.equal(approval.sidecar_enabled, true);
+  assert.equal(approval.mode, "strict");
+  assert.equal(approval.source, "global");
+  assert.equal(approval.global_mode, "strict");
+  assert.equal(approval.workspace_mode, "auto");
+  assert.equal(approval.constraint, "global_strict_floor");
   const avatarSettings = (await tool("team_ui_avatar_settings_get", { view_token: setupToken })).body;
   assert(avatarSettings.models.some((model) => model.alias === alias), "The managed model is unavailable for avatar binding");
   assert(avatarSettings.packs.some(({ id, scope }) => id === avatarPack && scope === "builtin"), "The shipped avatar pack is missing");
   const selected = (await tool("team_ui_avatar_bindings_save", { ...scope, active_pack_id: avatarPack, bindings: { [avatarBinding]: avatarKey } })).body;
   assert.equal(selected.effectivePackId, avatarPack);
   assert.equal(selected.workspace.bindings[avatarBinding], avatarKey);
-  // Closing the MCP Apps pane sends no teardown. No view calls occur between this point and the wake.
 
-  const mode = await tool("team_approval_set_mode", { ...board, scope: "workspace", mode: "strict", caller_role: "lead" });
-  assert.equal(mode.body.mode, "strict");
-  const plan = await tool("team_plan_propose", { ...board, tasks: [{
-    key: "release", subject: "Search and write release evidence", description: "Look up the fixture marker and record it.", write_scopes: [report],
-  }] });
+  const draftTask = {
+    key: "release", subject: "Search and write release evidence", description: "Look up the fixture marker and record it.",
+    blocked_by: [], write_scopes: [report], verify_cmd: `"${process.execPath}" --check ${report}`, verify_timeout_seconds: 10,
+  };
+  const plan = await tool("team_plan_propose", { ...board, tasks: [draftTask] });
   assert.equal(plan.body.status, "draft");
   const spawn = {
     ...board, name: "fixture", model_alias: alias, allowed_tools: allowedTools, reasoning_effort: "high",
@@ -288,8 +325,19 @@ async function exerciseLifecycle() {
   await tool("team_external_spawn", spawn, "TEAM_PLAN_NOT_APPROVED");
   const decide = { ...board, expected_revision: plan.body.revision, decision: "approve", caller: "lead", caller_role: "lead" };
   await tool("team_plan_decide", decide, "TEAM_UNAUTHORIZED");
+  await tool("team_plan_decide", { ...decide, confirmed_by_user: true }, "TEAM_UNAUTHORIZED");
+  assert.deepEqual((await tool("team_plan_get", board)).body.plan, plan.body, "Denied model decisions must not change the draft");
   assert.deepEqual(calls, ["models"], "The draft must not launch a teammate");
-  assert.equal((await tool("team_plan_decide", { ...decide, confirmed_by_user: true })).body.status, "approved");
+  const rows = await readDraftTasks(setupToken, plan.body.revision, 1);
+  assert.deepEqual(rows, [{ ...draftTask, review_model: null, max_review_rounds: null, task_id: null }]);
+  const { body: approved } = await tool("team_ui_plan_decide", {
+    view_token: setupToken, expected_revision: plan.body.revision, decision: "approve",
+  });
+  assert.equal(approved.status, "approved");
+  assert.equal(approved.revision, plan.body.revision + 1);
+  assert.equal(approved.decision_source, "ui");
+  assert.deepEqual(calls, ["models"], "Approval must not launch a teammate");
+  // Closing the MCP Apps pane sends no teardown. No view calls occur between this point and the wake.
   const binding = await tool("team_native_bind", { ...board, conversation_id: conversationId, member_id: "lead", role: "lead", caller_role: "lead" });
   assert.equal(binding.body.bound, true);
   const { tasks: [task] } = (await tool("team_task_list", board)).body;
@@ -362,8 +410,12 @@ async function exerciseLifecycle() {
   assert(!JSON.stringify(avatar.content).includes("data:image"), "PNG assets should stay in the app-only result");
   const completed = (await tool("team_task_get", { ...board, task_id: task.id })).body;
   assert.equal(completed.status, "completed");
+  assert.equal(completed.accepted, true);
   assert.equal(completed.owner, member.member_id);
-  assert.equal(completed.output, "Release recorded. [redacted]");
+  const outputLines = completed.output.split("\n");
+  assert.equal(outputLines.length, 2);
+  assert.equal(outputLines[0], "Release recorded. [redacted]");
+  assert.match(outputLines[1], /^verify_cmd passed \(exit 0, \d+ms\)$/u);
   const transcript = await tool("team_ui_member_transcript", { view_token: token, member_id: member.member_id });
   assert.equal(transcript.body.has_more, false);
   const blocks = transcript.body.entries.flatMap(({ blocks }) => blocks);

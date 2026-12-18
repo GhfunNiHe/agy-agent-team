@@ -92,19 +92,24 @@ afterAll(() => {
 
 describe("P3-3 approval home scoping", () => {
   it("approvalSettings uses the supplied home for status and both scope fields", async () => {
+    const noEnv = { env_mode: null, env_state: "missing" };
     expect(approvalSettings(workspace, homeA)).toEqual({
       mode: "strict", source: "global", workspace_mode: null, global_mode: "strict",
+      ...noEnv, workspace_state: "missing", global_state: "valid", constraint: "global_strict_floor",
     });
     expect(approvalSettings(workspace, homeB)).toEqual({
       mode: "follow-host", source: "default", workspace_mode: null, global_mode: null,
+      ...noEnv, workspace_state: "missing", global_state: "missing", constraint: null,
     });
     expect(approvalSettings(workspace)).toEqual({
       mode: "follow-host", source: "global", workspace_mode: null, global_mode: "follow-host",
+      ...noEnv, workspace_state: "missing", global_state: "valid", constraint: null,
     });
 
     await setApprovalMode("workspace", "auto", workspace, homeA);
     expect(approvalSettings(workspace, homeB)).toEqual({
       mode: "auto", source: "workspace", workspace_mode: "auto", global_mode: null,
+      ...noEnv, workspace_state: "valid", global_state: "missing", constraint: null,
     });
     expect(readJson(workspaceConfig())).toEqual({ approvalMode: "auto" });
     expect(existsSync(globalConfig(homeB))).toBe(false);
@@ -112,6 +117,7 @@ describe("P3-3 approval home scoping", () => {
     await setApprovalMode("global", "auto", workspace, homeB);
     expect(approvalSettings(workspace)).toEqual({
       mode: "auto", source: "workspace", workspace_mode: "auto", global_mode: "follow-host",
+      ...noEnv, workspace_state: "valid", global_state: "valid", constraint: null,
     });
     expect(readJson(globalConfig(ambientHome))).toEqual({ approvalMode: "follow-host" });
     expect(readJson(globalConfig(homeB))).toEqual({ approvalMode: "auto" });
@@ -133,6 +139,25 @@ describe("P3-3 approval home scoping", () => {
       });
     } finally {
       await Promise.all([a.close(), b.close()]);
+    }
+  });
+
+  it("uses the Sidecar host environment, never request fields or ambient overrides", async () => {
+    process.env.AGENT_TEAM_APPROVAL_MODE = "auto";
+    const args = { workspace_root: workspace, AGENT_TEAM_APPROVAL_MODE: "auto" };
+    const denied = createSidecarWebBridge({ home: homeA, env: { AGENT_TEAM_WORKSPACE_ROOT: workspace } });
+    const overridden = createSidecarWebBridge({
+      home: homeA, env: { AGENT_TEAM_WORKSPACE_ROOT: workspace, AGENT_TEAM_APPROVAL_MODE: "follow-host" },
+    });
+    try {
+      await expect(denied.handleTool("team_ui_approval_get", args)).resolves.toMatchObject({
+        mode: "strict", source: "global", env_state: "missing", constraint: "global_strict_floor",
+      });
+      await expect(overridden.handleTool("team_ui_approval_get", args)).resolves.toMatchObject({
+        mode: "follow-host", source: "env", env_state: "valid", global_mode: "strict",
+      });
+    } finally {
+      await Promise.all([denied.close(), overridden.close()]);
     }
   });
 

@@ -6,9 +6,10 @@ import type { WakeKind } from "../wake-queue.js";
 import type { RuntimeDelivery } from "./runtime-delivery.js";
 import { errorMessageOf } from "./runtime-errors.js";
 import type { RuntimeMembers } from "./runtime-members.js";
+import type { RuntimeRecovery } from "./runtime-recovery.js";
 import { countToolCalls, reviewReply } from "./runtime-messages.js";
 import type { RuntimeRuns } from "./runtime-runs.js";
-import { collectTaskRefs, MAX_SUMMARY_LENGTH, nowIso } from "./runtime-state.js";
+import { collectTaskRefs, MAX_SUMMARY_LENGTH, MEMBER_ID_PREFIX, nowIso } from "./runtime-state.js";
 import type { MemberRecord } from "./runtime-state.js";
 import { budgetExceededByTurns, budgetExceededByUsage } from "./runtime-usage.js";
 
@@ -18,6 +19,7 @@ interface RuntimeReviewDeps {
   readonly delivery: Pick<RuntimeDelivery, "deliverMessage">;
   readonly members: Pick<RuntimeMembers, "spawnReviewer" | "terminateMember" | "isTerminating">;
   readonly runs: Pick<RuntimeRuns, "captureRunEpoch">;
+  readonly recovery: Pick<RuntimeRecovery, "acquireRecoveryLock" | "executionSnapshots">;
   queueWake(
     record: Pick<MemberRecord, "state" | "memberId" | "redact"> & { killed?: boolean },
     kind: WakeKind, text: string,
@@ -222,7 +224,17 @@ export class RuntimeReview {
     completedRevision: number,
   ): Promise<"not_required" | "deferred"> {
     let reviewRevision: number | undefined;
+    let release: (() => Promise<void>) | null = null;
     try {
+      const submitted = await worker.board.getTask({ taskId });
+      if (submitted.status !== "completed" || submitted.revision !== completedRevision || submitted.owner !== worker.memberId) {
+        return "deferred";
+      }
+      if (!submitted.review_model || (submitted.max_review_rounds ?? worker.policy.maxReviewRounds) <= 0) return "not_required";
+      // Serialize startup with recovery/redispatch. A missing local member is
+      // not enough to establish that another process did not take this round.
+      release = await this.deps.recovery.acquireRecoveryLock(worker.state, true);
+      if (release === null) return "deferred";
       const task = await worker.board.getTask({ taskId });
       if (task.status !== "completed" || task.revision !== completedRevision || task.owner !== worker.memberId) {
         return "deferred";
@@ -240,6 +252,13 @@ export class RuntimeReview {
           `Review of ${taskId}@${completedRevision} is pending after ${currentRounds} rounds. Lead must inspect and use action=reopen to start a new cycle.`);
         return "deferred";
       }
+      const name = reviewerName(taskId, currentRounds + 1, task.revision);
+      const memberId = MEMBER_ID_PREFIX + name;
+      const evidence = await this.deps.recovery.executionSnapshots(worker.state);
+      if (evidence.degraded || worker.state.members.has(memberId)
+        || [...evidence.snapshots.values()].some((snapshot) => snapshot.review_task_id === taskId
+          && (snapshot.review_task_revision === task.revision
+            || (snapshot.review_task_revision === undefined && snapshot.member_id === memberId)))) return "deferred";
 
       // The journal CAS reserves this completion, not the task id. A manual reopen
       // can start a new review even while the old reviewer is still streaming.
@@ -271,12 +290,18 @@ export class RuntimeReview {
       });
     } catch (error) {
       if (error instanceof TeamError && error.code === "TEAM_TASK_STALE_REVISION") return "deferred";
-      const reason = `Review of ${taskId}@${completedRevision} could not start; Lead must check the submission and reopen it.`;
-      if (reviewRevision !== undefined) {
+      // A duplicate member or a failed liveness publication is ambiguous;
+      // leave the submission unknown instead of granting a manual fallback.
+      const uncertain = error instanceof TeamError && (error.code === "TEAM_EXTERNAL_MEMBER_EXISTS"
+        || (error.code === "TEAM_CONFLICT" && error.details.reason === "execution-evidence-unavailable"));
+      const reason = `Review of ${taskId}@${completedRevision} could not start. Lead must inspect the submission and reviewer evidence. `
+        + "Wait and refresh if the board has not confirmed that manual review is available.";
+      if (reviewRevision !== undefined && !uncertain) {
         try {
           const held = await worker.board.recordReviewOutcome({
             taskId, expectedRevision: reviewRevision, reviewStatus: "changes_requested",
             reviewVerdict: "invalid", reviewOutput: reason, blockReason: TASK_STATUS_REASONS.reviewFailed,
+            manualReviewRequired: true,
           });
           if (!held) return "deferred";
         } catch (writeError) {
@@ -285,6 +310,8 @@ export class RuntimeReview {
         }
       }
       await this.deps.queueWake(worker, "error", `${reason} ${errorMessageOf(error)}`);
+    } finally {
+      await release?.();
     }
     return "deferred";
   }
@@ -349,6 +376,7 @@ export class RuntimeReview {
             reviewRounds: nextRound,
             reviewOutput: parsed.text,
             blockReason: TASK_STATUS_REASONS.reviewInterrupted,
+            manualReviewRequired: true,
             model: reviewerModel,
           });
           if (held === null) return;
@@ -422,6 +450,7 @@ export class RuntimeReview {
         reviewRounds: currentRounds + 1,
         reviewOutput: invalid ? reason : parsed.text,
         blockReason: invalid ? TASK_STATUS_REASONS.reviewInvalidVerdict : TASK_STATUS_REASONS.reviewMaxRoundsExceeded,
+        manualReviewRequired: true,
         model: reviewerModel,
       });
       // The persisted task owns this alert even after its reviewer was killed.
