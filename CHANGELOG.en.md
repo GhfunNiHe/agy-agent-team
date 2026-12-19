@@ -4,6 +4,14 @@
 
 This file records notable changes to Agent Team, in the style of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## 1.0.2
+
+These are the changes in 1.0.2. See [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) for the release date and official status.
+
+### Fixed
+
+- **Git argument guard for read-only members (P1-1)**: Check options according to whether they appear before or after the Git subcommand, restoring read-only queries such as `git status -u`, `git diff -C`, and `git grep -c`. The guard rejects global options that override the directory or configuration, restricted subcommand options such as `--output` and `--ext-diff`, and branch mutations.
+
 ## 1.0.1
 
 These are the changes in 1.0.1. See [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) for the release date and official status.

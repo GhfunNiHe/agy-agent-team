@@ -10,7 +10,7 @@
 <sub>Split an API retry change between implementation and regression tests, then update the docs once verification passes.</sub></p>
 
 <p>
-  <a href="https://github.com/rein1t/agy-agent-team/releases"><img src="https://img.shields.io/badge/version-v1.0.1-f59e0b?style=flat-square" alt="Version v1.0.1" /></a>
+  <a href="https://github.com/rein1t/agy-agent-team/releases"><img src="https://img.shields.io/badge/version-v1.0.2-f59e0b?style=flat-square" alt="Version v1.0.2" /></a>
   <a href="https://antigravity.google/"><img src="https://img.shields.io/badge/Antigravity-Plugin%20%2B%20MCP%20App-4285f4?style=flat-square" alt="Antigravity Plugin + MCP App" /></a>
   <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/Node.js-%3E%3D22.19.0-339933?style=flat-square&amp;logo=nodedotjs&amp;logoColor=white" alt="Node.js >= 22.19.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-3da639?style=flat-square" alt="MIT License" /></a>
@@ -20,9 +20,9 @@
 
 </div>
 
-Version `1.0.1`. The Lead proposes a plan; the system creates tasks after approval. The shared, persistent board tracks dependencies, task revisions, and write scopes. Downstream work starts only after verification and any required independent review pass. Native members need no extra API key. External models require explicit authorization for each project. For the release status and final assets of 1.0.1, see the `v1.0.1` entry on [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases).
+Version `1.0.2`. The Lead proposes a plan; the system creates tasks after approval. The shared, persistent board tracks dependencies, task revisions, and write scopes. Downstream work starts only after verification and any required independent review pass. Native members need no extra API key. External models require explicit authorization for each project. For the release status and final assets of 1.0.2, see the `v1.0.2` entry on [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases).
 
-> **Quickest start**: Once `v1.0.1` is published, download `agent-team-v1.0.1.zip` from its entry on [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) (preferred for manual installation; not Source code) → extract it into a directory that directly contains `plugin.json` and `dist/` → run `agy plugin validate . --strict` and `agy plugin install .` in that directory → restart MCP and start a new conversation. See [Installation](#installation), then copy the [example prompt](#collaboration-example) to run your first collaboration.
+> **Quickest start**: Once `v1.0.2` is published, download `agent-team-v1.0.2.zip` from its entry on [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) (preferred for manual installation; not Source code) → extract it into a directory that directly contains `plugin.json` and `dist/` → run `agy plugin validate . --strict` and `agy plugin install .` in that directory → restart MCP and start a new conversation. See [Installation](#installation), then copy the [example prompt](#collaboration-example) to run your first collaboration.
 
 <p align="center">
   <img src="assets/screenshots/board.png" alt="Dark collaboration board with team topology and task columns" width="100%" />
@@ -36,8 +36,8 @@ Prerequisites: Google Antigravity with a working `agy` CLI and **Node.js ≥ 22.
 
 ### Prebuilt ZIP (preferred for manual installs)
 
-1. Once `v1.0.1` is published, download `agent-team-v1.0.1.zip` from its **Assets** on [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases); **do not choose GitHub's auto-generated `Source code (zip)` or `Source code (tar.gz)`** (they are unbuilt source snapshots and omit `dist/`). The four 1.0.1 assets are fixed as `agent-team-v1.0.1.zip`, `agent-team-v1.0.1.zip.sha256`, `agent-team.tar.gz`, and `agent-team.tar.gz.sha256`.
-2. Recommended checksum check: compare `Get-FileHash .\agent-team-v1.0.1.zip -Algorithm SHA256` (or `sha256sum -c agent-team-v1.0.1.zip.sha256`) with the value in `agent-team-v1.0.1.zip.sha256` in the same folder; use `agent-team.tar.gz.sha256` for the tar.gz. Each sidecar matches only its own archive.
+1. Once `v1.0.2` is published, download `agent-team-v1.0.2.zip` from its **Assets** on [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases); **do not choose GitHub's auto-generated `Source code (zip)` or `Source code (tar.gz)`** (they are unbuilt source snapshots and omit `dist/`). The four 1.0.2 assets are fixed as `agent-team-v1.0.2.zip`, `agent-team-v1.0.2.zip.sha256`, `agent-team.tar.gz`, and `agent-team.tar.gz.sha256`.
+2. Recommended checksum check: compare `Get-FileHash .\agent-team-v1.0.2.zip -Algorithm SHA256` (or `sha256sum -c agent-team-v1.0.2.zip.sha256`) with the value in `agent-team-v1.0.2.zip.sha256` in the same folder; use `agent-team.tar.gz.sha256` for the tar.gz. Each sidecar matches only its own archive.
 3. Extract the archive into a dedicated directory and confirm that it **directly contains** `plugin.json`, `mcp_config.json`, and `dist/`. If extraction creates an extra wrapper folder, move into the inner directory first.
 4. Run the following in that directory:
 
@@ -50,7 +50,7 @@ Prerequisites: Google Antigravity with a working `agy` CLI and **Node.js ≥ 22.
 5. In Antigravity, go to **Customizations → Installed → Agent Team → MCP**, restart the service, and **start a new conversation**. Open the board from **Plugins → Agent Team** in the left sidebar or from the right-side **Aux Pane**, or have the Lead call `team_ui_open` with `workspace_root` and `board_id`. Manual open only restores already discovered boards, so kick off one collaboration first.
 6. **Updating**: download the newer ZIP, extract and reinstall it, then restart MCP and start a new conversation.
 
-`agent-team.tar.gz` and `agent-team-v1.0.1.zip` are two archives of the **same payload**: after extraction they contain the same file set and identical per-file bytes. The tar.gz is for marketplaces that require a `.tar.gz` asset (ZIP remains the preferred manual install); extract it with `tar -xzf agent-team.tar.gz` and follow the same steps. It is **not** GitHub's auto-generated `Source code (tar.gz)` snapshot. At build time both archives are extracted and content-checked independently, and each gets its own standalone MCP handshake; all four files are written only after both pass, any validation or handshake failure produces no files, and existing output files are never overwritten.
+`agent-team.tar.gz` and `agent-team-v1.0.2.zip` are two archives of the **same payload**: after extraction they contain the same file set and identical per-file bytes. The tar.gz is for marketplaces that require a `.tar.gz` asset (ZIP remains the preferred manual install); extract it with `tar -xzf agent-team.tar.gz` and follow the same steps. It is **not** GitHub's auto-generated `Source code (tar.gz)` snapshot. At build time both archives are extracted and content-checked independently, and each gets its own standalone MCP handshake; all four files are written only after both pass, any validation or handshake failure produces no files, and existing output files are never overwritten.
 
 > [!NOTE]
 > Both the prebuilt ZIP and tar.gz include the complete `dist/`. **Do not** run `npm ci`, `npm run build`, or `npm test` in the extracted directory: it has no `mcp-server/src`, tests, `node_modules`, or build dependencies, and is not a source checkout. Do not replace `dist/ui/task-board.html` on its own.
@@ -183,7 +183,7 @@ For day-to-day use, the example and settings above are enough. Expand below when
 | Symptom | What to do first |
 | --- | --- |
 | Tools or pages unchanged after an update | Restart MCP and start a new conversation. Only four task tools stay loaded at all times: `team_task_create`, `team_task_get`, `team_task_list`, `team_task_update`; the rest load on demand. |
-| Right-side Aux Pane missing | Official CLI 1.5.32 ignores the old top-level Sidecar `entrypoint`; 1.0.0 declares the entry under `ui_config.views` in `sidecars/team-wake/sidecar.json`. Confirm you are using the 1.0.1 package, then restart MCP and start a new conversation. |
+| Right-side Aux Pane missing | Official CLI 1.5.32 ignores the old top-level Sidecar `entrypoint`; 1.0.0 declares the entry under `ui_config.views` in `sidecars/team-wake/sidecar.json`. Confirm you are using the 1.0.2 package, then restart MCP and start a new conversation. |
 | Member paused or interrupted | Check `prompt_usage`, `usage`, and `budget.exhausted` via `team_external_status`; adding turns cannot clear token, cost, verification, or review blocks; add `continue_tokens` / `continue_cost_usd` only with authorization. |
 | Automatic compaction failed | `compaction_failed` is not turn exhaustion; retry with `retry_compaction: true` + `continue_turns` as described above. |
 | Automatic wakeup unavailable | End your turn to wait for wakeup only when the consumer is healthy, the Lead is bound, and alerts/gaps are handled with only waiting left; otherwise call `team_external_wait` and do not poll. |
@@ -224,7 +224,7 @@ These scripts do not replace real host loading, real model calls, or long-durati
 
 </details>
 
-For contribution guidelines, branches and worktrees, CI, packaging, and release workflows, see `CONTRIBUTING.md` in the source repository; the 1.0.1 release notes are in `RELEASE-NOTES-v1.0.1.md` and the historical 1.0.0 release notes are in `RELEASE-NOTES-v1.0.0.md` there (these files are not distributed in the prebuilt ZIP or tar.gz); formal releases require separate authorization.
+For contribution guidelines, branches and worktrees, CI, packaging, and release workflows, see `CONTRIBUTING.md` in the source repository; the 1.0.2 release notes are in `RELEASE-NOTES-v1.0.2.md`, with previous notes in `RELEASE-NOTES-v1.0.1.md` and `RELEASE-NOTES-v1.0.0.md` (these files are not distributed in the prebuilt ZIP or tar.gz); formal releases require separate authorization.
 
 ## Documentation and license
 

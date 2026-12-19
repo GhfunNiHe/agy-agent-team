@@ -4,6 +4,14 @@
 
 本文件记录 Agent Team 的重要变化，风格参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## 1.0.2
+
+以下为 1.0.2 的变更。发布日期与正式状态以 [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) 为准。
+
+### 修复
+
+- **只读成员的 Git 参数守卫（P1-1）**：按参数出现在 Git 子命令前还是后分别判断，恢复 `git status -u`、`git diff -C` 和 `git grep -c` 等只读查询。子命令前的目录与配置覆盖等全局选项，以及子命令后的 `--output`、`--ext-diff` 等受限选项和分支写操作，仍会被拒绝。
+
 ## 1.0.1
 
 以下为 1.0.1 的变更。发布日期与正式状态以 [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) 为准。
