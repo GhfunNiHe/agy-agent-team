@@ -7,11 +7,68 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { requestHttpViaConfiguredProxy, requestViaConfiguredProxy } from "../src/external/proxy-transport.js";
 import { fetchPublicPage, validatePublicTarget, type PublicFetchDependencies } from "../src/external/public-fetch.js";
-import { checkReadOnlyToolCall } from "../src/external/tool-guards.js";
+import { checkDangerousCommand, checkReadOnlyToolCall } from "../src/external/tool-guards.js";
 
 vi.mock(import("../src/external/proxy-transport.js"), async (original) => ({
   ...await original(), requestViaConfiguredProxy: vi.fn(), requestHttpViaConfiguredProxy: vi.fn(),
 }));
+
+describe("read-only git option boundaries", () => {
+  const check = (args: string[]) => checkReadOnlyToolCall("run_command", { program: "git", args });
+  const commands = (cases: string[][]) => cases.map((args) => ({ args, command: `git ${args.join(" ")}` }));
+
+  it.each(commands([
+    ["status", "-u"],
+    ["diff", "-u"],
+    ["diff", "-M", "-C"],
+    ["show", "-C", "HEAD"],
+    ["log", "-m", "-5"],
+    ["ls-files", "-m", "-d"],
+    ["grep", "-c", "foo"],
+    ["--no-pager", "diff", "-C50%"],
+    ["diff", "--", "--output"],
+  ]))("allows $command", ({ args }) => {
+    expect(check(args).blocked).toBe(false);
+  });
+
+  it.each(commands([
+    ["-C", "/tmp", "status"],
+    ["-C/tmp", "status"],
+    ["-c", "core.pager=sh", "log"],
+    ["-ccore.pager=sh", "log"],
+    ["--config-env=core.pager=GIT_PAGER", "log"],
+    ["--exec-path=/tmp", "status"],
+    ["--git-dir", "/tmp/.git", "status"],
+    ["--work-tree=/tmp", "status"],
+    ["--namespace=fixture", "show"],
+    ["--bare", "status"],
+    ["--paginate", "log"],
+    ["--pager", "log"],
+  ]))("blocks the global option in $command", ({ args }) => {
+    expect(check(args)).toMatchObject({ blocked: true, reason: expect.stringContaining(`refuses the git option "${args[0]}"`) });
+  });
+
+  it.each(["--output=/tmp/x", "--ext-diff", "--textconv", "--upload-pack=fixture"])(
+    "blocks post-subcommand option %s", (option) => {
+      expect(check(["diff", option])).toMatchObject({ blocked: true, reason: expect.stringContaining(`refuses the git option "${option}"`) });
+    });
+
+  it.each(commands([
+    ["branch", "-D", "main"],
+    ["branch", "-u", "origin/main"],
+    ["--no-pager", "branch", "-D", "main"],
+  ]))("blocks branch mutation in $command", ({ args }) => {
+    expect(check(args)).toMatchObject({ blocked: true, reason: expect.stringContaining("may only list branches") });
+  });
+});
+
+it.each([
+  { args: ["-C", "/tmp", "reset", "--hard"], reason: "git reset --hard" },
+  { args: ["-ccolor.ui=never", "push", "--force"], reason: "git push --force" },
+  { args: ["--git-dir", "/tmp/.git", "clean", "-fd"], reason: "git clean -f" },
+])("keeps the danger guard for $reason after a global option", ({ args, reason }) => {
+  expect(checkDangerousCommand("git", args)).toMatchObject({ blocked: true, reason: expect.stringContaining(reason) });
+});
 
 describe("read-only git branch", () => {
   const blocked = (...args: string[]) => checkReadOnlyToolCall("run_command", { program: "git", args: ["branch", ...args] }).blocked;

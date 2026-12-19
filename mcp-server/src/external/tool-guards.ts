@@ -182,6 +182,7 @@ const BRANCH_LIST_VALUE = /^--(?:abbrev|color|column|contains|no-contains|merged
 const GIT_VALUE_FLAGS: ReadonlySet<string> = new Set<string>([
   "-C",
   "-c",
+  "--config-env",
   "--git-dir",
   "--work-tree",
   "--namespace",
@@ -342,8 +343,8 @@ function gitMutationReason(subcommand: string, args: readonly string[]): string 
   return undefined;
 }
 
-/** The first non-option token after `git`, or undefined when there is none. */
-function gitSubcommand(args: readonly string[]): string | undefined {
+/** The first non-option token after `git` and its index in the argument list. */
+function gitSubcommand(args: readonly string[]): { subcommand: string; subcommandIndex: number } | undefined {
   let index = 0;
   while (index < args.length) {
     const entry = args[index];
@@ -360,7 +361,7 @@ function gitSubcommand(args: readonly string[]): string | undefined {
       index += 1;
       continue;
     }
-    return entry.toLowerCase();
+    return { subcommand: entry.toLowerCase(), subcommandIndex: index };
   }
   return undefined;
 }
@@ -518,9 +519,9 @@ export function checkDangerousCommand(program: string, args: readonly string[]):
     if (windowsDelete !== undefined) return windowsDelete;
   }
   if (bare === "git") {
-    const subcommand = gitSubcommand(argv);
-    if (subcommand !== undefined) {
-      const reason = gitMutationReason(subcommand, argv);
+    const git = gitSubcommand(argv);
+    if (git !== undefined) {
+      const reason = gitMutationReason(git.subcommand, argv);
       if (reason !== undefined) {
         return blocked("Blocked by the runtime safety guard: " + reason + ".");
       }
@@ -582,20 +583,22 @@ export function checkDangerousCommand(program: string, args: readonly string[]):
 /* Read-only role lock                                                        */
 /* -------------------------------------------------------------------------- */
 
-const GIT_READ_ONLY_FORBIDDEN_FLAGS = new Set([
-  "-c",
+const GIT_READ_ONLY_FORBIDDEN_GLOBAL_FLAGS = new Set([
   "--config-env",
   "--exec-path",
   "--git-dir",
   "--work-tree",
   "--namespace",
+  "--paginate",
+  "--pager",
+  "--bare",
+]);
+
+const GIT_READ_ONLY_FORBIDDEN_SUBCOMMAND_FLAGS = new Set([
   "--upload-pack",
   "--ext-diff",
   "--textconv",
   "--output",
-  "--paginate",
-  "--pager",
-  "--bare",
 ]);
 
 const RG_READ_ONLY_FORBIDDEN_FLAGS = new Set([
@@ -604,15 +607,17 @@ const RG_READ_ONLY_FORBIDDEN_FLAGS = new Set([
   "--hostname-bin",
 ]);
 
-function hasForbiddenOption(args: readonly string[], forbidden: ReadonlySet<string>): string | undefined {
+function hasForbiddenOption(
+  args: readonly string[],
+  forbidden: ReadonlySet<string>,
+  forbiddenShortPrefixes: readonly string[] = [],
+): string | undefined {
   for (const entry of args) {
     if (entry === "--") break;
     const lower = entry.toLowerCase();
     const eqIndex = lower.indexOf("=");
     const flag = eqIndex >= 0 ? lower.slice(0, eqIndex) : lower;
-    if (forbidden.has(flag)) return entry;
-    // Also catch git attached short -c<key>=<val> form.
-    if (forbidden.has("-c") && entry.length > 2 && entry.startsWith("-c") && !entry.startsWith("--")) {
+    if (forbidden.has(flag) || forbiddenShortPrefixes.some((prefix) => entry.startsWith(prefix))) {
       return entry;
     }
   }
@@ -632,25 +637,30 @@ function readOnlyRunCommand(program: string, args: readonly string[]): GuardDeci
 
   if (bare.length === 0) return denied("must name an allowed program");
   if (bare === "git") {
-    const forbiddenFlag = hasForbiddenOption(args, GIT_READ_ONLY_FORBIDDEN_FLAGS);
+    const git = gitSubcommand(args);
+    // Before the subcommand, -c changes configuration and -C changes directory.
+    // Match both case-sensitive spellings, with separate or attached values.
+    const forbiddenGlobalFlag = hasForbiddenOption(
+      args.slice(0, git?.subcommandIndex), GIT_READ_ONLY_FORBIDDEN_GLOBAL_FLAGS, ["-c", "-C"],
+    );
+    if (forbiddenGlobalFlag !== undefined) {
+      return denied("refuses the git option \"" + forbiddenGlobalFlag + "\"");
+    }
+    if (git === undefined) return denied("needs a read-only git subcommand");
+    const { subcommand, subcommandIndex } = git;
+    if (!READ_ONLY_GIT_SUBCOMMANDS.has(subcommand)) {
+      return denied("refuses the mutating git subcommand \"" + subcommand + "\"");
+    }
+    const options = args.slice(subcommandIndex + 1);
+    const forbiddenFlag = hasForbiddenOption(options, GIT_READ_ONLY_FORBIDDEN_SUBCOMMAND_FLAGS);
     if (forbiddenFlag !== undefined) {
       return denied("refuses the git option \"" + forbiddenFlag + "\"");
     }
-    const subcommand = gitSubcommand(args);
-    if (subcommand === undefined || !READ_ONLY_GIT_SUBCOMMANDS.has(subcommand)) {
-      return denied(
-        subcommand === undefined ? "needs a read-only git subcommand" : "refuses the mutating git subcommand \"" + subcommand + "\"",
-      );
-    }
     if (subcommand === "branch") {
-      const options = args.slice(args.findIndex((arg) => arg.toLowerCase() === "branch") + 1);
       if (hasForbiddenOption(options, GIT_BRANCH_MUTATING_FLAGS) !== undefined ||
           options.some((arg) => !/^-[alrqvi]+$/u.test(arg) && !BRANCH_LIST_OPTIONS.has(arg) && !BRANCH_LIST_VALUE.test(arg))) {
         return denied("may only list branches");
       }
-    } else {
-      const flag = args.find((entry) => GIT_BRANCH_MUTATING_FLAGS.has(entry));
-      if (flag !== undefined) return denied(`refuses the mutating flag "${flag}"`);
     }
     return ALLOW;
   }
