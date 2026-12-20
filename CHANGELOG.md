@@ -4,6 +4,35 @@
 
 This file records notable changes to Agent Team, in the style of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## 1.1.0
+
+These are the changes in 1.1.0. See [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) for the release date and official status.
+
+### Added
+
+- **English and Simplified Chinese UI**: Added the zero-dependency `mcp-server/ui/i18n/` module with 1,546 bilingual message keys, six validation gates in `scripts/verify-i18n.mjs`, and additive structured backend `*_i18n` fields that preserve existing responses. The global `~/.gemini/config/agent-team/ui-preferences.json` persists the language preference across the MCP App and Sidecar. Auto resolves URL `?lang=` → `hostContext.locale` → browser language preferences → `zh-CN`.
+- **Third-party notices and acknowledgements**: Added `THIRD_PARTY_NOTICES.md` to the source repository and both prebuilt archives (ZIP and TAR.GZ). An esbuild metafile audit of five entry points identified 45 non-dev runtime packages contributing to `dist/`, including two bundled versions of `retry`; the notices also cover the browser-bundled `@modelcontextprotocol/ext-apps` and built-in LobeHub Icons artwork. Both READMEs now end with acknowledgements and a statement that this independent community plugin is not affiliated with, sponsored by, or endorsed by Google or Google Antigravity.
+- **Six localized screenshots**: Replaced the README screenshots with three per language in `assets/screenshots/en/` and `assets/screenshots/zh-CN/`, based on a sanitized offline reconstruction of the `panel-wake-fixes` demo.
+
+### Changed
+
+- **Bilingual documentation layout**: The default English `README.md`, `CHANGELOG.md`, `AVATAR-PACK-SPEC.md`, and `CONTRIBUTING.md` are at the repository root; their Simplified Chinese counterparts are in `i18n/zh-CN/`. The `plugin.json` `suggestedPrompts` now match the English entry point. Both READMEs have shorter navigation and introductions, fold away packaging details and low-level approval and credential policies, and update interaction guidance and self-check commands.
+- **Project license**: Original code and documentation moved from MIT to the source-available MIT + NO CLAUDE License (`MITNC-1.0`, `LicenseRef-MITNC-1.0`). The root `package.json` declares `"license": "SEE LICENSE IN LICENSE"`. Bundled third-party dependencies and built-in LobeHub Icons retain their original open-source licenses (see `THIRD_PARTY_NOTICES.md` and the artwork’s `NOTICE.txt`).
+- **Release metadata and packaging**: Synchronized version declarations to `1.1.0`. The package allowlist and both Python test suites cover the six localized screenshots and `THIRD_PARTY_NOTICES.md`, with sentinel checks that keep old screenshots out of the archives.
+
+### Fixed
+
+- **Parallel projects**: The hook updates `active-workspace.json` only if the target workspace contains `.agent-team`. The UI protects boards with running members and boards explicitly opened or manually selected, so in-flight `selectBoard` or `recoverBoard` responses from another project no longer overwrite the current board list.
+- **Lead rebinding and `team-wake` diagnostics**: The same Lead session can rebind to a different board under lock with atomic binding-index updates; the old binding is also cleaned up under lock. Role changes remain forbidden, and the hook rechecks the binding under the activity lock. With `team-wake` enabled on a persistent board but no Lead bound, `spawn`, `message`, and `wait` now consistently report `sidecar_wake_active: false` and `wake_inactive_reason: "lead_not_bound"`.
+- **Stable and persistent alert dismissals**: Node signatures no longer include changing timestamps. `dismissedAttentionKeys` persists in `localStorage` with a 200-entry FIFO cap and prunes resolved alerts on the same board. Historical `blocked` external nodes that are no longer actionable and have no unfinished tasks can be silenced only under the same strict evidence rules.
+- **Member detail header**: Removed the duplicate 96px avatar and moved member metadata and round counts into `#member-head`. `#member-mini` keeps the original-art/pixel-art toggle and stays in sync across all three states and language changes.
+- **Duplicate Sidecar Web UI entry**: `sidecars/team-wake/sidecar.json` now uses headless mode (`has_web_ui: false`), retaining headless wake functionality and `web-ui.mjs`.
+- **Board menu and narrow English layout**: `renderBoardMenu()` refreshes the open menu in place, retaining its scroll position and focus when archiving, cleaning up, or switching visibility. Footer buttons wrap correctly at narrow widths in English.
+- **Diff navigation**: `.diff-file-nav` groups files by parent directory in collapsible `<details>` lists and offers a path filter at eight or more files. Untracked (`??`) files do not get fabricated `+0 −0` counts when data is unavailable; counts update as diffs load on demand. The expanded drawer no longer repeats its title.
+- **Diff file opening and clipboard fallback**: The UI checks host support for `app.openLink`; otherwise it copies the absolute path and shows a localized toast, retaining the `[redacted]` guard. The UI now shares one `copyText` clipboard fallback.
+
+**Verification boundary:** SEC-002A isolation testing in the real Antigravity host was not rerun for this release. This release makes no new verification claim about SEC-002A.
+
 ## 1.0.2
 
 These are the changes in 1.0.2. See [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) for the release date and official status.

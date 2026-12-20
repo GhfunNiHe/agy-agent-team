@@ -4,6 +4,35 @@
 
 本文件记录 Agent Team 的重要变化，风格参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## 1.1.0
+
+以下为 1.1.0 的变更。发布日期与正式状态以 [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) 为准。
+
+### 新增
+
+- **简体中文与英文界面**：新增零依赖的 `mcp-server/ui/i18n/` 模块，包含 1,546 个双语文案键；`scripts/verify-i18n.mjs` 提供六项校验门禁；后端新增结构化 `*_i18n` 字段，保留现有响应。全局 `~/.gemini/config/agent-team/ui-preferences.json` 持久化语言偏好，在 MCP App 与 Sidecar 间同步。自动模式按 URL `?lang=` → `hostContext.locale` → 浏览器语言偏好 → `zh-CN` 解析。
+- **第三方声明与致谢**：源码仓库及 ZIP、TAR.GZ 两种预构建包均包含 `THIRD_PARTY_NOTICES.md`。通过五个入口的 esbuild metafile 实扫，确认 45 个非开发运行时依赖打包进 `dist/`，其中 `retry` 有两个版本；声明还涵盖浏览器包内的 `@modelcontextprotocol/ext-apps` 和内置 LobeHub Icons 素材。两份 README 末尾均新增致谢，并注明这是独立社区插件，与 Google 或 Google Antigravity 无隶属关系，也未获其赞助或背书。
+- **六张本地化截图**：基于 `panel-wake-fixes` 演示的脱敏离线重构，替换两份 README 的截图，每种语言三张，分别存放在 `assets/screenshots/en/` 与 `assets/screenshots/zh-CN/`。
+
+### 改进
+
+- **双语文档结构**：默认英文版 `README.md`、`CHANGELOG.md`、`AVATAR-PACK-SPEC.md` 和 `CONTRIBUTING.md` 统一放在根目录，简体中文版统一放在 `i18n/zh-CN/`。`plugin.json` 的 `suggestedPrompts` 与英文入口统一。两份 README 均精简导航与导语，将打包细节及底层审批与凭证策略移入折叠区，并更新交互指引与自检命令。
+- **项目许可证**：原创代码与文档从 MIT 改用源码可用的 MIT + NO CLAUDE License（`MITNC-1.0`、`LicenseRef-MITNC-1.0`）。根目录 `package.json` 声明 `"license": "SEE LICENSE IN LICENSE"`。打包的第三方依赖与内置 LobeHub Icons 素材保留各自原有的开源许可证（见 `THIRD_PARTY_NOTICES.md` 与素材的 `NOTICE.txt`）。
+- **发行元数据与打包**：版本声明统一为 `1.1.0`。打包白名单与两套 Python 测试均覆盖六张本地化截图和 `THIRD_PARTY_NOTICES.md`，并用排除哨兵检查确保旧截图不会进入归档。
+
+### 修复
+
+- **多项目并行防抢占**：仅当目标工作区存在 `.agent-team` 时，Hook 才更新 `active-workspace.json`。前端保护有运行中成员、显式打开或手动切换的看板，防止另一项目在途的 `selectBoard` 或 `recoverBoard` 响应覆写当前看板列表。
+- **Lead 重绑与 `team-wake` 诊断**：同一 Lead 会话可在锁内重绑至另一看板并原子更新绑定索引，旧绑定也在锁内清理。禁止跨角色互转，Hook 在活动锁内复验绑定。持久看板启用 `team-wake` 但未绑定 Lead 时，`spawn`、`message`、`wait` 统一返回 `sidecar_wake_active: false` 与 `wake_inactive_reason: "lead_not_bound"`。
+- **告警关闭状态稳定且可持久化**：节点签名去除动态时间戳。`dismissedAttentionKeys` 持久化至 `localStorage`，按 FIFO 保留最多 200 条，并清理同一看板上已解除的告警。已不可操作且无未完成任务的历史 `blocked` 外部节点，仅在满足同等严格的证据要求时才静音。
+- **成员详情顶栏**：移除正文中重复的 96px 头像，将成员元信息与轮次统计移入 `#member-head`。`#member-mini` 保留原画与像素画切换，并在三种状态及语言切换时保持同步。
+- **重复的 Sidecar Web UI 入口**：`sidecars/team-wake/sidecar.json` 改为无头模式（`has_web_ui: false`），保留无头唤醒功能及 `web-ui.mjs`。
+- **看板下拉菜单与英文窄屏布局**：归档、清理或切换显示时，`renderBoardMenu()` 原地刷新菜单，保留打开状态、滚动位置和焦点。英文窄屏下，底部按钮可正确换行。
+- **Diff 导航**：`.diff-file-nav` 按父目录将文件归入可折叠的 `<details>` 清单，达到八个文件时提供路径筛选。未跟踪（`??`）文件缺少数据时不显示伪造的 `+0 −0`；Diff 按需加载时更新计数。展开的抽屉不再重复显示标题。
+- **Diff 文件打开与剪贴板回退**：界面检查宿主是否支持 `app.openLink`；不支持时复制绝对路径并显示本地化 Toast，保留 `[redacted]` 守卫。全站统一使用 `copyText` 剪贴板回退实现。
+
+**验证边界：** 本版未重新执行真实 Antigravity 宿主中的 SEC-002A 隔离测试，不对此作出新的验证声明。
+
 ## 1.0.2
 
 以下为 1.0.2 的变更。发布日期与正式状态以 [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) 为准。
