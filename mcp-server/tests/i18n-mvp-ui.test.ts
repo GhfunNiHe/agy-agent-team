@@ -193,6 +193,24 @@ describe("Phase 1 task board language", () => {
     expect(resolveInitialLocale({ browserLanguages: ["fr"] })).toBe("zh-CN");
   });
 
+  it("keeps board-menu footer actions separated and allows English labels to wrap in a tight pane", () => {
+    const css = readFileSync(uiPath("styles.css"), "utf8").replace(/\/\*[\s\S]*?\*\//gu, "");
+    const footer = css.match(/^\s*\.board-menu-footer\s*\{([^}]*)\}/mu)?.[1] ?? "";
+    expect(footer).toMatch(/(?:^|;)\s*display:\s*flex\s*;/u);
+    expect(footer).toMatch(/(?:^|;)\s*flex-wrap:\s*wrap\s*;/u);
+    expect(footer).toMatch(/(?:^|;)\s*gap:\s*6px\s*;/u);
+    expect(footer).toMatch(/(?:^|;)\s*border-top:\s*1px solid var\(--line-soft\)\s*;/u);
+
+    // Match the exact selector: its three classes outrank Liquid Glass's (0,2,0).
+    const buttons = css.match(/^\s*\.board-menu\s+\.board-menu-footer\s+\.btn\s*\{([^}]*)\}/mu)?.[1] ?? "";
+    expect(buttons).toMatch(/(?:^|;)\s*flex:\s*1 1 auto\s*;/u);
+    expect(buttons).toMatch(/(?:^|;)\s*min-width:\s*0\s*;/u);
+
+    const tightButtons = css.match(/^\s*html\[lang="en"\]\s+\.app\[data-width="tight"\]\s+\.board-menu\s+\.board-menu-footer\s+\.btn\s*\{([^}]*)\}/mu)?.[1] ?? "";
+    expect(tightButtons).toMatch(/(?:^|;)\s*white-space:\s*normal\s*;/u);
+    expect(tightButtons).toMatch(/(?:^|;)\s*overflow-wrap:\s*anywhere\s*;/u);
+  });
+
   it("applies an MCP preference and following-host locale without changing the focused draft or its selection", async () => {
     const f = coordinator("mcp");
     const calibration = f.api.calibrateLocale();
