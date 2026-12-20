@@ -5,6 +5,7 @@ import { Script } from "node:vm";
 import { crc32 } from "node:zlib";
 import { build } from "esbuild";
 import { beforeAll, describe, expect, it, vi } from "vitest";
+import { ZH_CN } from "../ui/i18n/locales/zh-CN.js";
 
 // E4 P3-4 / P3-6 / P3-8(3): real browser UI modules in the tiny fake DOM used by
 // e2-panel-isolation and e3-ui-settings. These tests exercise the observed DOM
@@ -510,10 +511,16 @@ describe("E4 P3-4 ZIP import activation contract and drawer file URIs", () => {
     expect(paragraph).toContain("without a second confirmation");
 
     const uiSource = readFileSync(resolve(import.meta.dirname, "../ui/avatar-settings.ts"), "utf8");
-    expect(uiSource).toContain("导入后立即在全局启用");
+    const destinationKey = "avatarSettings.updateBusy.zipDestinationTextContent";
+    expect(uiSource).toContain(`t('${destinationKey}')`);
+    expect(ZH_CN[destinationKey]).toContain("导入后立即在全局启用");
     expect(uiSource).toMatch(/callPack\(\s*['"]import_commit['"],\s*viewToken,\s*\{\s*scope:\s*['"]global['"],\s*import_id:\s*importId,\s*activate:\s*true\s*\}\)/);
-    expect(uiSource).toContain("已导入「${packId}」并在全局启用。");
-    expect(uiSource).toContain("当前项目仍使用单独选择的头像包");
+    const successKey = "avatarSettings.importZip.setStatus4";
+    const overrideKey = "avatarSettings.importZip.setStatus3";
+    expect(uiSource).toContain(`t('${successKey}', { packId })`);
+    expect(uiSource).toContain(`t('${overrideKey}', { packId })`);
+    expect(ZH_CN[successKey]).toBe("已导入「{packId}」并在全局启用。");
+    expect(ZH_CN[overrideKey]).toContain("当前项目仍使用单独选择的头像包");
 
     const serverSource = readFileSync(resolve(import.meta.dirname, "../src/ui/avatar-pack-import.ts"), "utf8");
     expect(serverSource).toContain("publish(session, args.activate === true, signal)");

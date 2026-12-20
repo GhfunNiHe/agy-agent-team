@@ -1,24 +1,26 @@
+import { formatDateTime, getLocale, t, tCompact } from "./i18n/index.js";
 import { type ViewContext } from "./view-context.js";
-import { canSendHostMessage, deliverHostMessage, HOST_MESSAGE_UNAVAILABLE } from "./host-transport.js";
+import { backendMessage, canSendHostMessage, deliverHostMessage, hostMessageUnavailable, resolveBackendText } from "./host-transport.js";
 import { boardDraftKey, registerPendingDraft, settlePendingDraft, writeDraft, type PendingDraftSettlement } from "./draft-stash.js";
 import type { UiNode, UiTask } from "../src/ui/contract.js";
 import { readAvatarImageSrc, renderAvatar, STATE_LABEL, type ResolvedAvatar } from "./avatar-view.js";
-import { extractNodeErrorSummary } from "./attention.js";
+import { displayBlockReason, extractNodeErrorSummary } from "./attention.js";
 import { continuationExplanation } from "./continuation-explanation.js";
 import { animateSection, openSharedTransition } from "./shared-transition.js";
 import { glideChoice } from "./interaction-motion.js";
 import { createManualWorktreeControls } from "./worktree-controls.js";
 import { pickWorktreeSelection } from "./worktree-intent.js";
 import { createTranscriptView, renderTranscriptPreview, type TranscriptTab, type TranscriptView } from "./transcript.js";
-import { readingToggle, updateReadingToggle } from "./reading-mode.js";
+import { readerSection, readingToggle, refreshReaderCopy, setReaderCopy, updateReadingToggle } from "./reading-mode.js";
 import { createMarkdownElement } from "./markdown.js";
 import { payloadOf, readRecord, readString } from "./snapshot-reader.js";
 import { actionButton, cacheMetrics, chip, compactTokens, effectiveCostUsd, el, formatLogTime, formatUsd, KIND_LABEL, note, section, setText, shortId } from "./view-utils.js";
 
+
 const MAX_MESSAGE_LENGTH = 500;
 const MAX_RELAY_LENGTH = 500;
 const KILL_ARM_MS = 4_000;
-const CONTINUE_AMOUNT_CHANGED = "续跑额度已变化，请核对新轮数后再确认。";
+
 
 // DraftStash copies keys verbatim across board switches. Include an incarnation
 // only for members that report it; older snapshots continue to use plain IDs.
@@ -66,14 +68,15 @@ export function createMemberView(ctx: ViewContext, actions: {
   elements.memberBack.parentElement?.insertBefore(toggle, elements.memberBack);
   const overview = el("div", "drawer-overview member-overview");
   const metrics = el("div", "member-metrics");
-  const preview = section("最新动态");
+  const preview = readerSection(() => t("memberDetail.createMemberView.preview"));
   preview.classList.add("member-preview");
   const content = el("div", "member-preview-content");
-  const full = actionButton("全屏查看完整对话", () => {
+  const full = setReaderCopy(actionButton("", () => {
     toggle.focus({ preventScroll: true });
     actions.setReadingExpanded(true);
-  }, "btn btn-ghost member-preview-open");
+  }, "btn btn-ghost member-preview-open"), null, () => tCompact("memberDetail.createMemberView.full"));
   preview.append(content, full);
+  let previewPayload: unknown;
   let previewRequest: AbortController | null = null;
   let expanded = false;
 
@@ -124,7 +127,7 @@ export function createMemberView(ctx: ViewContext, actions: {
     const toggle = el("button", "detail-portrait-toggle");
     toggle.type = "button";
     toggle.setAttribute("aria-controls", host.id);
-    toggle.setAttribute("aria-label", "切换原画 / 像素");
+    setReaderCopy(toggle, "aria-label", () => t("memberDetail.detailAvatarFor.setAttribute"));
     const view: DetailAvatarView = { nodeId: node.id, token: state.token, wrap, host, toggle, showingOriginal: false, signature: "", miniSignature: "" };
     toggle.addEventListener("click", () => { void toggleOriginal(view); });
     wrap.append(host, toggle);
@@ -144,6 +147,15 @@ export function createMemberView(ctx: ViewContext, actions: {
       && sx?.src === sy?.src && sx?.frames === sy?.frames && sx?.fps === sy?.fps;
   }
 
+  function refreshAvatarLabel(host: HTMLElement, label: string, portrait = false): void {
+    const fallback = host.querySelector<HTMLElement>(".avatar-fallback");
+    if (fallback) setText(fallback, Array.from(label.trim())[0]?.toUpperCase() ?? "?");
+    if (portrait) {
+      const original = host.querySelector("img");
+      if (original) setReaderCopy(original, "alt", () => t("topology.portraitAlt", { member: label }));
+    }
+  }
+
   function updateDetailAvatar(node: UiNode): void {
     const view = detailAvatarFor(node);
     const resolved = avatarFor(node);
@@ -158,27 +170,28 @@ export function createMemberView(ctx: ViewContext, actions: {
       view.signature = "";
       view.miniSignature = "";
     }
-    // A renamed teammate or model alias does not invalidate the same sprite.
-    const miniSignature = resolved ? node.state : JSON.stringify([node.label, node.state, node.accent, node.avatar_key]);
+    // A rename changes copy, not the mounted sprite or its animation.
+    const miniSignature = JSON.stringify([getLocale(), node.state, node.accent, node.avatar_key]);
     if (view.miniSignature !== miniSignature) {
       view.miniSignature = miniSignature;
       renderAvatar(elements.memberMini, { label: node.label, state: node.state, asset: resolved?.asset, accent: node.accent });
+    } else {
+      refreshAvatarLabel(elements.memberMini, node.label);
     }
     const signature = miniSignature + view.showingOriginal;
-    let asset = resolved?.asset;
     if (signature !== view.signature) {
       view.signature = signature;
+      let asset = resolved?.asset;
       if (view.showingOriginal && view.originalSrc && asset) asset = { ...asset, src: view.originalSrc };
       renderAvatar(view.host, { label: node.label, state: node.state, asset, accent: node.accent, portrait: view.showingOriginal });
-    } else if (view.showingOriginal) {
-      const original = view.host.querySelector("img");
-      if (original) original.alt = node.label + "原画";
+    } else {
+      refreshAvatarLabel(view.host, node.label, view.showingOriginal);
     }
     view.toggle.hidden = !resolved?.asset.portraitSrc || !packId;
     view.toggle.setAttribute("aria-disabled", String(Boolean(view.request)));
     view.toggle.setAttribute("aria-pressed", String(view.showingOriginal));
     view.toggle.setAttribute("aria-busy", String(Boolean(view.request)));
-    setText(view.toggle, view.request ? "加载中…" : view.showingOriginal ? "像素" : "原画");
+    setReaderCopy(view.toggle, null, () => view.request ? t("common.loading") : view.showingOriginal ? t("memberDetail.updateDetailAvatar.setText") : t("memberDetail.updateDetailAvatar.setText2"));
     // Moving an existing sprite into a new overview also resets CSS animations.
     if (view.wrap.parentElement !== overview) overview.replaceChildren(view.wrap, metrics, preview);
   }
@@ -216,7 +229,7 @@ export function createMemberView(ctx: ViewContext, actions: {
       view.originalSrc = src;
       view.showingOriginal = true;
     } catch {
-      if (currentNode() && !request.signal.aborted) showToast("无法加载原画。", "error");
+      if (currentNode() && !request.signal.aborted) showToast(t("memberDetail.toggleOriginal.showToast"), "error");
     } finally {
       if (view.request === request) {
         view.request = undefined;
@@ -231,13 +244,13 @@ export function createMemberView(ctx: ViewContext, actions: {
     if (!token || state.statusKind !== "none" || state.sending) return;
     const live = findNode(node.id);
     if (!live || live.created_at !== node.created_at || !live.can_continue) {
-      showToast("该成员当前不能仅靠增加轮次继续；请刷新后重试。", "error");
+      showToast(t("memberDetail.continueBlockedNode.showToast"), "error");
       return;
     }
     // A newer snapshot can replace the member evidence before the toolbar is repainted.
     if (increment !== continueIncrementFor(live)) {
       if (state.surface === "member" && state.selectedNodeId === live.id) syncActionAvailability(live);
-      showToast(CONTINUE_AMOUNT_CHANGED, "error");
+      showToast(t("memberDetail.continueAmountChanged"), "error");
       return;
     }
     const key = draftKey(live), session = state.sessionGeneration;
@@ -249,14 +262,14 @@ export function createMemberView(ctx: ViewContext, actions: {
       });
       if (!current()) return;
       if (result.isError) {
-        const msg = readString(readRecord(payloadOf(result)?.error)?.message);
-        showToast(msg || "放宽续跑失败。", "error");
+        const msg = backendMessage(payloadOf(result)?.error);
+        showToast(msg || t("memberDetail.continueBlockedNode.showToast2"), "error");
       } else {
-        showToast(`已放宽 +${increment} 轮并继续执行。`, "ok");
+        showToast(t("memberDetail.continueBlockedNode.showToast3", { increment }), "ok");
         void runPoll();
       }
     } catch {
-      if (current()) showToast("放宽续跑失败。", "error");
+      if (current()) showToast(t("memberDetail.continueBlockedNode.showToast2"), "error");
     } finally {
       // The lock belongs to the board session, even if this member was replaced.
       if (state.token === token && state.sessionGeneration === session) {
@@ -272,7 +285,7 @@ export function createMemberView(ctx: ViewContext, actions: {
     if (!token || !modelAlias || state.statusKind !== "none") return;
     const live = findNode(node.id);
     if (!live || live.created_at !== node.created_at || !live.can_switch_model) {
-      showToast("该成员当前不允许切换模型。", "error");
+      showToast(t("memberDetail.switchMemberModel.showToast"), "error");
       return;
     }
     const key = draftKey(live), session = state.sessionGeneration;
@@ -283,14 +296,14 @@ export function createMemberView(ctx: ViewContext, actions: {
       });
       if (!current()) return;
       if (result.isError) {
-        const msg = readString(readRecord(payloadOf(result)?.error)?.message);
-        showToast(msg || "切换模型失败。", "error");
+        const msg = backendMessage(payloadOf(result)?.error);
+        showToast(msg || t("memberDetail.switchMemberModel.showToast2"), "error");
       } else {
-        showToast("已切换模型至 " + modelAlias + "，下轮生效。", "ok");
+        showToast(t("memberDetail.switchMemberModel.showToast3", { modelAlias }), "ok");
         void runPoll();
       }
     } catch {
-      if (current()) showToast("切换模型失败。", "error");
+      if (current()) showToast(t("memberDetail.switchMemberModel.showToast2"), "error");
     }
   }
 
@@ -302,7 +315,7 @@ export function createMemberView(ctx: ViewContext, actions: {
   }
 
   function continueLabel(increment: number, quick: boolean): string {
-    return quick ? `+${increment} 轮续跑` : `继续执行（+${increment} 轮）`;
+    return quick ? t("memberDetail.continueLabel.continueWithTurns", { increment }) : t("memberDetail.continueLabel.continueWithTurns2", { increment });
   }
 
   function continueButton(node: UiNode, quick = false): HTMLElement {
@@ -346,7 +359,7 @@ export function createMemberView(ctx: ViewContext, actions: {
       if (pressedAt === "cancelled" || button.disabled || !elements.memberActions.contains(button)
         || state.token !== token || state.sessionGeneration !== session || state.selectedNodeId !== node.id) return;
       if (pressedAt !== undefined && pressedAt !== shown.revision) {
-        showToast(CONTINUE_AMOUNT_CHANGED, "error");
+        showToast(t("memberDetail.continueAmountChanged"), "error");
         return;
       }
       void continueBlockedNode(node, shown.increment);
@@ -365,11 +378,11 @@ export function createMemberView(ctx: ViewContext, actions: {
   function budgetHint(node: UiNode): string | null {
     const exhausted = node.budget_exhausted ?? [];
     if (exhausted.includes("cost")) {
-      if (node.budget_cost_reason === "unmeasurable") return "当前窗口的费用无法计价；提额不能解除阻塞，请先核实模型定价或费用来源。";
-      if (node.budget_cost_reason === "exhausted") return "费用预算已耗尽：需要 Lead 明确追加美元额度；本页不会自动增加预算。";
-      return "费用受阻原因未确认。若费用预算已耗尽，需要 Lead 明确追加美元额度；无法计价时先核实费用来源，提额不能解除阻塞。";
+      if (node.budget_cost_reason === "unmeasurable") return t("memberDetail.budgetHint.copy");
+      if (node.budget_cost_reason === "exhausted") return t("memberDetail.budgetHint.copy2");
+      return t("memberDetail.budgetHint.copy3");
     }
-    if (exhausted.includes("tokens")) return "Token 预算已耗尽：需要 Lead 明确追加 Token 额度；本页不会自动增加预算。";
+    if (exhausted.includes("tokens")) return t("memberDetail.budgetHint.copy4");
     return null;
   }
 
@@ -384,29 +397,29 @@ export function createMemberView(ctx: ViewContext, actions: {
     const session = state.sessionGeneration;
     const wrap = el("div", "action-section");
     if (state.standaloneMember !== null) {
-      wrap.append(note("独立只读实时窗口；交互操作请在主侧栏进行。"));
+      wrap.append(setReaderCopy(note(""), null, () => t("memberDetail.buildNodeActions.note")));
       return wrap;
     }
     if (state.statusKind !== "none") {
-      wrap.append(note("重新同步后才能操作成员。"));
+      wrap.append(setReaderCopy(note(""), null, () => t("memberDetail.buildNodeActions.note2")));
       return wrap;
     }
     const external = node.kind === "external";
     const runtimeConnected = state.snapshot?.runtime_connected !== false;
     if (external && !runtimeConnected) {
-      wrap.append(note("当前无活跃 MCP 运行时，请在对话中联系 Lead 重新拉起。"));
+      wrap.append(setReaderCopy(note(""), null, () => t("memberDetail.buildNodeActions.note3")));
       return wrap;
     }
     if (external && node.can_continue) {
       const row = el("div", "member-quick-row");
       row.append(continueButton(node));
-      if (node.block_reason) row.append(chip(node.block_reason));
+      if (displayBlockReason(node)) row.append(setReaderCopy(chip(""), null, () => displayBlockReason(node)));
       wrap.append(row);
     } else if (external && isBlocked(node) && node.block_reason) {
       // Only the runtime knows which blockers adding turns cannot clear; never
       // offer the continue button for them, but keep the reason visible.
       const row = el("div", "member-quick-row");
-      row.append(chip(node.block_reason), note("该阻塞不能仅靠增加轮次解除。"));
+      row.append(setReaderCopy(chip(""), null, () => displayBlockReason(node)), setReaderCopy(note(""), null, () => t("memberDetail.buildNodeActions.note4")));
       wrap.append(row);
     }
     if (external) {
@@ -417,7 +430,7 @@ export function createMemberView(ctx: ViewContext, actions: {
     if (external && node.can_switch_model && state.availableModelAliases.length > 0) {
       const switchRow = el("div", "member-quick-row");
       const sel = el("select", "member-model-select") as HTMLSelectElement;
-      sel.setAttribute("aria-label", "原地切换模型");
+      setReaderCopy(sel, "aria-label", () => t("memberDetail.buildNodeActions.setAttribute"));
       markAction(sel, "model-select");
       for (const item of state.availableModelAliases) {
         const opt = document.createElement("option");
@@ -426,7 +439,7 @@ export function createMemberView(ctx: ViewContext, actions: {
         if (item.alias === node.model_alias) opt.selected = true;
         sel.append(opt);
       }
-      const applyBtn = markAction(actionButton("切换模型", () => void switchMemberModel(node, sel.value), "btn btn-ghost"), "switch-model");
+      const applyBtn = markAction(setReaderCopy(actionButton("", () => void switchMemberModel(node, sel.value), "btn btn-ghost"), null, () => t("memberDetail.buildNodeActions.applyBtn")), "switch-model");
       switchRow.append(sel, applyBtn);
       wrap.append(switchRow);
     }
@@ -434,12 +447,12 @@ export function createMemberView(ctx: ViewContext, actions: {
       const composer = el("div", "composer");
       const modeRow = el("div", "delivery-modes delivery-switch");
       for (const mode of [
-        { value: "follow_up" as const, label: "本轮后补充" },
-        { value: "steering" as const, label: "立刻纠偏" },
+        { value: "follow_up" as const, key: "memberDetail.buildNodeActions.followUp" as const },
+        { value: "steering" as const, key: "memberDetail.buildNodeActions.steering" as const },
       ]) {
         const btn = el("button", "delivery-btn mode-btn");
         btn.type = "button";
-        btn.textContent = mode.label;
+        setReaderCopy(btn, null, () => t(mode.key));
         btn.setAttribute("aria-pressed", String(state.deliveryMode === mode.value));
         btn.addEventListener("click", () => {
           if (state.deliveryMode === mode.value) return;
@@ -457,8 +470,8 @@ export function createMemberView(ctx: ViewContext, actions: {
       input.rows = 2;
       input.maxLength = MAX_MESSAGE_LENGTH;
       input.dataset.messageInput = node.id;
-      input.placeholder = "向 " + shortId(node.label) + " 发送指令";
-      input.setAttribute("aria-label", "向 " + node.label + " 发送纠偏或补充指令（Enter 发送）");
+      setReaderCopy(input, "placeholder", () => t("memberDetail.buildNodeActions.inputPlaceholder", { label: shortId(node.label) }));
+      setReaderCopy(input, "aria-label", () => t("memberDetail.buildNodeActions.setAttribute2", { label: node.label }));
       input.value = state.drafts[key] ?? "";
       input.addEventListener("input", () => {
         if (!isCurrentMember(node.id, key, session)) return;
@@ -473,7 +486,7 @@ export function createMemberView(ctx: ViewContext, actions: {
       });
       const send = el("button", "btn btn-gold");
       send.type = "button";
-      send.textContent = "发送";
+      setReaderCopy(send, null, () => t("memberDetail.buildNodeActions.send"));
       markAction(send, "send");
       send.addEventListener("click", () => { void sendMessageToNode(node); });
       barRow.append(input, send);
@@ -481,15 +494,15 @@ export function createMemberView(ctx: ViewContext, actions: {
       composer.append(modeRow, barRow);
       wrap.append(composer);
     } else if (external) {
-      wrap.append(note("该成员当前不允许消息操作。"));
+      wrap.append(setReaderCopy(note(""), null, () => t("memberDetail.buildNodeActions.note5")));
     } else {
       if (node.conversation_id) {
         const linkRow = el("div", "member-quick-row");
-        const jumpBtn = actionButton("↗ 跳转原生会话", () => {
+        const jumpBtn = setReaderCopy(actionButton("", () => {
           const uri = "conversation://" + node.conversation_id;
           if (state.sidecarBridge) state.sidecarBridge.openDeepLink(uri);
           else window.parent?.postMessage({ type: "open-uri", uri }, "*");
-        }, "btn btn-ghost");
+        }, "btn btn-ghost"), null, () => t("memberDetail.buildNodeActions.jumpBtn"));
         linkRow.append(jumpBtn);
         wrap.append(linkRow);
       }
@@ -499,8 +512,8 @@ export function createMemberView(ctx: ViewContext, actions: {
       input.rows = 2;
       input.maxLength = MAX_RELAY_LENGTH;
       input.dataset.relayInput = node.id;
-      input.placeholder = "请 Lead 转达";
-      input.setAttribute("aria-label", "通过宿主请求 Team Lead 转达（不会自动执行）");
+      setReaderCopy(input, "placeholder", () => t("memberDetail.buildNodeActions.inputPlaceholder2"));
+      setReaderCopy(input, "aria-label", () => t("memberDetail.buildNodeActions.setAttribute3"));
       input.value = state.relayDrafts[key] ?? "";
       input.addEventListener("input", () => {
         if (!isCurrentMember(node.id, key, session)) return;
@@ -515,7 +528,7 @@ export function createMemberView(ctx: ViewContext, actions: {
       });
       const send = el("button", "btn btn-ghost");
       send.type = "button";
-      send.textContent = "请求 Lead 转达";
+      setReaderCopy(send, null, () => t("memberDetail.buildNodeActions.relay"));
       markAction(send, "relay");
       send.addEventListener("click", () => { void relayToLead(node); });
       barRow.append(input, send);
@@ -527,11 +540,11 @@ export function createMemberView(ctx: ViewContext, actions: {
     if (external && node.can_kill) {
       const zone = el("div", "danger-zone");
       const hint = el("span", "danger-hint");
-      hint.textContent = "kill 需要人工确认：4 秒内再次点击。";
+      setReaderCopy(hint, null, () => t("memberDetail.buildNodeActions.hintTextContent"));
       const armed = state.killArmedNodeId === node.id;
       const kill = el("button", "btn btn-danger" + (armed ? " is-armed" : ""));
       kill.type = "button";
-      kill.textContent = armed ? "确认 kill？" : "kill 成员";
+      setReaderCopy(kill, null, () => armed ? t("memberDetail.buildNodeActions.kill") : t("memberDetail.buildNodeActions.kill2"));
       markAction(kill, "kill");
       kill.addEventListener("click", () => { void requestKill(node); });
       zone.append(kill, hint);
@@ -568,9 +581,9 @@ export function createMemberView(ctx: ViewContext, actions: {
     setDisabled("relay", !canRelay || state.relaySending);
     setDisabled("kill", !canOperate || !node.can_kill);
     const relayHint = elements.memberActions.querySelector<HTMLElement>(".member-relay-hint");
-    if (relayHint) setText(relayHint, hostRelay
-      ? "原生成员由宿主 UI 处理消息；此页面不直接调用特权操作。"
-      : HOST_MESSAGE_UNAVAILABLE + " 草稿可继续编辑或复制。");
+    if (relayHint) setReaderCopy(relayHint, null, () => hostRelay
+      ? t("memberDetail.syncActionAvailability.setText")
+      : t("memberDetail.syncActionAvailability.setText2", { hostUnavailableMessage: hostMessageUnavailable() }));
     const budgetNote = elements.memberActions.querySelector<HTMLElement>(".member-budget-hint");
     if (budgetNote) {
       const hint = canOperate && node.runtime_live !== false && (isBlocked(node) || node.can_continue) ? budgetHint(node) : null;
@@ -588,18 +601,24 @@ export function createMemberView(ctx: ViewContext, actions: {
         control.textContent = continueLabel(increment, shown.quick);
       }
       if (action === "kill") {
-        control.textContent = armed ? "确认 kill？" : "kill 成员";
+        setReaderCopy(control, null, () => armed ? t("memberDetail.buildNodeActions.kill") : t("memberDetail.buildNodeActions.kill2"));
         control.classList.toggle("is-armed", armed);
       }
     }
   }
 
   function disposeTranscript(): void {
+    previewPayload = undefined;
     previewRequest?.abort();
     previewRequest = null;
     content.replaceChildren();
     memberTranscript?.view.destroy();
     memberTranscript = null;
+  }
+
+  function paintPreview(): void {
+    const latest = renderTranscriptPreview(previewPayload);
+    content.replaceChildren(latest.textContent ? latest : setReaderCopy(note(""), null, () => t("memberDetail.refreshPreview.note")));
   }
 
   async function refreshPreview(node: UiNode, token: string): Promise<void> {
@@ -616,10 +635,13 @@ export function createMemberView(ctx: ViewContext, actions: {
       }, { signal: request.signal, timeout: 15_000 });
       if (!active()) return;
       if (result.isError) throw new Error("transcript_unavailable");
-      const latest = renderTranscriptPreview(result.structuredContent);
-      content.replaceChildren(latest.textContent ? latest : note("暂无回复或工具动作。"));
+      previewPayload = result.structuredContent;
+      paintPreview();
     } catch {
-      if (active()) content.replaceChildren(note("暂时无法读取最新动态。"));
+      if (active()) {
+        previewPayload = undefined;
+        content.replaceChildren(setReaderCopy(note(""), null, () => t("memberDetail.refreshPreview.note2")));
+      }
     } finally {
       if (previewRequest === request) previewRequest = null;
     }
@@ -654,7 +676,7 @@ export function createMemberView(ctx: ViewContext, actions: {
     const group = el("div", "member-worktree");
     if (tasks.length > 1) {
       const select = el("select", "member-model-select");
-      select.setAttribute("aria-label", "选择 Worktree 合入任务");
+      setReaderCopy(select, "aria-label", () => t("memberDetail.syncMemberWorktree.setAttribute"));
       for (const task of tasks) {
         const option = el("option");
         option.value = task.id;
@@ -720,21 +742,21 @@ export function createMemberView(ctx: ViewContext, actions: {
       const recovery = el("div", "member-recovery-banner");
       recovery.dataset.tone = failed ? "error" : "warn";
       const rTitle = el("div", "member-recovery-title");
-      rTitle.textContent = failed ? "该成员已异常中止" : "该成员当前受阻，需要介入";
+      setReaderCopy(rTitle, null, () => failed ? t("memberDetail.updateMetrics.rTitleTextContent") : t("memberDetail.updateMetrics.rTitleTextContent2"));
       const rDetail = el("div", "member-recovery-detail");
       const reason = extractNodeErrorSummary(node);
-      rDetail.textContent = reason
+      setReaderCopy(rDetail, null, () => reason
         || (failed
-          ? "未上报具体错误摘要，请查看对话记录或最近日志定位原因。"
-          : node.can_message ? "当前处于阻塞状态，请检查关联任务或向成员发送后续指令。"
-            : "当前处于阻塞状态，请检查关联任务和可用操作。");
+          ? t("memberDetail.updateMetrics.rDetailTextContent")
+          : node.can_message ? t("memberDetail.updateMetrics.rDetailTextContent2")
+            : t("memberDetail.updateMetrics.rDetailTextContent3")));
       recovery.append(rTitle, rDetail);
       const rActions = el("div", "member-recovery-actions");
       if (node.can_message) {
-        const focusInput = actionButton("聚焦输入框发送指令", () => {
+        const focusInput = setReaderCopy(actionButton("", () => {
           const input = elements.memberActions.querySelector<HTMLElement>("textarea, input[type='text']");
           input?.focus();
-        }, "btn btn-gold");
+        }, "btn btn-gold"), null, () => t("memberDetail.updateMetrics.focusInput"));
         focusInput.dataset.metricKey = "compose";
         rActions.append(focusInput);
       } else if (node.kind === "external") {
@@ -742,17 +764,17 @@ export function createMemberView(ctx: ViewContext, actions: {
         const live = state.snapshot?.runtime_connected === false ? undefined
           : node.runtime_live ?? (node.can_continue || node.can_switch_model ? true : undefined);
         if (live === true) {
-          hint.textContent = node.can_continue
-            ? "成员仍在线，但当前不能接收消息；请核对续跑额度后继续。"
-            : "成员仍在线，但当前不能接收消息；请先处理阻塞原因。";
+          setReaderCopy(hint, null, () => node.can_continue
+            ? t("memberDetail.updateMetrics.hintTextContent")
+            : t("memberDetail.updateMetrics.hintTextContent2"));
         } else if (live === false) {
-          hint.textContent = "该外部成员进程已结束，无法直接续写；请点击下方关联任务重新派发，或返回看板由 Lead 重建成员。";
+          setReaderCopy(hint, null, () => t("memberDetail.updateMetrics.hintTextContent3"));
         } else {
-          hint.textContent = "当前无法确认成员是否在线，暂不能直接续写；请核对状态后再决定是否重新派发。";
+          setReaderCopy(hint, null, () => t("memberDetail.updateMetrics.hintTextContent4"));
         }
         recovery.append(hint);
         if (state.standaloneMember === null) {
-          const back = actionButton("返回看板", () => setSurface("main"), "btn btn-ghost");
+          const back = setReaderCopy(actionButton("", () => setSurface("main"), "btn btn-ghost"), null, () => t("drawer.detailClose.closeTitle2"));
           back.dataset.metricKey = "back";
           rActions.append(back);
         }
@@ -760,7 +782,7 @@ export function createMemberView(ctx: ViewContext, actions: {
       for (const taskId of node.task_ids.slice(0, 2)) {
         const task = findTask(taskId);
         if (!task || state.standaloneMember !== null) continue;
-        const jump = actionButton("查看任务 " + shortId(taskId), () => selectTask(task), "btn btn-ghost");
+        const jump = setReaderCopy(actionButton("", () => selectTask(task), "btn btn-ghost"), null, () => t("memberDetail.updateMetrics.jump", { taskId: shortId(taskId) }));
         jump.dataset.metricKey = "jump:" + taskId;
         rActions.append(jump);
       }
@@ -772,24 +794,24 @@ export function createMemberView(ctx: ViewContext, actions: {
     const modelName = node.model_name ?? node.model_alias;
     if (expanded && modelName) meta.append(chip(modelName));
     if (node.protocol) meta.append(chip(node.protocol));
-    if (node.read_only) meta.append(chip("只读"));
-    if (node.block_reason) meta.append(chip(node.block_reason));
-    if (expanded && node.updated_at) meta.append(chip("更新于 " + formatLogTime(node.updated_at)));
+    if (node.read_only) meta.append(setReaderCopy(chip(""), null, () => t("memberDetail.updateMetrics.chip")));
+    if (displayBlockReason(node)) meta.append(setReaderCopy(chip(""), null, () => displayBlockReason(node)));
+    if (expanded && node.updated_at) meta.append(setReaderCopy(chip(""), null, () => t("memberDetail.updateMetrics.chip2", { time: formatLogTime(node.updated_at ?? "") })));
     metrics.append(meta);
     appendWorktree(metrics, node);
     if (node.kind === "external") {
       const turns = el("div", "member-turns");
       const { turns_used: used, max_turns: limit } = node;
       const runtimeConnected = state.snapshot?.runtime_connected !== false;
-      turns.append(chip(`当前窗口 ${used ?? "—"} / ${limit ?? "—"} 轮`));
+      turns.append(setReaderCopy(chip(""), null, () => t("memberDetail.updateMetrics.chip3", { used: used ?? "—", limit: limit ?? "—" })));
       if (used !== undefined && limit !== undefined && limit > 0) {
         const progress = el("progress", "member-turn-progress");
-        progress.setAttribute("aria-label", "当前提示轮次预算");
+        setReaderCopy(progress, "aria-label", () => t("memberDetail.updateMetrics.setAttribute"));
         progress.max = limit;
         progress.value = Math.min(limit, used);
         turns.append(progress);
       }
-      turns.append(chip(`累计已用 ${runtimeConnected ? node.turn_count ?? "—" : "—"} 轮`));
+      turns.append(setReaderCopy(chip(""), null, () => t("memberDetail.updateMetrics.chip4", { totalTurns: runtimeConnected ? node.turn_count ?? "—" : "—" })));
       metrics.append(turns);
       for (const text of continuationExplanation(node, runtimeConnected)) {
         const explanation = el("div", "settings-note");
@@ -797,10 +819,10 @@ export function createMemberView(ctx: ViewContext, actions: {
         metrics.append(explanation);
       }
     }
-    const usageSection = section("Token 与费用");
+    const usageSection = readerSection(() => t("memberDetail.updateMetrics.usageSection"));
     if (node.usage) {
       const bars = el("div", "token-bars");
-      bars.title = "条长以 IN、OUT 中的较大值为基准；百分比按 IN 与 OUT 的合计计算。";
+      setReaderCopy(bars, "title", () => t("memberDetail.updateMetrics.barsTitle"));
       const inTok = node.usage.input_tokens;
       const outTok = node.usage.output_tokens;
       const maxTok = Math.max(inTok, outTok, 1);
@@ -816,24 +838,24 @@ export function createMemberView(ctx: ViewContext, actions: {
       usageSection.append(bars);
       const cost = effectiveCostUsd(total, node.cost_usd);
       const summary = el("div", "settings-note");
-      const price = cost === null ? "费用未知"
-        : (node.cost_partial ? "已知费用（部分） " : "") + formatUsd(cost);
-      summary.textContent = "总计 " + compactTokens(total) + " tok" + (price ? " · " + price : "");
+      const price = cost === null ? t("chrome.stats.unknownCost")
+        : node.cost_partial ? t("memberDetail.updateMetrics.price", { cost: formatUsd(cost) }) : formatUsd(cost);
+      setReaderCopy(summary, null, () => t("memberDetail.updateMetrics.summaryTextContent", { tokenCount: compactTokens(total), costSuffix: (price ? " · " + price : "") }));
       usageSection.append(summary);
       const cache = cacheMetrics(node.usage.cache_read_tokens, inTok);
       if (cache) {
         const bar = el("progress", "cache-rate");
-        bar.setAttribute("aria-label", "Prompt 缓存命中率");
+        setReaderCopy(bar, "aria-label", () => t("memberDetail.updateMetrics.setAttribute2"));
         bar.value = cache.rate;
-        usageSection.append(note(`Prompt 缓存命中率 ${cache.hitRate} · 缓存读取量 ${cache.read} tok`), bar);
+        usageSection.append(setReaderCopy(note(""), null, () => t("memberDetail.updateMetrics.note", { hitRate: cache.hitRate, read: cache.read })), bar);
       }
       const cacheWrite = node.usage.cache_write_tokens ?? 0;
-      if (cacheWrite > 0) usageSection.append(note(`缓存写入量 ${compactTokens(cacheWrite)} tok`));
+      if (cacheWrite > 0) usageSection.append(setReaderCopy(note(""), null, () => t("memberDetail.updateMetrics.note2", { tokenCount: compactTokens(cacheWrite) })));
     } else {
-      usageSection.append(note("暂无 Token 数据。"));
+      usageSection.append(setReaderCopy(note(""), null, () => t("memberDetail.updateMetrics.note3")));
     }
     metrics.append(usageSection);
-    const taskSection = section(expanded ? "相关任务" : "当前任务", String(node.task_ids.length) + " 项");
+    const taskSection = readerSection(() => expanded ? t("memberDetail.updateMetrics.taskSection") : t("memberDetail.updateMetrics.taskSection2"), () => t("common.itemCount", { count: String(node.task_ids.length) }));
     if (node.task_ids.length > 0) {
       const chips = el("div", "task-chips");
       const current = node.task_ids.find(id => findTask(id)?.status === "in_progress") ?? node.task_ids[0]!;
@@ -846,7 +868,7 @@ export function createMemberView(ctx: ViewContext, actions: {
         const idSpan = el("span", "chip-id");
         idSpan.textContent = shortId(taskId);
         const subjectSpan = el("span", "chip-subject");
-        subjectSpan.textContent = task ? task.subject : "任务 " + shortId(taskId);
+        setReaderCopy(subjectSpan, null, () => task ? task.subject : t("drawer.buildTaskDetail.subjectSpanTextContent", { taskId: shortId(taskId) }));
         chipEl.append(idSpan, subjectSpan);
         chipEl.disabled = !task || state.standaloneMember !== null;
         chipEl.addEventListener("click", () => { if (task) selectTask(task); });
@@ -854,21 +876,21 @@ export function createMemberView(ctx: ViewContext, actions: {
       }
       taskSection.append(chips);
     } else {
-      taskSection.append(note("该成员没有分派任务。"));
+      taskSection.append(setReaderCopy(note(""), null, () => t("memberDetail.updateMetrics.note4")));
     }
     metrics.append(taskSection);
     if (!expanded) return;
-    const logSection = section("最近日志", "最新 10 条");
+    const logSection = readerSection(() => t("memberDetail.updateMetrics.logSection"), () => t("memberDetail.updateMetrics.logSection2"));
     if (node.logs.length > 0) {
       const list = el("div", "log-list");
       for (const log of node.logs) {
         const row = el("div", "log-row");
         const time = el("span", "log-time");
-        time.textContent = formatLogTime(log.at);
+        time.textContent = formatDateTime(Date.parse(log.at), { hour: "2-digit", minute: "2-digit", second: "2-digit" });
         const dot = el("span", "log-state");
         dot.dataset.state = log.state;
         const label = el("span", "log-label");
-        label.textContent = log.label;
+        label.textContent = resolveBackendText((log as typeof log & { label_i18n?: unknown }).label_i18n, log.label);
         const tool = el("span", "log-tool");
         tool.textContent = log.tool ?? "";
         row.append(time, dot, label, tool);
@@ -876,7 +898,7 @@ export function createMemberView(ctx: ViewContext, actions: {
       }
       logSection.append(list);
     } else {
-      logSection.append(note("暂无日志。"));
+      logSection.append(setReaderCopy(note(""), null, () => t("memberDetail.updateMetrics.note5")));
     }
     metrics.append(logSection);
   }
@@ -895,7 +917,7 @@ export function createMemberView(ctx: ViewContext, actions: {
     state.liquidGlass?.syncPill(elements.memberTabsGroup);
   }
 
-  function renderMemberView(force = false): void {
+  function renderMemberView(force = false, localeOnly = false): void {
     if (state.surface !== "member") return;
     toggle.hidden = state.standaloneMember !== null;
     const node = findNode(state.selectedNodeId);
@@ -908,7 +930,7 @@ export function createMemberView(ctx: ViewContext, actions: {
         elements.memberTabsGroup.hidden = true;
         elements.memberModel.title = "";
         setText(elements.memberName, state.standaloneMember.memberId);
-        setText(elements.memberModel, "等待成员数据…");
+        setReaderCopy(elements.memberModel, null, () => t("memberDetail.renderMemberView.setText"));
         elements.memberOpen.hidden = true;
         elements.memberBack.hidden = true;
         elements.memberActions.hidden = true;
@@ -977,13 +999,15 @@ export function createMemberView(ctx: ViewContext, actions: {
     elements.memberActions.hidden = false;
     // Keep the board identity local to this view, never in an element attribute.
     const actionSignature = JSON.stringify([
-      state.token, node.id, node.created_at, node.kind, isBlocked(node), node.block_reason, node.can_message, node.can_kill, node.can_continue,
+      state.token, node.id, node.created_at, node.kind, isBlocked(node), node.block_reason,
+      (node as UiNode & { reason_i18n?: unknown; block_reason_i18n?: unknown }).reason_i18n,
+      (node as UiNode & { block_reason_i18n?: unknown }).block_reason_i18n, node.can_message, node.can_kill, node.can_continue,
       node.can_switch_model, node.model_alias, state.killArmedNodeId, state.statusKind, state.availableModelAliases,
       state.snapshot?.runtime_connected, state.snapshot?.continue_turn_increment, state.standaloneMember !== null,
       node.continue_turn_increment, node.budget_exhausted, node.budget_cost_reason,
     ]);
     const activeEl = document.activeElement;
-    const preserveActions = !force && sameNode && (expanded !== wasExpanded
+    const preserveActions = !force && sameNode && (localeOnly || expanded !== wasExpanded
       || (activeEl instanceof HTMLElement && elements.memberActions.contains(activeEl)));
     const rebuild = !sameNode || (!preserveActions && renderedActionSignature !== actionSignature);
     if (rebuild) {
@@ -1011,19 +1035,21 @@ export function createMemberView(ctx: ViewContext, actions: {
       disposeTranscript();
       const latest = node.logs.at(-1);
       if (!expanded) content.append(latest
-        ? createMarkdownElement([latest.tool, latest.label].filter(Boolean).join(" · "), { compact: true, maxChars: 240 })
-        : note("暂无动态。"));
+        ? createMarkdownElement([latest.tool, resolveBackendText((latest as typeof latest & { label_i18n?: unknown }).label_i18n, latest.label)].filter(Boolean).join(" · "), { compact: true, maxChars: 240 })
+        : setReaderCopy(note(""), null, () => t("memberDetail.renderMemberView.note")));
       return;
     }
     if (!expanded) {
       if (memberTranscript) disposeTranscript();
-      if (!content.childElementCount) content.append(note("正在读取最新动态…"));
-      void refreshPreview(node, token);
+      if (!content.childElementCount) content.append(setReaderCopy(note(""), null, () => t("memberDetail.renderMemberView.note2")));
+      if (localeOnly) { if (previewPayload !== undefined) paintPreview(); }
+      else void refreshPreview(node, token);
       return;
     }
     const existing = memberTranscript;
     if (existing?.id === node.id && existing.token === token) {
-      if (state.statusKind === "none") void existing.view.refresh();
+      if (localeOnly) existing.view.refreshLocale();
+      else if (state.statusKind === "none") void existing.view.refresh();
       return;
     }
     disposeTranscript();
@@ -1095,18 +1121,18 @@ export function createMemberView(ctx: ViewContext, actions: {
     // before the optimistic banner moves the draft into a send.
     const live = findNode(node.id);
     if (!live || live.kind !== "external" || live.created_at !== node.created_at || !live.can_message) {
-      showToast("该成员当前状态已变化，消息未发送。", "error");
+      showToast(t("memberDetail.sendMessageToNode.showToast"), "error");
       return;
     }
     const key = draftKey(node);
     const original = state.drafts[key] ?? "";
     const draft = original.trim();
     if (draft === "") {
-      showToast("消息不能为空。", "error");
+      showToast(t("memberDetail.sendMessageToNode.showToast2"), "error");
       return;
     }
     if (draft.length > MAX_MESSAGE_LENGTH) {
-      showToast("消息超过 " + MAX_MESSAGE_LENGTH + " 字符。", "error");
+      showToast(t("memberDetail.sendMessageToNode.showToast3", { maxCharacters: MAX_MESSAGE_LENGTH }), "error");
       return;
     }
     const version = state.selectionVersion;
@@ -1128,7 +1154,7 @@ export function createMemberView(ctx: ViewContext, actions: {
       const msgText = el("span");
       msgText.textContent = draft;
       const tag = el("span", "member-optimistic-tag");
-      tag.textContent = "发送中…";
+      setReaderCopy(tag, null, () => t("memberDetail.sendMessageToNode.tagTextContent"));
       optimisticEl.append(msgText, tag);
       elements.memberBody.append(optimisticEl);
       const activeInput = elements.memberActions.querySelector<HTMLTextAreaElement>("textarea[data-message-input]");
@@ -1143,11 +1169,11 @@ export function createMemberView(ctx: ViewContext, actions: {
       if (state.destroyed || !sameMember()) return;
       if (result.isError) {
         optimisticEl?.remove();
-        showToast("消息发送失败。", "error");
+        showToast(t("memberDetail.sendMessageToNode.showToast4"), "error");
       } else {
         if (optimisticEl) {
           const tag = optimisticEl.querySelector<HTMLElement>(".member-optimistic-tag");
-          if (tag) tag.textContent = "已入队";
+          if (tag) setReaderCopy(tag, null, () => t("memberDetail.sendMessageToNode.tagTextContent2"));
           window.setTimeout(() => {
             if (!state.destroyed) optimisticEl?.remove();
           }, 2200);
@@ -1155,12 +1181,12 @@ export function createMemberView(ctx: ViewContext, actions: {
         if (version === state.selectionVersion && state.selectedNodeId === node.id) {
           void memberTranscript?.view.refresh();
         }
-        showToast(state.deliveryMode === "steering" ? "已发送立刻纠偏指令。" : "已加入本轮后补充队列。", "ok");
+        showToast(state.deliveryMode === "steering" ? t("memberDetail.sendMessageToNode.showToast5") : t("memberDetail.sendMessageToNode.showToast6"), "ok");
       }
     } catch {
       if (!state.destroyed) {
         optimisticEl?.remove();
-        if (sameMember()) showToast("消息发送失败。", "error");
+        if (sameMember()) showToast(t("memberDetail.sendMessageToNode.showToast4"), "error");
       }
     } finally {
       if (!state.destroyed) {
@@ -1189,7 +1215,7 @@ export function createMemberView(ctx: ViewContext, actions: {
     const original = state.relayDrafts[key] ?? "";
     const draft = original.trim();
     if (draft === "") {
-      showToast("转达内容不能为空。", "error");
+      showToast(t("memberDetail.relayToLead.showToast"), "error");
       return;
     }
     const draftVersions = state.relayDraftVersions;
@@ -1204,13 +1230,13 @@ export function createMemberView(ctx: ViewContext, actions: {
     syncActionAvailability(node);
     let sentOk = false;
     try {
-      const text = "通过宿主转达给 " + node.label + "：" + draft.slice(0, MAX_RELAY_LENGTH);
+      const text = t("memberDetail.relayPrompt", { member: node.label, draft: draft.slice(0, MAX_RELAY_LENGTH) });
       if (!await deliverHostMessage(app, state.sidecarBridge, text)) throw new Error("unavailable");
       sentOk = true;
       if (state.destroyed || !sameMember()) return;
-      showToast("转达请求已交给宿主。", "ok");
+      showToast(t("memberDetail.relayToLead.showToast2"), "ok");
     } catch {
-      if (!state.destroyed && sameMember()) showToast("转达失败：未连接宿主或宿主不可用，草稿已保留。", "error");
+      if (!state.destroyed && sameMember()) showToast(t("memberDetail.relayToLead.showToast3"), "error");
     } finally {
       if (!state.destroyed) {
         const restoredSession = state.relayDraftVersions !== draftVersions && (!state.snapshot || isCurrentMember(node.id, key, state.sessionGeneration));
@@ -1231,7 +1257,7 @@ export function createMemberView(ctx: ViewContext, actions: {
     const live = findNode(node.id);
     if (!live || live.kind !== "external" || live.created_at !== node.created_at || !live.can_kill) {
       resetKillArm();
-      showToast("该成员当前无法中止；请刷新后重试。", "error");
+      showToast(t("memberDetail.requestKill.showToast"), "error");
       return;
     }
     const now = Date.now();
@@ -1255,10 +1281,10 @@ export function createMemberView(ctx: ViewContext, actions: {
         view_token: token, ...memberTarget(live), action: "kill",
       });
       if (!current()) return;
-      if (result.isError) showToast("中止请求失败。", "error");
-      else showToast("中止请求已发送。", "ok");
+      if (result.isError) showToast(t("memberDetail.requestKill.showToast2"), "error");
+      else showToast(t("memberDetail.requestKill.showToast3"), "ok");
     } catch {
-      if (current()) showToast("中止请求失败。", "error");
+      if (current()) showToast(t("memberDetail.requestKill.showToast2"), "error");
     }
     if (current() && state.selectedNodeId === node.id) {
       if (state.surface === "member") renderMemberView(true);
@@ -1282,5 +1308,11 @@ export function createMemberView(ctx: ViewContext, actions: {
     });
   }
 
-  return { renderMemberView, syncMemberWorktree, syncComposerDraft, resetKillArm, closeMember, continueBlockedNode };
+  function refreshMemberLocale(): void {
+    if (state.surface !== "member") return;
+    renderMemberView(false, true);
+    refreshReaderCopy(elements.viewMember);
+  }
+
+  return { renderMemberView, refreshMemberLocale, syncMemberWorktree, syncComposerDraft, resetKillArm, closeMember, continueBlockedNode };
 }

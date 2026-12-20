@@ -14,7 +14,9 @@ import {
 import { memberContinuationEvidenceOf } from "../src/external/member-capabilities.js";
 import { readAvatarAccent } from "./avatar-view.js";
 import { registerSnapshotCompleteness, type NodeCompleteness } from "./attention.js";
-import { planDecisionSourceOf, reviewHistorySourceOf } from "./review-sections.js";
+import { planDecisionSourceOf, resolveBackendText, reviewHistorySourceOf } from "./review-sections.js";
+
+export { resolveBackendText } from "./review-sections.js";
 
 const MAX_NODES = 160;
 const MAX_EDGES = 320;
@@ -254,6 +256,19 @@ function readUsage(value: unknown): UiNode["usage"] | null {
   };
 }
 
+export function backendMessage(value: unknown, fallback = ""): string {
+  const payload = readRecord(value);
+  const legacy = typeof payload?.message === "string" && payload.message.length ? payload.message : fallback;
+  return resolveBackendText(readRecord(payload?.details)?.message_i18n ?? payload?.message_i18n, legacy);
+}
+
+// Keep descriptors separate from legacy text: routing, inference and scope checks
+// still use the exact legacy fields. Validate keys at the presentation boundary.
+function descriptorField<K extends string>(record: Record<string, unknown>, key: K): Partial<Record<K, unknown>> {
+  const descriptor = readRecord(record[key]);
+  return descriptor && typeof descriptor.key === "string" ? { [key]: descriptor } as Record<K, unknown> : {};
+}
+
 function readLogs(value: unknown, max: number): UiLog[] {
   if (!Array.isArray(value)) return [];
   const logs: UiLog[] = [];
@@ -267,6 +282,7 @@ function readLogs(value: unknown, max: number): UiLog[] {
       at,
       state: readActivityState(entry.state),
       label: readString(entry.label),
+      ...descriptorField(entry, "label_i18n"),
       tool: readString(entry.tool) || undefined,
       scope_conflict_task_ids: readStringList(entry.scope_conflict_task_ids, MAX_TASK_CHIPS),
     });
@@ -305,6 +321,10 @@ function readNode(value: unknown): { node: UiNode; completeness: NodeCompletenes
     ...(cost === undefined ? {} : { cost_usd: cost }),
     ...(node.cost_partial === true ? { cost_partial: true } : {}),
     block_reason: readString(node.block_reason) || undefined,
+    ...descriptorField(node, "block_reason_i18n"),
+    ...descriptorField(node, "reason_i18n"),
+    ...(typeof node.subtitle === "string" ? { subtitle: readString(node.subtitle) } : {}),
+    ...descriptorField(node, "subtitle_i18n"),
     read_only: readBool(node.read_only) || undefined,
     can_message: readBool(node.can_message),
     can_kill: readBool(node.can_kill),
@@ -378,6 +398,7 @@ function readTask(value: unknown): UiTaskRead | null {
     artifact_paths: readArtifactPaths(task.artifact_paths),
     output: readString(task.output) || undefined,
     status_reason: readString(task.status_reason) || undefined,
+    ...descriptorField(task, "status_reason_i18n"),
     verify_cmd: readString(task.verify_cmd) || undefined,
     verify_failures: Math.max(0, Math.round(readNumber(task.verify_failures, 0))) || undefined,
     review_model: readString(task.review_model) || undefined,
@@ -473,6 +494,7 @@ function readEvent(value: unknown): UiEvent | null {
     id,
     at,
     label,
+    ...descriptorField(event, "label_i18n"),
     kind: kind === "claim" || kind === "complete" || kind === "tool" || kind === "message"
       || kind === "conflict" || kind === "plan" ? kind : undefined,
     member_id: readString(event.member_id) || undefined,

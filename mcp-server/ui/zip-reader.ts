@@ -1,3 +1,4 @@
+import { t } from "./i18n/index.js";
 import { AVATAR_PACK_ID_PATTERN, AVATAR_PACK_LIMITS } from "../src/ui/contract.js";
 
 const MAX_ARCHIVE = 8 * 1024 * 1024; // Includes compression and ZIP records; checked before opening the Blob.
@@ -16,17 +17,17 @@ const UTF8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const CP437 = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■ ";
 
 const MESSAGE = {
-  aborted: "已取消读取 ZIP。",
-  archiveLimit: "ZIP 文件不能超过 8 MiB。",
-  entryCount: "ZIP 内最多允许 128 个条目（含目录和附带文件）。",
-  entryLimit: "ZIP 内每个条目解压后不能超过 128 KiB。",
-  totalLimit: "ZIP 内条目解压后的总大小不能超过 4 MiB。",
-  corrupt: "ZIP 文件不完整或校验失败。",
-  unsupported: "仅支持未加密、非分卷、非 ZIP64 的普通 ZIP 文件（Store 或 Deflate）。",
-  browser: "当前浏览器不支持读取 Deflate ZIP，请改用无压缩（Store）ZIP。",
-  path: "ZIP 内含不安全的路径或重复条目。",
-  layout: "请将包清单和图片放在 ZIP 根层，或放在一个与皮肤包 ID 一致的顶层目录中。",
-  manifest: "ZIP 内须有一份有效的 pack.json 皮肤包清单。",
+  aborted: "avatarZip.aborted",
+  archiveLimit: "avatarZip.archiveLimit",
+  entryCount: "avatarZip.entryCount",
+  entryLimit: "avatarZip.entryLimit",
+  totalLimit: "avatarZip.totalLimit",
+  corrupt: "avatarZip.corrupt",
+  unsupported: "avatarZip.unsupported",
+  browser: "avatarZip.browser",
+  path: "avatarZip.path",
+  layout: "avatarZip.layout",
+  manifest: "avatarZip.manifest",
 } as const;
 
 export class AvatarZipError extends Error {
@@ -36,8 +37,12 @@ export class AvatarZipError extends Error {
   }
 }
 
+export function avatarZipErrorText(error: AvatarZipError): string {
+  return error.code ? t(MESSAGE[error.code]) : error.message;
+}
+
 function fail(code: keyof typeof MESSAGE): never {
-  throw new AvatarZipError(MESSAGE[code], code);
+  throw new AvatarZipError(t(MESSAGE[code]), code);
 }
 
 function checkAbort(signal?: AbortSignal): void {

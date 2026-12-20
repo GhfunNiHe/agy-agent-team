@@ -1,8 +1,17 @@
 // Isolated Edge + a real stdio server; no connection to an installed plugin or user boards.
 import assert from 'node:assert/strict';
+import { setSmokeLocale, smokeCopy, smokeLocale } from "./smoke-zip-import-fixture.mjs";
 import { withSettingsFixture } from './settings-smoke-fixture.mjs';
 
 await withSettingsFixture(async ({ frame, wait, tool, first, firstToken, secondToken, click, focus, key, set, width, cdp, calls }) => {
+  if (smokeLocale) {
+    await wait(() => frame(() => shown($('#settings-btn'))), 'settings available after bootstrap');
+    await click("#settings-btn");
+    await click("#settings-tab-appearance");
+    await setSmokeLocale({ frame, set, wait });
+    await click("#settings-back");
+  }
+  const copy = await smokeCopy(frame);
   await wait(() => frame(() => $('#board-trigger-label')?.textContent === 'settings-a' && $('#sync').hidden), 'first snapshot');
   const size = (px, height = 560) => frame(async (px, height) => {
     const w = d.defaultView;
@@ -209,7 +218,7 @@ await withSettingsFixture(async ({ frame, wait, tool, first, firstToken, secondT
   const external = '.node[data-kind=external]';
   await wait(() => frame(s => shown($(s)), external), 'external teammate');
   await detail(external, external, '#member-shell');
-  assert(await frame(() => !$('.member-worktree, .worktree-actions') && !$('#member-actions').textContent.includes('冲突预检')));
+  assert(await frame(label => !$('.member-worktree, .worktree-actions') && !$('#member-actions').textContent.includes(label), copy('worktree.merge.build.checkBtn')));
   await key('Escape'); await closed(); await pointer();
   await click('#settings-btn'); await click(pref);
   assert.equal(await frame(k => d.defaultView.localStorage.getItem(k), prefKey), 'true');
@@ -220,14 +229,14 @@ await withSettingsFixture(async ({ frame, wait, tool, first, firstToken, secondT
     const bar = $('#member-actions .worktree-actions');
     return [bar?.querySelector('select')?.value, ...Array.from(bar?.querySelectorAll('button') ?? [], b => b.textContent)];
   });
-  assert.deepEqual(toolbar, ['squash', '冲突预检', '合入主工作区']);
+  assert.deepEqual(toolbar, ["squash", copy("worktree.merge.build.checkBtn"), copy("worktree.merge.build.mergeBtn")]);
   // The parent window has the same origin. Use genuine storage events, not a synthetic DOM click.
   const mirror = async (value, selector) => {
     await frame((k, on) => window.localStorage.setItem(k, String(on)), prefKey, value);
     await wait(() => frame((s, on, pref) => Boolean($(s)) === on && $(pref).checked === on, selector, value, pref), 'live toolbar preference');
   };
   await mirror(false, '.member-worktree');
-  assert(await frame(() => !$('#member-actions .worktree-actions') && !$('#member-actions').textContent.includes('不删除分支')));
+  assert(await frame(label => !$('#member-actions .worktree-actions') && !$('#member-actions').textContent.includes(label), copy('worktree.merge.build.status')));
   await mirror(true, '.member-worktree');
   await key('Escape'); await closed(); await pointer();
   await click(`.task-card[data-task-id="${owned.id}"] .task-main`);
@@ -249,6 +258,7 @@ await withSettingsFixture(async ({ frame, wait, tool, first, firstToken, secondT
       return opened && $('#drawer').hidden && $('#scrim').hidden && !$('#app').inert;
     });
     assert(result, reason);
+    await wait(() => frame(() => $('#board').dataset.layout === 'kanban' && d.querySelectorAll('.kanban-col').length === 3), `${reason}: board restored after closing drawer`);
     const next = await filter('pending');
     assert.deepEqual(next, { pill: [], columns: [['pending', []]] }, reason);
     await filter('all');
@@ -265,6 +275,7 @@ await withSettingsFixture(async ({ frame, wait, tool, first, firstToken, secondT
   await set('#avatar-active-pack', logo);
   await wait(() => frame(logo => $('#avatar-active-pack').value === logo && !$('#avatar-active-pack').disabled
     && d.querySelectorAll('.as-thumbnail').length >= 10 && $('#avatar-pack-delete').hidden, logo), 'built-in logos');
+  await wait(() => frame(() => d.documentElement.clientWidth === 360 && $('#app').dataset.width === 'tight'), '360px settings layout');
   const bottom = await frame(() => {
     const stage = $('#stage'); stage.scrollTop = stage.scrollHeight;
     return [stage.scrollTop > 0, $('#settings-avatars').getBoundingClientRect().bottom <= d.defaultView.innerHeight, stage.scrollWidth <= stage.clientWidth];
@@ -275,14 +286,14 @@ await withSettingsFixture(async ({ frame, wait, tool, first, firstToken, secondT
   await focus('#board-trigger'); await key('ArrowDown');
   assert(await frame(() => d.activeElement.matches('.board-option-select') && !$('.board-option button button') && Boolean($('.board-option > .board-option-archive'))));
   const menuStart = calls.length;
-  await click('.board-option-archive[title="归档看板 settings-b"]');
+  await click('.board-option[data-board-id="settings-b"] .board-option-archive');
   await wait(() => frame(() => shown($('.toast-undo')) && $('#toast').textContent.includes('settings-b')), 'archive a different board');
   const isArchived = async token => (await tool('team_ui_get_snapshot', { view_token: token })).body.archived;
   assert.equal(await isArchived(secondToken), true);
   assert.equal(await isArchived(firstToken), false);
   assert.equal(await frame(() => $('#board-trigger-label').textContent), 'settings-a');
   await click('.toast-undo');
-  await wait(() => frame(() => $('#toast').textContent.includes('已恢复看板「settings-b」')), 'undo archive');
+  await wait(() => frame(label => $('#toast').textContent.includes(label), copy('chrome.board.restored', { boardId: 'settings-b' })), 'undo archive');
   assert.equal(await isArchived(secondToken), false);
   assert.equal(await frame(() => $('#board-trigger-label').textContent), 'settings-a');
   assert.equal(calls.slice(menuStart).some(call => call.name === 'team_ui_select_board'), false);
@@ -433,17 +444,17 @@ await withSettingsFixture(async ({ frame, wait, tool, first, firstToken, secondT
   assert.equal(calls.filter(call => call.name === 'team_ui_task_diff').length, diffAfterRefresh, 'the diff is cached per task revision');
 
   // P1-07: recovery copy hands the task to a new member, never claims an in-place switch.
-  const retryView = await frame(() => {
+  const retryView = await frame(configureLabel => {
     const drawer = $('#drawer');
     const sections = [...drawer.querySelectorAll('.detail-section')].map(section => section.querySelector('.section-title')?.textContent ?? '');
     return { sections, text: drawer.textContent,
       lead: Boolean(drawer.querySelector('[data-focus-key=lead-handoff]')),
       retry: Boolean(drawer.querySelector('[data-focus-key=retry]')),
-      configure: drawer.textContent.includes('配置外部模型后可在此一键换模型重试') };
-  });
-  assert(retryView.sections.some(title => title.includes('恢复与重试')), `recovery section for an in-progress external task: ${retryView.sections}`);
-  assert(!retryView.text.includes('原地'), 'retry copy never claims an in-place switch');
-  assert(!retryView.text.includes('并停止当前负责人'), 'retry copy never promises the old member stops');
+      configure: drawer.querySelector('[data-section=recovery]')?.textContent.includes(configureLabel) };
+  }, copy('taskRetry.retryUnavailableNote.copy'));
+  assert(retryView.sections.some(title => title === copy('taskRetry.sectionTitle')), `recovery section for an in-progress external task: ${retryView.sections}`);
+  assert(!/原地|in.place/i.test(retryView.text), 'retry copy never claims an in-place switch');
+  assert(!/并停止当前负责人|stops? the (current|old) (owner|member)/i.test(retryView.text), 'retry copy never promises the old member stops');
   assert(retryView.lead || retryView.retry || retryView.configure, 'manual Lead hand-off or the configure hint stays available');
   await key('Escape'); await closed();
   console.log('P2-12 refresh, P2-17 retarget/reopen, P2-18 motion hand-off and P1-07 retry copy OK');

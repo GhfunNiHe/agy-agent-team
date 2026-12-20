@@ -1,7 +1,7 @@
 import type { ApprovalState } from "./view-context.js";
 import { localizeText, t, type I18nKey } from "./i18n/index.js";
 import { type ViewContext, type SettingsTab, type ConnectionScope, type ConnectionTab, store, CREW_COMPACT_KEY } from "./view-context.js";
-import { createModelSettingsPanel } from "./model-settings.js";
+import { bindSettingsCopy, createModelSettingsPanel, refreshSettingsCopy, settingsDescriptorText, type SettingsCopy } from "./model-settings.js";
 import { createWebSettingsPanel } from "./web-settings.js";
 import { readConnectionDiagnosticError } from "./connection-diagnostic.js";
 import { createAvatarSettingsPanel, type AvatarPackAction } from "./avatar-settings.js";
@@ -46,7 +46,7 @@ export function createSettingsView(ctx: ViewContext, actions: {
 
   const { refreshAppearanceLocale, setHostContext, onThemeChange, applySurfaceStyle, syncThemeSettingsUi, calibrateSurfaceStyle, disposeAppearance } = createAppearanceView(ctx);
   const {
-    hasPolicyDraft, loadRuntimePolicy, invalidateRuntimePolicy, refreshRuntimePolicyPreview, promoteConfirmedWorkspaceDraft,
+    hasPolicyDraft, loadRuntimePolicy, invalidateRuntimePolicy, refreshRuntimePolicyPreview, refreshRuntimePolicyLocale, promoteConfirmedWorkspaceDraft,
   } = createRuntimePolicyView(ctx, { applySurfaceStyle, runPoll });
   // One shared lens per tab track; attach only measures geometry, so hidden panels stay cheap.
   const settingsTabsTrack = elements.tabs[0]?.parentElement ?? null;
@@ -127,7 +127,7 @@ export function createSettingsView(ctx: ViewContext, actions: {
       actionGeneration++;
       elements.doctorRunBtn.disabled = false;
       elements.worktreeGcBtn.disabled = false;
-      setText(elements.doctorSummary, t("settings.doctor.initialSummary"));
+      setDoctorSummary(() => t("settings.doctor.initialSummary"));
       elements.doctorList.replaceChildren();
       setText(elements.boardMaintenanceNote, "");
       state.sidecarEnableArmed = state.sidecarEnabling = false;
@@ -536,15 +536,28 @@ export function createSettingsView(ctx: ViewContext, actions: {
     return false;
   }
 
+  function setDoctorSummary(copy: SettingsCopy): void {
+    // Dynamic reports and errors replace the template fallback.
+    elements.doctorSummary.removeAttribute("data-i18n");
+    bindSettingsCopy(elements.doctorSummary, "textContent", copy);
+  }
+
+  function doctorErrorCopy(payload: Record<string, unknown> | null, fallback: I18nKey): string {
+    const error = readRecord(payload?.error);
+    const details = readRecord(error?.details) ?? readRecord(payload?.details);
+    const message = readString(error?.message) || readString(payload?.message) || t(fallback);
+    return settingsDescriptorText(details?.message_i18n,
+      settingsDescriptorText(error?.message_i18n ?? payload?.message_i18n, message));
+  }
+
   function renderDoctorReport(payload: Record<string, unknown>): void {
     const checks = Array.isArray(payload.checks) ? payload.checks : [];
     const overall = readString(payload.overall) || "ok";
     const duration = Math.round(readNumber(payload.duration_ms, 0));
-    const labels: Record<string, string> = { ok: t("settings.doctor.ok"), warn: t("settings.doctor.warn"), error: t("settings.doctor.error") };
-    setText(
-      elements.doctorSummary,
-      t("settings.doctor.summary", { status: labels[overall] ?? overall, duration, channel: payload.runtime_connected === true ? t("settings.doctor.connected") : t("settings.doctor.disconnected") }),
-    );
+    const label = (status: string) => status === "ok" ? t("settings.doctor.ok")
+      : status === "warn" ? t("settings.doctor.warn") : status === "error" ? t("settings.doctor.error") : status;
+    setDoctorSummary(() => t("settings.doctor.summary", { status: label(overall), duration,
+      channel: payload.runtime_connected === true ? t("settings.doctor.connected") : t("settings.doctor.disconnected") }));
     const frag = document.createDocumentFragment();
     for (const raw of checks) {
       const item = readRecord(raw);
@@ -552,21 +565,37 @@ export function createSettingsView(ctx: ViewContext, actions: {
       const card = el("div", "doctor-item");
       const head = el("div", "doctor-item-head");
       const title = el("span", "doctor-item-title");
-      title.textContent = readString(item.title) || readString(item.id);
+      bindSettingsCopy(title, "textContent", () => settingsDescriptorText(item.title_i18n, readString(item.title) || readString(item.id)));
       const status = readString(item.status) || "ok";
       const badge = el("span", "doctor-badge");
       badge.dataset.status = status;
-      badge.textContent = labels[status] ?? status;
+      bindSettingsCopy(badge, "textContent", () => label(status));
       head.append(title, badge);
       const summary = el("p", "doctor-item-summary");
-      summary.textContent = readString(item.summary);
+      bindSettingsCopy(summary, "textContent", () => {
+        const parts = Array.isArray(item.summary_i18n_parts)
+          ? item.summary_i18n_parts.map(part => settingsDescriptorText(part, "")) : [];
+        return parts.length && parts.every(Boolean) ? parts.join(" · ")
+          : settingsDescriptorText(item.summary_i18n, readString(item.summary));
+      });
       card.append(head, summary);
+      const details = readRecord(item.details);
+      const detailCopy = () => settingsDescriptorText(item.details_i18n,
+        readString(item.details) || settingsDescriptorText(details?.wake_ack_meaning_i18n, readString(details?.wake_ack_meaning)));
+      if (detailCopy()) {
+        const detail = el("p", "doctor-item-summary");
+        bindSettingsCopy(detail, "textContent", detailCopy);
+        card.append(detail);
+      }
       const fix = readRecord(item.fix_action);
       const fixId = readString(fix?.id);
-      const fixLabel = readString(fix?.label);
-      if (fixId && fixLabel) {
+      const fixLabel = () => settingsDescriptorText(fix?.label_i18n,
+        settingsDescriptorText(item.fix_action_i18n, readString(fix?.label)));
+      if (fixId && fixLabel()) {
         const row = el("div", "settings-row");
-        row.append(actionButton(fixLabel, () => void runDoctorFix(fixId), "btn btn-ghost"));
+        const button = actionButton(fixLabel(), () => void runDoctorFix(fixId), "btn btn-ghost");
+        bindSettingsCopy(button, "textContent", fixLabel);
+        row.append(button);
         card.append(row);
       }
       frag.append(card);
@@ -579,20 +608,20 @@ export function createSettingsView(ctx: ViewContext, actions: {
     if (!token || state.destroyed) return;
     const isCurrent = settingsActionGuard(token);
     elements.doctorRunBtn.disabled = true;
-    setText(elements.doctorSummary, t("settings.doctor.running"));
+    setDoctorSummary(() => t("settings.doctor.running"));
     try {
       const result = await callServerTool("team_ui_doctor", { view_token: token });
       if (!isCurrent()) return;
       const payload = payloadOf(result);
       if (result.isError || !payload) {
-        setText(elements.doctorSummary, t("settings.doctor.retryLater"));
-        showToast(t("settings.doctor.failed"), "error");
+        setDoctorSummary(() => doctorErrorCopy(payload, "settings.doctor.retryLater"));
+        showToast(doctorErrorCopy(payload, "settings.doctor.failed"), "error");
         return;
       }
       renderDoctorReport(payload);
     } catch {
       if (!isCurrent()) return;
-      setText(elements.doctorSummary, t("settings.doctor.retryLater"));
+      setDoctorSummary(() => t("settings.doctor.retryLater"));
       showToast(t("settings.doctor.failed"), "error");
     } finally {
       if (isCurrent()) elements.doctorRunBtn.disabled = false;
@@ -604,24 +633,26 @@ export function createSettingsView(ctx: ViewContext, actions: {
     if (!token || state.destroyed) return;
     const isCurrent = settingsActionGuard(token);
     elements.doctorRunBtn.disabled = true;
-    setText(elements.doctorSummary, t("settings.doctor.fixing"));
+    setDoctorSummary(() => t("settings.doctor.fixing"));
     try {
       const result = await callServerTool("team_ui_doctor_fix", { view_token: token, action });
       if (!isCurrent()) return;
       const payload = payloadOf(result);
       if (result.isError || !payload) {
-        const msg = readString(readRecord(payload?.error)?.message);
-        setText(elements.doctorSummary, msg || t("settings.doctor.fixFailed"));
-        showToast(msg || t("settings.doctor.fixFailed"), "error");
+        const copy = () => doctorErrorCopy(payload, "settings.doctor.fixFailed");
+        setDoctorSummary(copy);
+        showToast(copy(), "error");
         return;
       }
-      showToast(readString(payload.message) || t("settings.doctor.fixed"), "ok");
+      const copy = () => settingsDescriptorText(payload.message_i18n, readString(payload.message) || t("settings.doctor.fixed"));
+      showToast(copy(), "ok");
       const report = readRecord(payload.report);
       if (report) renderDoctorReport(report);
+      else setDoctorSummary(copy);
       void loadApproval();
     } catch {
       if (!isCurrent()) return;
-      setText(elements.doctorSummary, t("settings.doctor.fixFailed"));
+      setDoctorSummary(() => t("settings.doctor.fixFailed"));
       showToast(t("settings.doctor.fixFailed"), "error");
     } finally {
       if (isCurrent()) elements.doctorRunBtn.disabled = false;
@@ -824,7 +855,10 @@ export function createSettingsView(ctx: ViewContext, actions: {
 
   function refreshLocale(): void {
     refreshAppearanceLocale();
+    refreshRuntimePolicyLocale();
     renderApproval();
+    refreshSettingsCopy(elements.doctorSummary);
+    refreshSettingsCopy(elements.doctorList);
   }
 
   return {

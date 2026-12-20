@@ -1,3 +1,5 @@
+import { setReaderCopy } from "./reading-mode.js";
+import { t } from "./i18n/index.js";
 /*
  * Shared safe Markdown renderer (v0.7.0 M2).
  *
@@ -435,18 +437,19 @@ function codeCard(lang: string, text: string, compact: boolean): HTMLElement {
   const card = el("div", blockClass("tr-code md-code", compact));
   const head = el("div", "tr-code-head md-code-head");
   const kind = el("span", "tr-code-lang md-code-lang");
-  kind.textContent = lang === "" ? "代码" : lang;
+  if (lang === "") setReaderCopy(kind, null, () => t("markdown.codeCard.kindTextContent"));
+  else kind.textContent = lang;
   const button = el("button", "tr-mini-btn md-copy-btn");
   button.type = "button";
-  button.title = "复制代码";
-  button.setAttribute("aria-label", "复制这段代码");
+  setReaderCopy(button, "title", () => t("markdown.codeCard.buttonTitle"));
+  setReaderCopy(button, "aria-label", () => t("markdown.codeCard.setAttribute"));
   const label = el("span", "md-copy-label");
-  label.textContent = "复制";
+  setReaderCopy(label, null, () => t("transcript.copyToolButton.copy"));
   button.append(icon(ICON_COPY), label);
   button.addEventListener("click", () => {
     void copyText(text).then((ok) => {
       if (!button.isConnected) return;
-      setText(label, ok ? "已复制" : "复制失败");
+      setReaderCopy(label, null, () => t(ok ? "transcript.copyToolButton.copyFeedback" : "transcript.copyToolButton.copyFeedback2"));
       button.dataset.tone = ok ? "ok" : "error";
     });
   });
@@ -525,7 +528,7 @@ function truncationNote(shown: number, total: number, compact: boolean): HTMLEle
   const note = el("div", blockClass("md-truncated tr-truncated", compact));
   note.setAttribute("role", "note");
   note.dataset.truncated = "true";
-  note.textContent = "内容较长，已截断：仅显示前 " + shown + " 个字符（原文 " + total + " 个字符）。";
+  setReaderCopy(note, null, () => t("markdown.truncationNote.noteTextContent", { shown, total }));
   return note;
 }
 

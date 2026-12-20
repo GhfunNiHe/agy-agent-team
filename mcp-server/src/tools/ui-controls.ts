@@ -2,6 +2,7 @@ import type { RuntimeControlHandler } from '../runtime-control.js';
 import type { TaskBoard } from '../task-board.js';
 import type { ToolContext } from './context.js';
 import { TeamError } from '../types.js';
+import { uiI18n } from '../ui/display-helpers.js';
 import { z } from 'zod/v4';
 import { realpathSync } from 'node:fs';
 import * as path from 'node:path';
@@ -102,26 +103,26 @@ function assertTaskMergeAccepted(task: {
   readonly review_accepted_revision?: unknown;
 }): void {
   if (task.status !== 'completed') {
-    throw new TeamError('TEAM_CONFLICT', '任务尚未完成，不能合入主工作区。');
+    throw new TeamError('TEAM_CONFLICT', '任务尚未完成，不能合入主工作区。', { message_i18n: uiI18n('backend.uiControl.error.taskIncomplete') });
   }
   // v0.6.3: the board acceptance predicate (accepted) is authoritative because it
   // covers the independent verdict, the accepted revision and the evidence digest.
   // A completed-but-unaccepted task must never reach the merge preflight.
   if (task.accepted === false) {
-    throw new TeamError('TEAM_CONFLICT', '任务尚未通过验收（或验收后又发生了修改），请完成审阅后再合入主工作区。');
+    throw new TeamError('TEAM_CONFLICT', '任务尚未通过验收（或验收后又发生了修改），请完成审阅后再合入主工作区。', { message_i18n: uiI18n('backend.uiControl.error.acceptanceMissing') });
   }
   if (task.accepted === true) return;
   // Legacy shape (no accepted flag): fall back to the review fields.
   const acceptedRevision = task.review_accepted_revision;
   if (typeof acceptedRevision === 'number' && Number.isInteger(acceptedRevision)) {
     if (acceptedRevision !== task.revision) {
-      throw new TeamError('TEAM_CONFLICT', '任务在验收后又发生了修改，请重新验收后再合入。');
+      throw new TeamError('TEAM_CONFLICT', '任务在验收后又发生了修改，请重新验收后再合入。', { message_i18n: uiI18n('backend.uiControl.error.acceptanceStale') });
     }
     return;
   }
   if (typeof task.review_status === 'string'
     && task.review_status !== 'passed' && task.review_status !== 'caught_and_fixed') {
-    throw new TeamError('TEAM_CONFLICT', '任务尚未通过审阅，不能合入主工作区。');
+    throw new TeamError('TEAM_CONFLICT', '任务尚未通过审阅，不能合入主工作区。', { message_i18n: uiI18n('backend.uiControl.error.reviewMissing') });
   }
 }
 
@@ -135,10 +136,10 @@ export function registerUiControls(context: ToolContext, requireView: (token: st
       // Task-scoped merges must be bound to the task's current owner and completion
       // state. A bare member id or an arbitrary path must not smuggle another tree in.
       if (task.owner === null || task.owner === undefined || task.owner === '') {
-        throw new TeamError('TEAM_INVALID_ARGUMENT', '任务还没有归属成员，无法合入成员工作树。');
+        throw new TeamError('TEAM_INVALID_ARGUMENT', '任务还没有归属成员，无法合入成员工作树。', { message_i18n: uiI18n('backend.uiControl.error.taskUnowned') });
       }
       if (args.member_id !== undefined && args.member_id !== task.owner) {
-        throw new TeamError('TEAM_INVALID_ARGUMENT', 'member_id 与任务当前 owner 不一致，请刷新任务后重试。');
+        throw new TeamError('TEAM_INVALID_ARGUMENT', 'member_id 与任务当前 owner 不一致，请刷新任务后重试。', { message_i18n: uiI18n('backend.uiControl.error.ownerMismatch') });
       }
       assertTaskMergeAccepted(task);
     }
@@ -157,12 +158,12 @@ export function registerUiControls(context: ToolContext, requireView: (token: st
           const snapshot = await runtime.status(board, ownerMemberId);
           const createdAt = (snapshot as { created_at?: unknown }).created_at;
           if (typeof createdAt !== 'number' || !Number.isSafeInteger(createdAt) || createdAt < 1) {
-            throw new TeamError('TEAM_CONFLICT', '无法确认任务成员工作树的运行实例身份，请刷新任务后重试。');
+            throw new TeamError('TEAM_CONFLICT', '无法确认任务成员工作树的运行实例身份，请刷新任务后重试。', { message_i18n: uiI18n('backend.uiControl.error.runtimeIdentity') });
           }
           leaseCreatedAt = createdAt;
         } catch (error) {
           if (error instanceof TeamError) throw error;
-          throw new TeamError('TEAM_CONFLICT', '任务成员工作树已失效，无法确认运行实例身份，请刷新任务后重试。');
+          throw new TeamError('TEAM_CONFLICT', '任务成员工作树已失效，无法确认运行实例身份，请刷新任务后重试。', { message_i18n: uiI18n('backend.uiControl.error.leaseExpired') });
         }
       }
     }
@@ -170,22 +171,22 @@ export function registerUiControls(context: ToolContext, requireView: (token: st
       // A task-level merge needs the lease holder, not just an operator-supplied path:
       // only the runtime can prove which tree belongs to the task's current owner.
       if (livePath === undefined || livePath === '') {
-        throw new TeamError('TEAM_CONFLICT', '任务当前没有活动工作树，无法确认工作树归属，请先恢复成员工作树后再合入。');
+        throw new TeamError('TEAM_CONFLICT', '任务当前没有活动工作树，无法确认工作树归属，请先恢复成员工作树后再合入。', { message_i18n: uiI18n('backend.uiControl.error.noActiveWorktree') });
       }
       if (explicitPath !== undefined && canonicalPathKey(explicitPath) !== canonicalPathKey(livePath)) {
-        throw new TeamError('TEAM_INVALID_ARGUMENT', 'worktree_path 与成员当前活动工作树不一致，请刷新后重试。');
+        throw new TeamError('TEAM_INVALID_ARGUMENT', 'worktree_path 与成员当前活动工作树不一致，请刷新后重试。', { message_i18n: uiI18n('backend.uiControl.error.worktreePathMismatch') });
       }
     }
     const worktreePath = task !== undefined ? livePath : (explicitPath ?? livePath);
     if (!worktreePath) {
-      throw new TeamError('TEAM_INVALID_ARGUMENT', 'Provide worktree_path or an active member_id with a worktree.');
+      throw new TeamError('TEAM_INVALID_ARGUMENT', 'Provide worktree_path or an active member_id with a worktree.', { message_i18n: uiI18n('backend.uiControl.error.worktreeRequired') });
     }
     const redact = await verifyRedactorFor(board.workspaceRoot);
     const writeScopes = task ? [...task.write_scopes] : undefined;
     let binding: WorktreeTaskBinding | undefined;
     if (task !== undefined && task.owner) {
       if (leaseCreatedAt === undefined) {
-        throw new TeamError('TEAM_CONFLICT', '无法确认任务成员工作树的运行实例身份，请刷新任务后重试。');
+        throw new TeamError('TEAM_CONFLICT', '无法确认任务成员工作树的运行实例身份，请刷新任务后重试。', { message_i18n: uiI18n('backend.uiControl.error.runtimeIdentity') });
       }
       // P1-06: freeze the complete board key (repository + state + board + task +
       // member generation) so a token issued for one board/instance cannot be
@@ -255,7 +256,7 @@ export function registerUiControls(context: ToolContext, requireView: (token: st
     throw new TeamError(
       'TEAM_CONFLICT',
       '任务在预检后发生了变化（验收、归属、运行实例或工作树），请重新执行冲突预检后再合入。',
-      { confirmation: 'stale', changed },
+      { confirmation: 'stale', changed, message_i18n: uiI18n('backend.uiControl.error.preflightStale') },
     );
   }
 
@@ -293,7 +294,7 @@ export function registerUiControls(context: ToolContext, requireView: (token: st
       }
       case 'team_ui_member_switch_model': {
         const args = validateExternal(uiMemberSwitchModelArgs, rawArgs);
-        if (context.currentRuntime === undefined) throw new TeamError('TEAM_EXTERNAL_MEMBER_NOT_FOUND', 'No live external teammate in this server.');
+        if (context.currentRuntime === undefined) throw new TeamError('TEAM_EXTERNAL_MEMBER_NOT_FOUND', 'No live external teammate in this server.', { message_i18n: uiI18n('backend.uiControl.error.memberNotLive') });
         const runtime = await context.currentRuntime;
         assertActive(signal);
         if (args.expected_created_at !== undefined) runtime.assertMemberGeneration(board, args.member_id, args.expected_created_at);
@@ -302,27 +303,27 @@ export function registerUiControls(context: ToolContext, requireView: (token: st
       }
       case 'team_ui_member_action': {
         const args = validateExternal(uiMemberActionArgs, rawArgs);
-        if (context.currentRuntime === undefined) throw new TeamError('TEAM_EXTERNAL_MEMBER_NOT_FOUND', 'No live external teammate in this server.');
+        if (context.currentRuntime === undefined) throw new TeamError('TEAM_EXTERNAL_MEMBER_NOT_FOUND', 'No live external teammate in this server.', { message_i18n: uiI18n('backend.uiControl.error.memberNotLive') });
         if ((args.action === 'message') !== (args.message !== undefined)) {
-          throw new TeamError('TEAM_INVALID_ARGUMENT', 'Supply a message only for the message action.');
+          throw new TeamError('TEAM_INVALID_ARGUMENT', 'Supply a message only for the message action.', { message_i18n: uiI18n('backend.uiControl.error.messageOnly') });
         }
         if (args.action !== 'message' && args.delivery !== undefined) {
-          throw new TeamError('TEAM_INVALID_ARGUMENT', 'Supply delivery only for the message action.');
+          throw new TeamError('TEAM_INVALID_ARGUMENT', 'Supply delivery only for the message action.', { message_i18n: uiI18n('backend.uiControl.error.deliveryOnly') });
         }
         if (args.action !== 'continue' && args.extra_turns !== undefined) {
-          throw new TeamError('TEAM_INVALID_ARGUMENT', 'Supply extra_turns only for the continue action.');
+          throw new TeamError('TEAM_INVALID_ARGUMENT', 'Supply extra_turns only for the continue action.', { message_i18n: uiI18n('backend.uiControl.error.turnsOnly') });
         }
         if (args.action !== 'continue' && (args.extra_tokens !== undefined || args.extra_cost_usd !== undefined)) {
-          throw new TeamError('TEAM_INVALID_ARGUMENT', 'Supply extra_tokens or extra_cost_usd only for the continue action.');
+          throw new TeamError('TEAM_INVALID_ARGUMENT', 'Supply extra_tokens or extra_cost_usd only for the continue action.', { message_i18n: uiI18n('backend.uiControl.error.budgetsOnly') });
         }
         if (args.extra_turns === undefined && (args.extra_tokens !== undefined || args.extra_cost_usd !== undefined)) {
-          throw new TeamError('TEAM_INVALID_ARGUMENT', 'Supply extra_turns with extra_tokens or extra_cost_usd.');
+          throw new TeamError('TEAM_INVALID_ARGUMENT', 'Supply extra_turns with extra_tokens or extra_cost_usd.', { message_i18n: uiI18n('backend.uiControl.error.budgetsRequireTurns') });
         }
         const runtime = await context.currentRuntime;
         assertActive(signal);
         if (args.expected_created_at !== undefined) runtime.assertMemberGeneration(board, args.member_id, args.expected_created_at);
         if (args.action === 'message' && args.message !== undefined) {
-          if (!args.message.trim()) throw new TeamError('TEAM_INVALID_ARGUMENT', 'Supply a message for the message action.');
+          if (!args.message.trim()) throw new TeamError('TEAM_INVALID_ARGUMENT', 'Supply a message for the message action.', { message_i18n: uiI18n('backend.uiControl.error.messageRequired') });
           const result = await runtime.message(board, {
             memberId: args.member_id,
             message: args.message,
@@ -350,7 +351,7 @@ export function registerUiControls(context: ToolContext, requireView: (token: st
         if (args.path_only) {
           // Resolve from the current board, without probing Git or echoing caller-supplied paths.
           if (!args.member_id || args.worktree_path || args.task_id || args.strategy) {
-            throw new TeamError('TEAM_INVALID_ARGUMENT', 'path_only requires only a member_id.');
+            throw new TeamError('TEAM_INVALID_ARGUMENT', 'path_only requires only a member_id.', { message_i18n: uiI18n('backend.uiControl.error.pathOnly') });
           }
           const runtime = await context.currentRuntime;
           assertActive(signal);
@@ -420,7 +421,7 @@ export function registerUiControls(context: ToolContext, requireView: (token: st
         return { body: { ...result }, text: { pruned: result.pruned, removed: result.removed_paths.length } };
       }
       default:
-        throw new TeamError('TEAM_INVALID_ARGUMENT', 'Unsupported runtime control tool.');
+        throw new TeamError('TEAM_INVALID_ARGUMENT', 'Unsupported runtime control tool.', { message_i18n: uiI18n('backend.uiControl.error.unknownTool') });
     }
   }
 
@@ -434,7 +435,7 @@ export function registerUiControls(context: ToolContext, requireView: (token: st
     assertActive(signal);
     const { workspace_root, board_id, ...args } = rawArgs;
     if (!workspace_root || typeof workspace_root !== 'string' || !board_id || typeof board_id !== 'string') {
-      throw new TeamError('TEAM_INVALID_ARGUMENT', 'workspace_root and board_id are required.');
+      throw new TeamError('TEAM_INVALID_ARGUMENT', 'workspace_root and board_id are required.', { message_i18n: uiI18n('backend.uiControl.error.bindingRequired') });
     }
     const board = await boardFor({ workspace_root, board_id }, signal);
     const { body } = await dispatch(name, board, args, signal);

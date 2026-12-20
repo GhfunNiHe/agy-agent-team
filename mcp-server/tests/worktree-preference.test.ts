@@ -125,6 +125,7 @@ type PrefApi = {
     listener: (enabled: boolean) => void,
     options?: { window?: FakeWindow | null; document?: FakeDocument | null },
   ): () => void;
+  setLocale(locale: "en" | "zh-CN"): void;
   createManualWorktreeControls(ctx: unknown, task: unknown): Control | null;
 };
 
@@ -137,6 +138,7 @@ beforeAll(async () => {
       contents: [
         'export * from "./worktree-preference.ts";',
         'export * from "./worktree-controls.ts";',
+        'export { setLocale } from "./i18n/index.ts";',
       ].join("\n"),
     },
     platform: "browser", target: "es2022", bundle: true, globalName: "WorktreeUi", format: "iife", write: false,
@@ -602,11 +604,9 @@ describe("optional manual Worktree toolbar (v0.6.2 #4)", () => {
     await delay(0);
     stagedControls.merge.fire("click");
     await delay(0);
-    expect(stagedControls.status.textContent).toContain("已暂存");
-    expect(stagedControls.status.textContent).toContain("尚未提交");
-    expect(stagedControls.status.textContent).toContain("git status");
+    expect(stagedControls.status.textContent).toBe("已将改动 squash 暂存到主工作区，尚未提交。请检查 git status 后提交。");
     expect(stagedMount.showToast).toHaveBeenCalledWith(
-      "已暂存（尚未提交）：已将改动 squash 暂存到主工作区，尚未提交。请检查 git status 后提交。", "ok",
+      stagedControls.status.textContent, "ok",
     );
     expect(stagedControls.merge.textContent).toBe("合入主工作区");
 
@@ -758,9 +758,25 @@ describe("optional manual Worktree toolbar (v0.6.2 #4)", () => {
     });
     ruControls.merge.fire("click");
     await delay(0);
-    expect(ruControls.status.textContent).toContain("合入结果待核实");
-    expect(ruControls.status.textContent).toContain("合入结果状态未知");
-    expect(ruControls.status.textContent).toContain("切勿自动重试或强制回滚");
+    expect(ruControls.status.textContent).toBe("合入结果状态未知 请先核实主工作区 HEAD、暂存区与工作区（git status）及合入标记（MERGE_HEAD / SQUASH_MSG），切勿自动重试或强制回滚。");
+    expect(rejectedUncertainMount.showToast).toHaveBeenCalledWith(ruControls.status.textContent, "error");
+  });
+
+  it("preserves an English legacy verification warning without duplicate guidance", async () => {
+    api.setLocale("en");
+    try {
+      const message = "Merge outcome requires verification. Check HEAD, git status, MERGE_HEAD and SQUASH_MSG; do not auto-retry or force rollback.";
+      const mount = mountToolbar({ mergeResult: { structuredContent: { merged: false, error: { message } } } });
+      const { merge, status } = toolbarControls(mustElement(mount.element));
+      merge.fire("click");
+      await delay(0);
+      merge.fire("click");
+      await delay(0);
+      expect(status.textContent).toBe(message);
+      expect(mount.showToast).toHaveBeenCalledWith(message, "error");
+    } finally {
+      api.setLocale("zh-CN");
+    }
   });
 
   it("clears an armed confirmation when a subsequent pre-check rejects and re-checks on next merge click (R19 P2-2)", async () => {

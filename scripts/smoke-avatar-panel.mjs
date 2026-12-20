@@ -16,6 +16,7 @@ import { crc32, deflateSync } from "node:zlib";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { ListRootsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { setSmokeLocale, smokeCopy, smokeLocale } from "./smoke-zip-import-fixture.mjs";
 import { closeFixtureBrowser, finishFixture, removeScratchDir } from "./smoke-cleanup.mjs";
 
 const project = fileURLToPath(new URL("../", import.meta.url));
@@ -26,7 +27,7 @@ const states = ["idle", "thinking", "reading", "coding", "running_cmd", "messagi
 const fixturePack = "fixture-original";
 const capacityPack = "fixture-eight";
 const dollPack = "chibi-doll";
-const dollName = "Q 版模型娘（默认）";
+let dollName, copy;
 // Pinned from antigravity-chibi-doll-pack.zip; the smoke test does not require the download.
 const dollDigests = {
   claude: "a8ded1412d1cbbe5bc5390667bb6ed2d85d6fcb3dd6eb2fff8dd1e3169daab1a",
@@ -494,7 +495,7 @@ async function checkRemovedSections() {
   assert.equal(await frame(() => d.querySelectorAll("#avatar-active-pack").length), 1, "The avatar pack selection should be a single control");
   assert.equal(await frame(() => Boolean($("#avatar-zip-details")) && !$("#avatar-zip-details").open), true,
     "ZIP import section should be collapsed by default");
-  assert((await frame(() => $("#avatar-zip-destination")?.textContent ?? "")).includes("全局"),
+  assert((await frame(() => $("#avatar-zip-destination")?.textContent ?? ""))=== copy("avatarSettings.updateBusy.zipDestinationTextContent"),
     "ZIP imports should always target the global scope");
   assert.equal(await frame(() => d.querySelectorAll("#avatar-zip-overwrite").length), 1, "The overwrite option is missing");
   assert.equal(await frame(() => d.querySelectorAll("#avatar-pack-preview .as-preview-avatar").length), 1,
@@ -699,7 +700,7 @@ async function checkTopology(width, externalId, expectedRows) {
   assert(layout.anchors[0]?.id === workerId || layout.anchors[0]?.id === reviewerId, "An idle teammate precedes the active teammates");
   for (const anchor of layout.anchors) {
     assert(anchor.y > layout.leadBottom && /^M[\s\d.,-]+C[\s\d.,-]+$/i.test(anchor.curve), `Bad Lead cubic path: ${anchor.curve}`);
-    assert.match(anchor.text, anchor.kind === "native" ? /原生/ : /fixture-model/);
+    assert(anchor.text.includes(anchor.kind === "native" ? copy("topology.kind.native") : "fixture-model"));
   }
 }
 
@@ -862,7 +863,9 @@ async function checkNarrowTasks(tasks) {
       filters: [...d.querySelectorAll("#board-filters .board-filter")].map((button) => ({
         filter: button.dataset.filter, label: button.querySelector(".board-filter-label").textContent,
         count: button.querySelector(".board-filter-count").textContent, y: Math.round(button.getBoundingClientRect().top),
+        width: button.getBoundingClientRect().width,
       })),
+      filterWidth: $("#board-filters").clientWidth,
     };
   }, taskSelector(tasks.worker.id));
   assert.equal(measure.layout, "list");
@@ -873,9 +876,10 @@ async function checkNarrowTasks(tasks) {
   assert(!measure.clipped, "The representative two-line title is clipped");
   assert.deepEqual(measure.states, ["in_progress", "in_progress", "in_progress", "pending", "pending", "completed"]);
   assert.deepEqual(measure.filters.map(({ filter, label, count }) => [filter, label, count]), [
-    ["all", "全部", "(6)"], ["in_progress", "进行中", "(3)"], ["pending", "待办", "(2)"], ["completed", "已完成", "(1)"],
+    ["all", copy("board.filter.all"), "(6)"], ["in_progress", copy("board.status.inProgress"), "(3)"],
+    ["pending", copy("board.status.pending"), "(2)"], ["completed", copy("board.status.completed"), "(1)"],
   ]);
-  assert.equal(new Set(measure.filters.map(({ y }) => y)).size, 1, "Narrow task status chips wrap unexpectedly");
+  assert.equal(new Set(measure.filters.map(({ y }) => y)).size, 1, `Narrow task status chips wrap unexpectedly: ${measure.filterWidth}px ${JSON.stringify(measure.filters)}`);
   for (const [filter, ids] of [["pending", [tasks.ready.id, tasks.blocked.id]], ["in_progress", [tasks.worker.id, tasks.review.id, tasks.workerExtra.id]],
     ["completed", [tasks.completed.id]]]) {
     await click(filterControl(filter));
@@ -938,7 +942,7 @@ async function checkBoardFocus(tasks) {
     first: [...d.querySelectorAll('#board [data-col-key="in_progress"] .task-row')].slice(0, 2).map((row) => row.dataset.taskId),
     label: $("#board-focus-label")?.textContent, dimmed: $(reviewer)?.classList.contains("is-dimmed"),
   }), taskSelector(tasks.review.id));
-  assert.match(spotlight.label, /已聚焦/);
+  assert(spotlight.label.startsWith(copy("board.focus.active").split("{member}")[0]));
   assert.equal(spotlight.dimmed, true);
   assert.deepEqual(new Set(spotlight.first), new Set([tasks.worker.id, tasks.workerExtra.id]));
   await click("#board-focus-clear");
@@ -968,7 +972,7 @@ async function checkLiveActivity(viewToken, tasks) {
     const task = tasks.find(({ id }) => id === event?.task_id);
     if (task && (event.kind === "claim" || event.kind === "complete")) {
       const id = task.id.replace(/^task-(?=[0-9]+$)/, "");
-      return `${event.kind === "claim" ? "认领" : "完成"} #${id} ${task.subject}`;
+      return `${copy(event.kind === "claim" ? "activity.activityDescription.taskAction" : "activity.activityDescription.taskAction2")} #${id} ${task.subject}`;
     }
     return event?.label;
   };
@@ -993,7 +997,7 @@ async function checkLiveActivity(viewToken, tasks) {
   assert.equal(latest?.task_id, completed.id, "Completion must be the latest event for the touched task");
   assert.equal(latest?.kind, "complete", "A fallback member log obscured the completion event");
   const id = completed.id.replace(/^task-(?=[0-9]+$)/, "");
-  const next = `完成 #${id} ${completed.subject}`;
+  const next = `${copy("activity.activityDescription.taskAction2")} #${id} ${completed.subject}`;
   assert.notEqual(next, label);
   await wait(() => summaryIncludes(next), "collapsed activity refreshes with the localized completion and task title");
   await click("#activity-toggle");
@@ -1175,18 +1179,16 @@ async function checkPlanBanner() {
   await setWidth(360);
   await reloadApp();
   await click("#board-trigger");
-  assert(await frame(id => {
-    const label = [...d.querySelectorAll(".board-option-name")].find(node => node.textContent === id);
-    label?.click();
-    return !!label;
-  }, draftLocation.board_id), "draft board is selectable");
+  const draftBoard = `.board-option[data-board-id=${JSON.stringify(draftLocation.board_id)}] .board-option-select`;
+  await wait(() => visible(draftBoard), "draft board is selectable");
+  await click(draftBoard);
   await wait(() => visible("#attention-banner .attention-actions .btn-gold"), "draft approval banner on its own board");
   assert.equal(await visible("#plan-pill"), false, "the draft should not duplicate the banner");
   assert.equal(await visible("#stage-teammates"), false, "An empty teammate tier took space");
   assert(await visible("#graph-empty"));
   await click("#attention-banner .attention-actions .btn-gold");
   await wait(() => visible("#drawer .plan-detail"), "draft approval detail drawer");
-  assert((await frame(() => $("#drawer").textContent)).includes(draftSubject));
+  await wait(() => frame(subject => $("#drawer .plan-detail")?.textContent.includes(subject), draftSubject), "draft task details loaded");
   assert.equal(await frame(() => $("#plan-pill").getAttribute("aria-expanded")), "true");
   await press(closeDetail, "Escape");
   assert.equal(await visible("#drawer"), false);
@@ -1230,7 +1232,7 @@ async function checkOriginalDolls(externalId, tasks) {
       await img?.decode();
       return !!img?.naturalWidth && !!img?.naturalHeight;
     }, preview), true, `Edge could not decode ${key}`);
-    assert.equal(await frame(() => $("#avatar-pack-preview .as-preview-title")?.textContent), art[key].label);
+    assert.equal(await frame(() => $("#avatar-pack-preview .as-preview-title")?.textContent), copy(`backend.avatarSlot.${dollPack}.${key}`));
   }
   const thumbnailKeys = await frame(() => Array.from(d.querySelectorAll(".as-thumbnail"), (button) => button.dataset.avatarKey));
   assert.deepEqual(thumbnailKeys.sort(), [...keys].sort());
@@ -1286,6 +1288,14 @@ let exerciseError;
 try {
   const { viewToken, externalId, tasks } = await prepare();
   await startBrowser();
+  if (smokeLocale) {
+    await wait(() => visible("#settings-btn"), "settings available after bootstrap");
+    await openAvatarSettings();
+    await setSmokeLocale({ frame, set, wait });
+    await click("#settings-back");
+  }
+  copy = await smokeCopy(frame);
+  dollName = copy("backend.avatarPack.chibi-doll.name");
   await checkBuiltins(externalId);
   await checkActivityAndPortrait();
   await checkCapacity(externalId);

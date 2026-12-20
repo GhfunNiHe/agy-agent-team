@@ -30,6 +30,7 @@ import type { TaskBoard } from "../task-board.js";
 import { normalizeWriteScope } from "../task-view.js";
 import { MAX_REVIEW_HISTORY, TeamError, type CompactTaskView } from "../types.js";
 import type { UiTask } from "./contract.js";
+import { uiI18n, type UiI18nDescriptor } from "./display-helpers.js";
 import { conservativeRedact } from "./snapshot.js";
 
 /** Upper bound of the task summary and review patch. */
@@ -58,11 +59,11 @@ const SAFE_GIT_ARGS: readonly string[] = Object.freeze([
   "-c", "core.hooksPath=",
 ]);
 
-const UNSCOPED_MESSAGE = "未声明 write_scopes，已跳过自动归因";
-const NOT_A_REPOSITORY_MESSAGE = "当前工作区不是 Git 仓库";
-const ABORTED_MESSAGE = "请求已取消，未读取 Git 差异";
-const FAILED_MESSAGE = "读取 Git 差异失败（只读 Git 命令未能完成）";
-const PARTIAL_MESSAGE = "部分 Git 差异未能读取";
+const UNSCOPED_MESSAGE = { message: "未声明 write_scopes，已跳过自动归因", message_i18n: uiI18n("backend.taskDiff.unscoped") } as const;
+const NOT_A_REPOSITORY_MESSAGE = { message: "当前工作区不是 Git 仓库", message_i18n: uiI18n("backend.taskDiff.notRepository") } as const;
+const ABORTED_MESSAGE = { message: "请求已取消，未读取 Git 差异", message_i18n: uiI18n("backend.taskDiff.aborted") } as const;
+const FAILED_MESSAGE = { message: "读取 Git 差异失败（只读 Git 命令未能完成）", message_i18n: uiI18n("backend.taskDiff.failed") } as const;
+const PARTIAL_MESSAGE = { message: "部分 Git 差异未能读取", message_i18n: uiI18n("backend.taskDiff.partial") } as const;
 
 export interface TaskDiffFile {
   /** Repository-relative path, redacted and bounded. */
@@ -95,6 +96,7 @@ export interface TaskDiffResult {
   /** Status is usable but a summary stat/patch probe failed; retry without caching it. */
   partial?: boolean;
   message?: string;
+  message_i18n?: UiI18nDescriptor;
   files: TaskDiffFile[];
   stat: string;
   /** True when the stat was cut at the byte cap. */
@@ -265,7 +267,7 @@ export function normalizeDiffFilePath(value: unknown): string {
 }
 
 function invalidFilePath(): TeamError {
-  return new TeamError("TEAM_INVALID_ARGUMENT", "file_path must name a permitted relative file.", { field: "file_path" });
+  return new TeamError("TEAM_INVALID_ARGUMENT", "file_path must name a permitted relative file.", { field: "file_path", message_i18n: uiI18n("backend.taskDiff.invalidFile") });
 }
 
 /** Never follow a parent link while checking for a directory. Missing paths may be deletions. */
@@ -412,11 +414,11 @@ function filterPatch(stdout: string, sanitize: Sanitize): string {
   return sanitize(blocks.join("\n")).trimEnd();
 }
 
-function emptyResult(taskId: string, scoped: boolean, message: string): TaskDiffResult {
+function emptyResult(taskId: string, scoped: boolean, message: Pick<TaskDiffResult, "message" | "message_i18n">): TaskDiffResult {
   return {
     task_id: taskId,
     scoped,
-    message,
+    ...message,
     files: [],
     stat: "",
     patch: "",
@@ -513,7 +515,7 @@ async function readDiff(
   const scoped = file === undefined ? scopes.length > 0
     : declaredScopes.some(scope => typeof scope === "string" && (file === scope || file.startsWith(`${scope}/`)));
   if (file !== undefined && declaredScopes.length > 0 && !includeFallback && !scoped) {
-    throw new TeamError("TEAM_INVALID_ARGUMENT", "file_path is outside write_scopes.", { field: "file_path" });
+    throw new TeamError("TEAM_INVALID_ARGUMENT", "file_path is outside write_scopes.", { field: "file_path", message_i18n: uiI18n("backend.taskDiff.outsideScope") });
   }
 
   if (!scoped && !includeFallback) {
@@ -523,6 +525,7 @@ async function readDiff(
         task_id: taskId,
         scoped: false,
         message: "write_scopes 均被安全策略过滤，已跳过自动归因",
+        message_i18n: uiI18n("backend.taskDiff.filtered"),
         files: [],
         stat: "",
         patch: "",
@@ -534,7 +537,7 @@ async function readDiff(
       task_id: taskId,
       scoped: false,
       skipped_unscoped: true,
-      message: UNSCOPED_MESSAGE,
+      ...UNSCOPED_MESSAGE,
       files: [],
       stat: "",
       patch: "",
@@ -585,7 +588,9 @@ async function readDiff(
   const patches = statOk ? await diff("--patch") : [];
   if (patches.some((run) => run.aborted)) return emptyResult(taskId, scoped, ABORTED_MESSAGE);
   const incomplete = !statOk || patches.some((run) => !run.ok);
-  if (incomplete && file !== undefined) return emptyResult(taskId, scoped, "单文件 Git 差异读取失败，请重试");
+  if (incomplete && file !== undefined) return emptyResult(taskId, scoped, {
+    message: "单文件 Git 差异读取失败，请重试", message_i18n: uiI18n("backend.taskDiff.singleFileFailed"),
+  });
   const { text: patch, truncated } = capText(
     incomplete ? "" : filterPatch(patches.map((run) => run.stdout).join(""), sanitize),
     file === undefined ? TASK_DIFF_PATCH_MAX_BYTES : TASK_DIFF_SINGLE_FILE_PATCH_MAX_BYTES,
@@ -603,7 +608,7 @@ async function readDiff(
   if (file === undefined && truncated && !head.ok) result.split_patch = true;
   if (incomplete) {
     result.partial = true;
-    result.message = PARTIAL_MESSAGE;
+    Object.assign(result, PARTIAL_MESSAGE);
   }
   return result;
 }

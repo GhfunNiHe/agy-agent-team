@@ -533,6 +533,9 @@ span.task-owner { display: block; line-height: 22px; }
   .board[data-layout="list"] .task-main { flex: none; }
   .board[data-layout="list"] .task-meta { max-width: 100%; justify-content: flex-start; padding: 0 4px 0 16px; }
   #board-filters > .board-filter { flex: 1 1 auto; gap: 2px; padding-inline: 5px; }
+  html[lang="en"] #board-filters { flex-basis: 100%; flex-wrap: nowrap; }
+  html[lang="en"] #board-filters > .board-filter { min-width: 0; padding-inline: 3px; font-size: 11px; }
+  html[lang="en"] #board-filters .board-filter-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 }
 
 @container task-board (min-width: 720px) {

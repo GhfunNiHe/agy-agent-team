@@ -19,6 +19,7 @@ import { MAX_MODEL_ALIAS_LENGTH, loadModelRegistry } from "../external/config.js
 import { activeReviewTaskIds } from "../review-execution.js";
 import { createWebRedactor } from "../external/web-config.js";
 import { accentForKey } from "./avatars.js";
+import { uiI18n, type UiI18nDescriptor } from "./display-helpers.js";
 import type { TaskBoard } from "../task-board.js";
 import { normalizeArtifactPaths } from "../task-view.js";
 import { isDecisionSource, isTaskId, TeamError } from "../types.js";
@@ -1072,6 +1073,30 @@ function actionLabel(action: TaskAction | TaskTransition["type"]): string {
   }
 }
 
+const TASK_ACTION_KEYS: Readonly<Record<TaskAction | TaskTransition["type"], string>> = {
+  claim: "backend.snapshot.timeline.task.claim",
+  release: "backend.snapshot.timeline.task.release",
+  edit: "backend.snapshot.timeline.task.edit",
+  set_dependencies: "backend.snapshot.timeline.task.set_dependencies",
+  complete: "backend.snapshot.timeline.task.complete",
+  review: "backend.snapshot.timeline.task.review",
+  reopen: "backend.snapshot.timeline.task.reopen",
+  reassign: "backend.snapshot.timeline.task.reassign",
+  delete: "backend.snapshot.timeline.task.delete",
+  block: "backend.snapshot.timeline.task.block",
+  interrupt: "backend.snapshot.timeline.task.interrupt",
+  resume: "backend.snapshot.timeline.task.resume",
+};
+
+function taskEventLabel(taskId: string, action: TaskAction | TaskTransition["type"], redact: Redactor): Pick<LocalizedEvent, "label" | "label_i18n"> {
+  const base = "Task " + taskId;
+  const detail = actionLabel(action);
+  const label = fitEventLabel(base, detail, redact);
+  return label === base + " · " + detail
+    ? { label, label_i18n: uiI18n(TASK_ACTION_KEYS[action], { taskId }) }
+    : { label };
+}
+
 /** Fills a label from the task subject or member label only when it is still empty. */
 function fitEventLabel(
   base: string,
@@ -1088,12 +1113,22 @@ function fitEventLabel(
   return attempt(base.length > 32 ? "Task" : base.length > 0 ? "Task activity" : "Activity");
 }
 
+type LocalizedEvent = UiEvent & { label_i18n?: UiI18nDescriptor };
+type LocalizedLog = UiLog & { label_i18n?: UiI18nDescriptor };
+type LocalizedNode = Omit<UiNode, "logs"> & { logs: LocalizedLog[] };
+type LocalizedModelCostShare = UiModelCostShare & { alias_i18n?: UiI18nDescriptor };
+type LocalizedSnapshot = Omit<UiSnapshot, "events" | "nodes" | "totals"> & {
+  events: LocalizedEvent[];
+  nodes: LocalizedNode[];
+  totals?: Omit<NonNullable<UiSnapshot["totals"]>, "by_model"> & { by_model?: LocalizedModelCostShare[] };
+};
+
 function pushEvent(
-  entries: UiEvent[],
+  entries: LocalizedEvent[],
   at: string | null,
   label: string,
   id: string,
-  metadata: Pick<UiEvent, "task_id" | "member_id" | "kind"> = {},
+  metadata: Pick<LocalizedEvent, "task_id" | "member_id" | "kind" | "label_i18n"> = {},
 ): void {
   const timestamp = isoOrNull(at);
   const boundedLabel = clipIfNeeded(label, MAX_EVENT_LABEL_CHARS, MAX_EVENT_LABEL_BYTES);
@@ -1113,7 +1148,7 @@ function collectEvents(
   seeds: readonly NodeSeed[],
   taskOwnerNode: ReadonlyMap<string, string>,
   redact: Redactor,
-): UiEvent[] {
+): LocalizedEvent[] {
   const visibleSeeds = new Map(seeds.map((seed) => [seed.id, seed]));
   const byAliasSeed = new Map<string, NodeSeed>();
   for (const seed of seeds) {
@@ -1122,7 +1157,7 @@ function collectEvents(
       if (key.length > 0 && !byAliasSeed.has(key)) byAliasSeed.set(key, seed);
     }
   }
-  const entries: UiEvent[] = [];
+  const entries: LocalizedEvent[] = [];
   const tasks = new Map(boardData.tasks.map((task) => [task.id, task]));
   const lead = visibleSeeds.get("lead");
   const transitions = boardData.raw?.events;
@@ -1132,8 +1167,9 @@ function collectEvents(
       if (!tasks.has(task_id)) continue;
       if (type === "complete" && tasks.get(task_id)?.evidence.accepted === false) continue;
       const author = typeof owner === "string" ? byAliasSeed.get(aliasKey(owner)) : undefined;
-      pushEvent(entries, at, fitEventLabel("Task " + task_id, actionLabel(type), redact),
-        "task-event:" + task_id + ":" + revision, { task_id, member_id: author?.id,
+      const { label, ...i18n } = taskEventLabel(task_id, type, redact);
+      pushEvent(entries, at, label,
+        "task-event:" + task_id + ":" + revision, { ...i18n, task_id, member_id: author?.id,
           kind: type === "complete" || type === "claim" ? type : undefined });
     }
   } else {
@@ -1141,9 +1177,9 @@ function collectEvents(
       const seed = visibleSeeds.get(taskOwnerNode.get(task.id) ?? "");
       if (seed === undefined || task.updatedAt === null) continue;
       const action = taskStatusAction(task.status);
-      pushEvent(entries, task.updatedAt,
-        fitEventLabel("Task " + task.id, actionLabel(action), redact),
-        "task-state:" + task.id + ":" + task.updatedAt, { task_id: task.id, member_id: seed.id,
+      const { label, ...i18n } = taskEventLabel(task.id, action, redact);
+      pushEvent(entries, task.updatedAt, label,
+        "task-state:" + task.id + ":" + task.updatedAt, { ...i18n, task_id: task.id, member_id: seed.id,
           kind: action === "complete" || action === "claim" ? action : undefined });
     }
   }
@@ -1152,8 +1188,10 @@ function collectEvents(
   const planAt = plan?.decidedAt ?? plan?.updatedAt ?? boardData.updatedAt;
   if (plan !== null && planAt !== null && lead !== undefined) {
     const label = plan.decision === null ? planLog(plan, boardData.updatedAt).label : planDecisionLabel(plan);
-    pushEvent(entries, planAt, leadEventLabel(lead, label, redact),
-      "plan:" + plan.revision + ":" + planAt, { member_id: lead.id, kind: "plan" });
+    const eventLabel = leadEventLabel(lead, label, redact);
+    const i18n = eventLabel === "Team Lead · " + label ? { label_i18n: planEventI18n(plan) } : {};
+    pushEvent(entries, planAt, eventLabel,
+      "plan:" + plan.revision + ":" + planAt, { ...i18n, member_id: lead.id, kind: "plan" });
   }
 
   for (const seed of seeds) {
@@ -1171,8 +1209,15 @@ function collectEvents(
     for (const [index, message] of activity.messages.slice(-16).entries()) {
       const fromSeed = byAliasSeed.get(aliasKey(message.from));
       if (fromSeed === undefined) continue;
-      pushEvent(entries, message.at, leadEventLabel(fromSeed, "sent a message", redact),
-        "message:" + fromSeed.id + ":" + message.at + ":" + index, { member_id: fromSeed.id, kind: "message" });
+      const label = leadEventLabel(fromSeed, "sent a message", redact);
+      const name = fromSeed.kind === "lead" ? "Team Lead" : fromSeed.label;
+      const i18n = label === name + " · sent a message"
+        ? { label_i18n: fromSeed.kind === "lead"
+          ? uiI18n("backend.snapshot.timeline.leadMessage")
+          : uiI18n("backend.snapshot.timeline.memberMessage", { name }) }
+        : {};
+      pushEvent(entries, message.at, label,
+        "message:" + fromSeed.id + ":" + message.at + ":" + index, { ...i18n, member_id: fromSeed.id, kind: "message" });
     }
   }
 
@@ -1193,6 +1238,19 @@ function planDecisionLabel(plan: PlanSummary): string {
   if (plan.decision === "approve") return "approved plan revision " + String(plan.revision);
   if (plan.decision === "reject") return "rejected plan revision " + String(plan.revision);
   return plan.status === "draft" ? "is reviewing plan revision " + String(plan.revision) : "is working";
+}
+
+const PLAN_EVENT_KEYS = {
+  draft: "backend.snapshot.timeline.plan.draft",
+  rejected: "backend.snapshot.timeline.plan.rejected",
+  approved: "backend.snapshot.timeline.plan.approved",
+};
+
+function planEventI18n(plan: PlanSummary): UiI18nDescriptor {
+  const params = { revision: plan.revision };
+  if (plan.decision === null) return uiI18n(PLAN_EVENT_KEYS[plan.status], params);
+  if (plan.decision === "approve") return uiI18n("backend.snapshot.timeline.plan.approve", params);
+  return uiI18n("backend.snapshot.timeline.plan.reject", params);
 }
 
 function taskStatusAction(status: NormalizedTask["status"]): TaskAction {
@@ -1216,20 +1274,39 @@ function taskStatusText(status: NormalizedTask["status"]): string {
   }
 }
 
+const TASK_STATUS_LOG_KEYS: Readonly<Record<NormalizedTask["status"], string>> = {
+  pending: "backend.snapshot.log.task.pending",
+  in_progress: "backend.snapshot.log.task.in_progress",
+  completed: "backend.snapshot.log.task.completed",
+  blocked: "backend.snapshot.log.task.blocked",
+  interrupted: "backend.snapshot.log.task.interrupted",
+};
+
 function taskFallbackLogs(
   tasks: readonly NormalizedTask[],
   timestamp: string,
-): UiLog[] {
+  redact: Redactor,
+): LocalizedLog[] {
   const sorted = [...tasks].sort(compareNormalizedTasks);
   const selected = sorted.slice(Math.max(0, sorted.length - MAX_LOGS_PER_NODE));
-  return selected.map((task) => ({
-    at: task.updatedAt ?? timestamp,
-    state: taskLogState(task),
-    label: "Task " + task.id + " · " + taskStatusText(task.status),
-  }));
+  return selected.map((task) => {
+    const label = "Task " + task.id + " · " + taskStatusText(task.status);
+    return {
+      at: task.updatedAt ?? timestamp,
+      state: taskLogState(task),
+      label,
+      ...(redact(label) === label ? { label_i18n: uiI18n(TASK_STATUS_LOG_KEYS[task.status], { taskId: task.id }) } : {}),
+    };
+  });
 }
 
-function planLog(plan: PlanSummary, boardUpdatedAt: string | null): UiLog {
+const PLAN_LOG_KEYS = {
+  draft: "backend.snapshot.log.plan.draft",
+  rejected: "backend.snapshot.log.plan.rejected",
+  approved: "backend.snapshot.log.plan.approved",
+};
+
+function planLog(plan: PlanSummary, boardUpdatedAt: string | null): LocalizedLog {
   const timestamp = plan.updatedAt ?? boardUpdatedAt ?? EPOCH_ISO;
   let label: string;
   let state: ActivityState;
@@ -1243,7 +1320,7 @@ function planLog(plan: PlanSummary, boardUpdatedAt: string | null): UiLog {
     label = "Plan revision " + String(plan.revision) + " · approved";
     state = "completed";
   }
-  return { at: timestamp, state, label };
+  return { at: timestamp, state, label, label_i18n: uiI18n(PLAN_LOG_KEYS[plan.status], { revision: plan.revision }) };
 }
 
 function finalizeLogs(
@@ -1251,13 +1328,14 @@ function finalizeLogs(
   tasks: readonly NormalizedTask[],
   plan: PlanSummary | null,
   boardUpdatedAt: string | null,
-): UiLog[] {
+  redact: Redactor,
+): LocalizedLog[] {
   let logs = seed.logs.slice();
   if (logs.length === 0) {
     if (seed.kind === "lead" && plan !== null) {
       logs.push(planLog(plan, boardUpdatedAt));
     } else if (tasks.length > 0) {
-      logs = taskFallbackLogs(tasks, boardUpdatedAt ?? EPOCH_ISO);
+      logs = taskFallbackLogs(tasks, boardUpdatedAt ?? EPOCH_ISO, redact);
     }
   }
   logs.sort(compareLogs);
@@ -1576,7 +1654,7 @@ function nodeBlockReason(
 export async function buildUiSnapshot(
   board: TaskBoard,
   env?: NodeJS.ProcessEnv,
-): Promise<UiSnapshot> {
+): Promise<LocalizedSnapshot> {
   const redact = resolveRedactor(board.workspaceRoot, env ?? process.env);
   const now = Date.now();
 
@@ -1700,7 +1778,7 @@ export async function buildUiSnapshot(
   const visibleSeeds = seeds.slice(0, MAX_NODES);
   const visibleIds = new Set(visibleSeeds.map((seed) => seed.id));
 
-  const nodes: UiNode[] = visibleSeeds.map((seed) => {
+  const nodes: LocalizedNode[] = visibleSeeds.map((seed) => {
     const taskIds = seed.taskIds.slice().sort(compareTaskIds);
     const tasks = taskIds.map((id) => tasksById.get(id)).filter((task): task is NormalizedTask => task !== undefined);
     const updatedAt = seed.updatedAt ?? (tasks.length > 0 ? boardData.updatedAt : null);
@@ -1713,7 +1791,7 @@ export async function buildUiSnapshot(
       avatar_key: avatarKey,
       task_ids: taskIds,
       // The timeline reads activity logs directly. These fallbacks belong to the node detail.
-      logs: finalizeLogs(seed, tasks, boardData.plan, boardData.updatedAt),
+      logs: finalizeLogs(seed, tasks, boardData.plan, boardData.updatedAt, redact),
       can_message: false,
       can_kill: false,
     };
@@ -1978,11 +2056,13 @@ export async function buildUiSnapshot(
     latestIso(boardData.updatedAt, activity === null ? null : activity.updatedAt)
     ?? EPOCH_ISO;
 
-  const modelMap = new Map<string, { total_tokens: number; cost_usd: number; hasCost: boolean; partial: boolean }>();
+  const modelMap = new Map<string, { unknown: boolean; total_tokens: number; cost_usd: number; hasCost: boolean; partial: boolean }>();
   function addModel(alias: string, tokens: number, cost: number | undefined, partial: boolean): void {
-    const key = redactText(alias, redact, MAX_MODEL_ALIAS_LENGTH, MAX_MODEL_ALIAS_LENGTH) || "未知模型";
-    const bucket = modelMap.get(key) ?? { total_tokens: 0, cost_usd: 0, hasCost: false, partial: false };
+    const safeAlias = redactText(alias, redact, MAX_MODEL_ALIAS_LENGTH, MAX_MODEL_ALIAS_LENGTH);
+    const key = safeAlias || "未知模型";
+    const bucket = modelMap.get(key) ?? { unknown: true, total_tokens: 0, cost_usd: 0, hasCost: false, partial: false };
     bucket.total_tokens += tokens;
+    bucket.unknown &&= !safeAlias;
     if (cost !== undefined) {
       bucket.cost_usd += cost;
       bucket.hasCost = true;
@@ -2048,10 +2128,11 @@ export async function buildUiSnapshot(
     || (totalCostUsd > 0 && hasUnmemberedPositiveRowCost);
   const byCost = totalCostUsd > 0 && !costPartial;
   const byModel = [...modelMap.entries()]
-    .map(([alias, item]): UiModelCostShare => {
+    .map(([alias, item]): LocalizedModelCostShare => {
       const cost = roundCost(item.cost_usd);
       return {
         alias,
+        ...(item.unknown ? { alias_i18n: uiI18n("backend.snapshot.usage.unknownModel") } : {}),
         total_tokens: Math.min(item.total_tokens, Number.MAX_SAFE_INTEGER),
         // Partial and known-cost evidence are independent: a free row merged
         // with an unpriced row of the same alias still has a confirmed $0.

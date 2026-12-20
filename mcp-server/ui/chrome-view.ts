@@ -333,7 +333,7 @@ export function createChromeView(ctx: ViewContext, actions: {
       actions.append(retry);
       if (kind === "needs_selection") {
         const openWithLead = actionButton(t("chrome.sync.openWithLead"), () => void sendHostMessage(
-          "请确认项目及看板，并用明确的 workspace_root 和 board_id 调用 team_ui_open。",
+          t("chrome.sync.openWithLeadPrompt"),
         ));
         openWithLead.disabled = !canSendHostMessage(app, state.sidecarBridge);
         if (openWithLead.disabled) {
@@ -393,6 +393,7 @@ export function createChromeView(ctx: ViewContext, actions: {
         const isActive = option.board_id === state.boardId && option.workspace_root === state.workspaceRoot;
         button.setAttribute("aria-current", String(isActive));
         card.dataset.active = String(isActive);
+        card.dataset.boardId = option.board_id;
         const name = el("span", "board-option-name");
         name.textContent = option.board_id + (option.archived ? " " + t("chrome.board.archivedState") : "");
         const meta = el("span", "board-option-meta");

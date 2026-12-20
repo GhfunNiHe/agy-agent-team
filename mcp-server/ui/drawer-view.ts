@@ -1,5 +1,6 @@
+import { formatNumber, t, tCompact } from "./i18n/index.js";
 import { type ViewContext } from "./view-context.js";
-import { canSendHostMessage, HOST_MESSAGE_UNAVAILABLE } from "./host-transport.js";
+import { backendMessage, canSendHostMessage, hostMessageUnavailable, resolveBackendText } from "./host-transport.js";
 import type { UiNode, UiPlanDetailPage, UiPlanDetailTask, UiSnapshot, UiTask } from "../src/ui/contract.js";
 import { renderAvatar } from "./avatar-view.js";
 import { alignSidebar, openSharedTransition, closeSharedTransition, resetSharedTransition, instantMotion } from "./shared-transition.js";
@@ -7,13 +8,14 @@ import { createManualWorktreeControls } from "./worktree-controls.js";
 import { createDiffCache, detailNeedsRender, detailSignature, diffCacheKey, diffResponseMatches, diffResultApplies, diffSourceMatches } from "./detail-refresh.js";
 import { acceptanceLabel, authorOutput, planDecisionSourceLabel, reviewEligibilityHint, reviewEligibilityLabel, reviewEligibilityOf, reviewHistorySourceOf, reviewRows, reviewSourceLabel, verdictLabel, verdictView, verifyEvidence, verifyStatus, type ReviewEvidenceTask } from "./review-sections.js";
 import { renderMarkdown } from "./markdown.js";
-import { readingToggle, updateReadingToggle } from "./reading-mode.js";
+import { readerSection, readingToggle, refreshReaderCopy, setReaderCopy, updateReadingToggle } from "./reading-mode.js";
 import { createDiffView, diffCoverageNote, diffPatchMatchesFile } from "./diff-view.js";
-import { RETRY_SECTION_TITLE, retryAcceptedMessage, retryButtonLabel, retryRejectedMessage, retryReplyApplies, retryRequestArgs, retrySwitchNotice, retryUnavailableNote } from "./retry-copy.js";
+import { retrySectionTitle, retryAcceptedMessage, retryButtonLabel, retryRejectedMessage, retryReplyApplies, retryRequestArgs, retrySwitchNotice, retryUnavailableNote } from "./retry-copy.js";
 import { appendTaskListPages } from "./task-lists.js";
 import { findTaskOwner, isExternalOwnerNode } from "./board-view.js";
 import { payloadOf, readRecord, readString } from "./snapshot-reader.js";
 import { actionButton, chip, el, note, section, shortId, TASK_STATUS_LABEL, PLAN_STATUS_LABEL } from "./view-utils.js";
+
 
 type DrawerMode = "node" | "task" | "plan";
 type PlanDecisionLock = { key: string; phase: "pending" | "recheck" | "decided" };
@@ -66,7 +68,7 @@ function renderEvidence(target: HTMLElement, task: UiTask, evidence: ReviewEvide
     const output = section(author.title);
     if (author.caveat) output.append(note(author.caveat));
     output.append(markdownBlock(author.text, "task-output task-preview", true),
-      actionButton("全屏查看完整内容", expand, "btn btn-ghost task-read-all task-compact"),
+      setReaderCopy(actionButton("", expand, "btn btn-ghost task-read-all task-compact"), null, () => tCompact("drawer.renderEvidence.openFullContent")),
       markdownBlock(author.text, "task-output task-full"));
     target.append(output);
   }
@@ -75,9 +77,9 @@ function renderEvidence(target: HTMLElement, task: UiTask, evidence: ReviewEvide
   const eligibility = reviewEligibilityOf(task.review_eligibility);
   const sourceLabel = reviewSourceLabel(task.review_source);
   if (verdict || rounds.length > 0 || task.review_status !== undefined || eligibility !== undefined) {
-    const review = section("自动审阅门禁（Review Gate）");
+    const review = readerSection(() => t("drawer.renderEvidence.gateTitle"));
     if (task.accepted === false && task.status_reason === "review_pending" && eligibility === undefined) {
-      review.append(note("已提交，尚未验收。请等待服务端确认审阅状态；在服务端明确可人工处理之前不能记录判词。"));
+      review.append(setReaderCopy(note(""), null, () => t("drawer.renderEvidence.note")));
     }
     const history = el("div", "task-history task-full");
     if (verdict) {
@@ -87,7 +89,7 @@ function renderEvidence(target: HTMLElement, task: UiTask, evidence: ReviewEvide
       history.append(note(verdict.title));
       if (verdict.meta) history.append(note(verdict.meta));
       history.append(markdownBlock(verdict.text, "task-verdict"));
-      if (verdict.legacy) review.append(note("旧版后端把判词写进了任务输出字段，作者交付原文未单独保留。"));
+      if (verdict.legacy) review.append(setReaderCopy(note(""), null, () => t("drawer.renderEvidence.note2")));
     }
     for (const row of rounds) {
       history.append(note(row.title + (row.detail ? " · " + row.detail : "")));
@@ -107,13 +109,13 @@ function renderEvidence(target: HTMLElement, task: UiTask, evidence: ReviewEvide
       const output = el("textarea", "settings-input manual-review-output") as HTMLTextAreaElement;
       output.rows = 3;
       output.maxLength = 16384;
-      output.placeholder = "人工复核说明（可选，最多 16,384 字符）";
-      output.setAttribute("aria-label", "人工复核说明（可选）");
+      setReaderCopy(output, "placeholder", () => t("drawer.renderEvidence.outputPlaceholder"));
+      setReaderCopy(output, "aria-label", () => t("drawer.renderEvidence.setAttribute"));
       output.value = manual.state.output;
       output.dataset.draftKey = "manual-review:output";
       output.addEventListener("input", () => manual.onChange(output.value));
-      const approve = actionButton("人工通过", () => { manual.onChange(output.value); manual.onSubmit("approved"); }, "btn btn-gold manual-review-approve");
-      const reject = actionButton("人工退回返工", () => { manual.onChange(output.value); manual.onSubmit("changes_requested"); }, "btn manual-review-reject");
+      const approve = setReaderCopy(actionButton("", () => { manual.onChange(output.value); manual.onSubmit("approved"); }, "btn btn-gold manual-review-approve"), null, () => t("drawer.renderEvidence.approve"));
+      const reject = setReaderCopy(actionButton("", () => { manual.onChange(output.value); manual.onSubmit("changes_requested"); }, "btn manual-review-reject"), null, () => t("drawer.renderEvidence.reject"));
       approve.disabled = reject.disabled = manual.state.busy || manual.state.submitted;
       const buttons = el("div", "manual-review-actions");
       buttons.append(approve, reject);
@@ -135,7 +137,7 @@ function renderEvidence(target: HTMLElement, task: UiTask, evidence: ReviewEvide
   }
   const verify = verifyEvidence(evidence);
   if (verify) {
-    const status = note("验证 · " + verifyStatus(evidence));
+    const status = setReaderCopy(note(""), null, () => t("drawer.renderEvidence.verificationStatus", { status: verifyStatus(evidence) }));
     status.classList.add("task-verify-status", "task-compact");
     const details = section(verify.title);
     details.classList.add("task-full");
@@ -166,6 +168,7 @@ export function createDrawerView(ctx: ViewContext, actions: {
   let drawerSignature = "";
   // Scope a decision to the bound draft, not its replaceable DOM or preview.
   let planDecisionLock: PlanDecisionLock | undefined;
+  let refreshTaskLocale: (() => void) | undefined;
   let refreshPlanControls: ((key: string) => void) | undefined;
   let mountedLists: Pick<UiTask, "revision" | "write_scopes" | "write_scopes_total" | "blocked_by" | "blocked_by_total"> | undefined;
   let showDiff = false;
@@ -275,7 +278,7 @@ export function createDrawerView(ctx: ViewContext, actions: {
         if (node.value !== value) node.value = value;
         if (key === "retry:model") {
           const notice = panel.querySelector<HTMLElement>(".retry-model-notice");
-          if (notice) notice.textContent = node.value ? retrySwitchNotice(node.value) : "原重试模型已不可用，请重新选择。";
+          if (notice) setReaderCopy(notice, null, () => node.value ? retrySwitchNotice(node.value) : t("drawer.restoreDetailState.noticeTextContent"));
         }
       }
     }
@@ -336,7 +339,7 @@ export function createDrawerView(ctx: ViewContext, actions: {
     const close = el("button", "icon-btn detail-close");
     close.type = "button";
     close.textContent = "×";
-    close.title = state.selectedPlan ? "关闭详情面板" : "返回看板";
+    setReaderCopy(close, "title", () => state.selectedPlan ? t("drawer.detailClose.closeTitle") : t("drawer.detailClose.closeTitle2"));
     close.setAttribute("aria-label", close.title);
     close.addEventListener("click", () => clearFocus());
     return close;
@@ -345,7 +348,7 @@ export function createDrawerView(ctx: ViewContext, actions: {
   function focusTaskOwner(task: UiTask): void {
     const owner = findTaskOwner(task, state.snapshot?.nodes ?? []);
     if (owner) focusMember(owner.id);
-    else showToast(task.owner === null ? "该任务暂无负责人。" : "找不到该负责人的成员节点。", "info");
+    else showToast(task.owner === null ? t("drawer.focusTaskOwner.showToast") : t("drawer.focusTaskOwner.showToast2"), "info");
   }
 
   function buildTaskDetail(task: UiTask) {
@@ -378,32 +381,32 @@ export function createDrawerView(ctx: ViewContext, actions: {
     const meta = el("div", "detail-meta");
     function updateHeader(task: UiTask): void {
       name.textContent = task.subject;
-      kind.textContent = "任务 " + shortId(task.id) + " · " + TASK_STATUS_LABEL[task.status];
+      setReaderCopy(kind, null, () => t("drawer.updateHeader.taskStatusSubtitle", { taskId: shortId(task.id), status: TASK_STATUS_LABEL[task.status] }));
       meta.replaceChildren();
-      meta.append(chip("状态 " + TASK_STATUS_LABEL[task.status]), chip("v" + task.revision), chip(task.ready ? "就绪" : "未就绪"));
-      if (task.status_reason) meta.append(chip("原因 " + task.status_reason));
+      meta.append(setReaderCopy(chip(""), null, () => t("drawer.updateHeader.chip", { status: TASK_STATUS_LABEL[task.status] })), chip("v" + task.revision), setReaderCopy(chip(""), null, () => task.ready ? t("drawer.updateHeader.chip2") : t("drawer.updateHeader.chip3")));
+      if (task.status_reason) meta.append(setReaderCopy(chip(""), null, () => t("drawer.updateHeader.chip4", { statusReason: resolveBackendText((task as UiTask & { status_reason_i18n?: unknown }).status_reason_i18n, task.status_reason ?? "") })));
       const accepted = acceptanceLabel(task);
-      if (accepted || task.accepted === false) meta.append(chip(accepted ?? "未验收"));
-      if (task.review_verdict || task.review_status) meta.append(chip("审阅 · " + verdictLabel(task.review_verdict ?? task.review_status)));
-      if (task.has_overlap) meta.append(chip("写域重叠"));
-      if (task.has_scope_conflict) meta.append(chip("写入越界"));
+      if (accepted || task.accepted === false) meta.append(setReaderCopy(chip(""), null, () => accepted ?? t("drawer.updateHeader.chip5")));
+      if (task.review_verdict || task.review_status) meta.append(setReaderCopy(chip(""), null, () => t("drawer.updateHeader.chip6", { verdict: verdictLabel(task.review_verdict ?? task.review_status) })));
+      if (task.has_overlap) meta.append(setReaderCopy(chip(""), null, () => t("board.scope.overlap")));
+      if (task.has_scope_conflict) meta.append(setReaderCopy(chip(""), null, () => t("board.scope.outside")));
     }
     body.append(meta);
     const tabs = el("div", "task-tabs");
     tabs.setAttribute("role", "tablist");
-    tabs.setAttribute("aria-label", "任务阅读");
+    setReaderCopy(tabs, "aria-label", () => t("drawer.buildTaskDetail.readingTabsLabel"));
     const docs = el("div", "task-documents");
     docs.id = "task-documents";
     body.append(tabs, docs);
-    const contentSection = section("任务内容");
+    const contentSection = readerSection(() => t("drawer.buildTaskDetail.contentSection"));
     contentSection.classList.add("task-full");
     const description = el("div", "task-description markdown");
-    description.textContent = "正在读取任务说明…";
+    setReaderCopy(description, null, () => t("drawer.buildTaskDetail.descriptionTextContent"));
     contentSection.append(description);
     docs.append(contentSection);
-    const ownerSection = section("负责人", "点击聚焦 owner");
+    const ownerSection = readerSection(() => t("drawer.buildTaskDetail.ownerSection"), () => t("drawer.buildTaskDetail.ownerSection2"));
     if (task.owner === null) {
-      ownerSection.append(note("暂无负责人。"));
+      ownerSection.append(setReaderCopy(note(""), null, () => t("drawer.buildTaskDetail.note")));
     } else {
       const ownerChip = el("button", "meta-chip");
       ownerChip.type = "button";
@@ -413,9 +416,9 @@ export function createDrawerView(ctx: ViewContext, actions: {
     }
     docs.append(ownerSection);
     const scopeTotal = task.write_scopes_total ?? task.write_scopes.length;
-    const scopeSection = section("写域", scopeTotal > task.write_scopes.length
-      ? "展示 " + task.write_scopes.length + " / 共 " + scopeTotal
-      : String(task.write_scopes.length) + " 个");
+    const scopeSection = readerSection(() => t("drawer.buildTaskDetail.scopeSection"), () => scopeTotal > task.write_scopes.length
+      ? t("board.list.showing", { shown: task.write_scopes.length, total: scopeTotal })
+      : t("drawer.buildTaskDetail.scopeSection2", { count: String(task.write_scopes.length) }));
     if (task.write_scopes.length > 0) {
       const chips = el("div", "task-chips");
       for (const scope of task.write_scopes) {
@@ -425,7 +428,7 @@ export function createDrawerView(ctx: ViewContext, actions: {
       }
       scopeSection.append(chips);
     } else {
-      scopeSection.append(note("没有声明写域。"));
+      scopeSection.append(setReaderCopy(note(""), null, () => t("drawer.buildTaskDetail.note2")));
     }
     docs.append(scopeSection);
     const artifactSlot = el("div", "task-artifacts");
@@ -438,18 +441,18 @@ export function createDrawerView(ctx: ViewContext, actions: {
         unique.add(path);
       }
       if (!unique.size) return;
-      const artifacts = section("关联产物", "点击复制路径");
+      const artifacts = readerSection(() => t("drawer.renderArtifacts.artifacts"), () => t("drawer.renderArtifacts.artifacts2"));
       const paths = el("div", "task-chips");
       for (const path of unique) {
         const button = actionButton(path, async () => {
           try {
             await navigator.clipboard.writeText(path);
-            showToast("已复制产物路径。", "ok");
+            showToast(t("drawer.renderArtifacts.button"), "ok");
           } catch {
-            showToast("复制失败，请手动复制路径。", "error");
+            showToast(t("drawer.renderArtifacts.button2"), "error");
           }
         }, "meta-chip artifact-path");
-        button.setAttribute("aria-label", "复制产物路径：" + path);
+        setReaderCopy(button, "aria-label", () => t("drawer.renderArtifacts.setAttribute", { path }));
         paths.append(button);
       }
       artifacts.append(paths);
@@ -458,8 +461,8 @@ export function createDrawerView(ctx: ViewContext, actions: {
     let details: Record<string, unknown> | null = null;
     if (task.artifact_paths?.length) renderArtifacts(task.artifact_paths);
     const blockedTotal = task.blocked_by_total ?? task.blocked_by.length;
-    const blockedSection = section("阻塞任务", blockedTotal > task.blocked_by.length
-      ? "展示 " + task.blocked_by.length + " / 共 " + blockedTotal
+    const blockedSection = readerSection(() => t("drawer.buildTaskDetail.blockedSection"), () => blockedTotal > task.blocked_by.length
+      ? t("board.list.showing", { shown: task.blocked_by.length, total: blockedTotal })
       : undefined);
     if (task.blocked_by.length > 0) {
       const chips = el("div", "task-chips");
@@ -471,7 +474,7 @@ export function createDrawerView(ctx: ViewContext, actions: {
         const idSpan = el("span", "chip-id");
         idSpan.textContent = shortId(blockedId);
         const subjectSpan = el("span", "chip-subject");
-        subjectSpan.textContent = blockedTask ? blockedTask.subject : "任务 " + shortId(blockedId);
+        setReaderCopy(subjectSpan, null, () => blockedTask ? blockedTask.subject : t("drawer.buildTaskDetail.subjectSpanTextContent", { taskId: shortId(blockedId) }));
         chipEl.append(idSpan, subjectSpan);
         chipEl.addEventListener("click", () => {
           if (blockedTask) selectTask(blockedTask);
@@ -480,21 +483,21 @@ export function createDrawerView(ctx: ViewContext, actions: {
       }
       blockedSection.append(chips);
     } else {
-      blockedSection.append(note("没有被阻塞的任务。"));
+      blockedSection.append(setReaderCopy(note(""), null, () => t("drawer.buildTaskDetail.note3")));
     }
     docs.append(blockedSection);
     // P2-12 adjunct: byte-budgeted snapshots may omit part of a long list; only the
     // missing suffix is fetched on demand for the exact same task revision.
     appendTaskListPages(ctx, task, scopeSection, blockedSection, (next) => selectTask(next));
-    const diffSection = section("变更 Diff", "按写域查看 git diff HEAD");
+    const diffSection = readerSection(() => t("drawer.buildTaskDetail.diffSection"), () => t("drawer.buildTaskDetail.diffSection2"));
     diffSection.id = "drawer-diff-section";
     const diffBody = el("div", "task-diff-body");
     diffSection.append(diffBody);
     body.append(diffSection);
     const evidence = el("div", "task-evidence");
     docs.append(evidence);
-    const docTab = actionButton("文档与审阅", () => selectTab(false), "btn task-tab");
-    const diffTab = actionButton("变更 Diff", () => selectTab(true), "btn task-tab");
+    const docTab = setReaderCopy(actionButton("", () => selectTab(false), "btn task-tab"), null, () => t("drawer.buildTaskDetail.docTab"));
+    const diffTab = setReaderCopy(actionButton("", () => selectTab(true), "btn task-tab"), null, () => t("drawer.buildTaskDetail.diffSection"));
     tabs.append(docTab, diffTab);
     for (const [button, content] of [[docTab, docs], [diffTab, diffSection]] as const) {
       button.id = content.id + "-tab";
@@ -554,7 +557,7 @@ export function createDrawerView(ctx: ViewContext, actions: {
       const live = findTask(task.id);
       if (!live || !manualReviewMounted(live.id)) return;
       if (live.revision !== task.revision || live.review_eligibility !== "manual_required") {
-        manualReview.message = "任务或审阅状态已变化：请刷新并重读当前修订后再决定。";
+        manualReview.message = t("drawer.submitManualReview.manualReviewMessage");
         manualReview.tone = "error";
         rerenderEvidence();
         return;
@@ -568,7 +571,7 @@ export function createDrawerView(ctx: ViewContext, actions: {
       const applies = () => version === manualReviewVersion && manualReviewMounted(taskId)
         && findTask(taskId)?.revision === revision && findTask(taskId)?.review_eligibility === "manual_required";
       manualReview.busy = true;
-      manualReview.message = verdict === "approved" ? "正在提交人工通过…" : "正在提交人工退回返工…";
+      manualReview.message = verdict === "approved" ? t("drawer.submitManualReview.manualReviewMessage2") : t("drawer.submitManualReview.manualReviewMessage3");
       manualReview.tone = "";
       rerenderEvidence();
       try {
@@ -581,9 +584,9 @@ export function createDrawerView(ctx: ViewContext, actions: {
         if (result.isError === true || !payload) {
           const error = readRecord(payload?.error);
           const code = readString(error?.code);
-          const text = code === "TEAM_TASK_STALE_REVISION" ? "任务或审阅状态已变化，请刷新后重读当前修订。"
-            : code === "TEAM_CONFLICT" ? "服务端未确认当前状态可人工处理（可能审阅进行中、状态未知或已被处理）。请刷新后重读。"
-            : readString(error?.message) || "提交人工判词失败，请刷新后重试。";
+          const text = code === "TEAM_TASK_STALE_REVISION" ? t("drawer.submitManualReview.text")
+            : code === "TEAM_CONFLICT" ? t("drawer.submitManualReview.text2")
+            : readString(error?.message) || t("drawer.submitManualReview.text3");
           manualReview.busy = false;
           manualReview.message = text;
           manualReview.tone = "error";
@@ -596,7 +599,7 @@ export function createDrawerView(ctx: ViewContext, actions: {
         const revisionOk = typeof payload.revision === "number" && Number.isSafeInteger(payload.revision) && payload.revision > revision;
         if (!taskIdOk || !revisionOk) {
           manualReview.busy = false;
-          manualReview.message = "服务端回执不完整，未确认人工判词已记录；请刷新后重读。";
+          manualReview.message = t("drawer.submitManualReview.manualReviewMessage4");
           manualReview.tone = "error";
           rerenderEvidence();
           if (runPoll) void runPoll();
@@ -605,18 +608,18 @@ export function createDrawerView(ctx: ViewContext, actions: {
         manualReview.busy = false;
         manualReview.submitted = true;
         manualReview.output = "";
-        manualReview.message = verdict === "approved" ? "已记录人工通过；正在刷新任务状态…" : "已记录人工退回返工；正在刷新任务状态…";
+        manualReview.message = verdict === "approved" ? t("drawer.submitManualReview.manualReviewMessage5") : t("drawer.submitManualReview.manualReviewMessage6");
         manualReview.tone = "ok";
         rerenderEvidence();
-        showToast("已记录人工判词。", "ok");
+        showToast(t("drawer.submitManualReview.showToast"), "ok");
         if (runPoll) void runPoll();
       } catch {
         if (!applies()) return;
         manualReview.busy = false;
-        manualReview.message = "提交人工判词失败，未确认成功；请刷新后重试。";
+        manualReview.message = t("drawer.submitManualReview.manualReviewMessage7");
         manualReview.tone = "error";
         rerenderEvidence();
-        showToast("提交人工判词失败。", "error");
+        showToast(t("drawer.submitManualReview.showToast2"), "error");
       }
     }
     // A Git result is mutable even without a task revision. Only this mount owns these successes.
@@ -654,13 +657,13 @@ export function createDrawerView(ctx: ViewContext, actions: {
         if (!diffPatchMatchesFile(payload, filePath)) throw new Error("invalid diff response");
         if (summary && diffSourceMatches(summary, payload)) return;
         if (!diffBody.querySelector(".task-diff-reload")) {
-          const warning = note("Diff 来源已变化，未显示此文件。请重新加载汇总后重试。");
+          const warning = setReaderCopy(note(""), null, () => t("drawer.fetchDiff.warning"));
           warning.setAttribute("role", "alert");
-          warning.append(actionButton("重新加载汇总", () => {
+          warning.append(setReaderCopy(actionButton("", () => {
             if (!current(key, filePath)) return;
             drawerSignature = ""; // explicit new source: discard both modes and the file cache
             renderDrawer(true);
-          }, "btn task-diff-reload"));
+          }, "btn task-diff-reload"), null, () => t("drawer.fetchDiff.actionButton")));
           diffBody.append(warning);
         }
         throw new Error("diff source changed");
@@ -728,7 +731,7 @@ export function createDrawerView(ctx: ViewContext, actions: {
         }
       }
       const { subject, ready, has_overlap, has_scope_conflict, artifact_paths, ...evidenceFields } = next;
-      const header = JSON.stringify([subject, ready, has_overlap, has_scope_conflict, next.status, next.status_reason,
+      const header = JSON.stringify([subject, ready, has_overlap, has_scope_conflict, next.status, next.status_reason, (next as UiTask & { status_reason_i18n?: unknown }).status_reason_i18n,
         next.accepted, next.review_verdict, next.review_status]);
       if (force || headerStamp !== header) {
         headerStamp = header;
@@ -765,24 +768,37 @@ export function createDrawerView(ctx: ViewContext, actions: {
       }
       mountDiff();
     }
+    refreshTaskLocale = () => {
+      refreshDescription();
+      overview?.refreshLocale();
+      reader?.refreshLocale();
+    };
     syncReading = sync;
     disposeReading = () => {
-      syncReading = disposeReading = undefined;
+      syncReading = disposeReading = refreshTaskLocale = undefined;
       mountedLists = undefined;
       settleAnchor = undefined;
       diffCache.clear();
       overview?.destroy();
       reader?.destroy();
     };
+    let descriptionCopy: () => string = () => t("drawer.loadDiff.renderMarkdown");
+    let loadedDescription = false;
+    function refreshDescription(): void {
+      if (loadedDescription) description.replaceChildren(renderMarkdown(descriptionCopy()));
+    }
     const loadDiff = async () => {
       if (!token) return;
       const key = diffCacheKey(task, usingWorkspace, scope);
       let ready = false;
-      diffBody.replaceChildren(note("正在读取 Git Diff…"));
+      diffBody.replaceChildren(setReaderCopy(note(""), null, () => t("drawer.loadDiff.note")));
       try {
         const payload = await fetchDiff();
         if (!payload || !current(key)) return;
-        description.replaceChildren(renderMarkdown(readString(payload.description) || "暂无任务说明。"));
+        setReaderCopy(description, null, null);
+        descriptionCopy = () => readString(payload.description) || t("drawer.loadDiff.renderMarkdown");
+        loadedDescription = true;
+        refreshDescription();
         ready = true;
         details = readRecord(payload.evidence);
         if (details) {
@@ -791,33 +807,33 @@ export function createDrawerView(ctx: ViewContext, actions: {
         }
         diffBody.replaceChildren();
         if (payload.skipped_unscoped === true) {
-          diffBody.append(note(readString(payload.message) || "未声明 write_scopes，已跳过自动归因"));
-          diffBody.append(actionButton("查看工作区全部未提交变更", () => {
+          diffBody.append(setReaderCopy(note(""), null, () => backendMessage(payload) || t("drawer.loadDiff.note2")));
+          diffBody.append(setReaderCopy(actionButton("", () => {
             if (!current(key)) return;
             workspaceRevision = task.revision;
             usingWorkspace = true;
             void loadDiff();
-          }));
+          }), null, () => t("drawer.loadDiff.actionButton")));
           return;
         }
-        const coverage = diffCoverageNote(payload);
         if (payload.available === false || payload.partial === true) {
-          diffBody.append(note((readString(payload.message) || "无法完整读取 Git 差异。") + coverage),
-            actionButton("重试", () => void loadDiff()));
+          diffBody.append(setReaderCopy(note(""), null, () => (backendMessage(payload) || t("drawer.loadDiff.note3")) + diffCoverageNote(payload)),
+            setReaderCopy(actionButton("", () => void loadDiff()), null, () => t("common.retry")));
           return;
         }
-        if (payload.worktree === true) diffBody.append(note("来源：该成员的独立 Worktree"));
+        if (payload.worktree === true) diffBody.append(setReaderCopy(note(""), null, () => t("drawer.loadDiff.note4")));
         if ((!Array.isArray(payload.files) || !payload.files.length) && !payload.patch && !payload.stat) {
-          const message = readString(payload.message) + coverage;
-          diffBody.append(note(message || (payload.worktree ? "Worktree 内暂无未提交变更。" : "写域内暂无未提交变更。")));
+          const message = backendMessage(payload) + diffCoverageNote(payload);
+          diffBody.append(setReaderCopy(note(""), null, () => message || (payload.worktree ? t("drawer.loadDiff.note5") : t("drawer.loadDiff.note6"))));
           return;
         }
         summary = payload;
         mountDiff();
       } catch {
         if (!current(key)) return;
-        description.textContent = "暂时无法读取任务说明。";
-        diffBody.replaceChildren(note("无法读取 Diff。"), actionButton("重试", () => void loadDiff()));
+        loadedDescription = false;
+        setReaderCopy(description, null, () => t("drawer.loadDiff.descriptionTextContent"));
+        diffBody.replaceChildren(setReaderCopy(note(""), null, () => t("drawer.loadDiff.note7")), setReaderCopy(actionButton("", () => void loadDiff()), null, () => t("common.retry")));
       } finally {
         if (ready && current(key)) settleAnchor?.();
         settleAnchor = undefined;
@@ -832,17 +848,18 @@ export function createDrawerView(ctx: ViewContext, actions: {
     return (restore: () => void) => { settleAnchor = waitForBody(restore); };
   }
 
-  function appendLeadHandoff(recovery: HTMLElement, label: string, text: string): void {
-    const button = actionButton(label, () => void sendHostMessage(text), "btn btn-ghost");
+  function appendLeadHandoff(recovery: HTMLElement, label: () => string, text: string): void {
+    const button = setReaderCopy(actionButton("", () => void sendHostMessage(text), "btn btn-ghost"), null, label);
     button.dataset.focusKey = "lead-handoff";
     button.disabled = !canSendHostMessage(app, state.sidecarBridge);
-    if (button.disabled) recovery.append(note(HOST_MESSAGE_UNAVAILABLE));
+    if (button.disabled) recovery.append(setReaderCopy(note(""), null, () => hostMessageUnavailable()));
     recovery.append(button);
   }
 
   function buildRecovery(task: UiTask, ownerNode: UiNode | undefined, mounted: () => boolean): HTMLElement | undefined {
     if (task.status === "blocked" || task.status === "interrupted" || task.status === "in_progress") {
-      const recoverySection = section(RETRY_SECTION_TITLE);
+      const recoverySection = readerSection(retrySectionTitle);
+      recoverySection.dataset.section = "recovery";
       const externalOwned = isExternalOwnerNode(ownerNode ?? undefined, task.owner);
       const runtimeConnected = state.snapshot?.runtime_connected !== false;
       // The member's own grant wins over the snapshot-wide policy, and only
@@ -850,7 +867,7 @@ export function createDrawerView(ctx: ViewContext, actions: {
       const continueIncrement = ownerNode?.continue_turn_increment ?? state.snapshot?.continue_turn_increment ?? 30;
       if (externalOwned) {
         if (runtimeConnected && ownerNode?.can_continue) {
-          const continueBtn = actionButton(`恢复续跑（+${continueIncrement} 轮）`, () => void continueBlockedNode(ownerNode, continueIncrement), "btn btn-gold");
+          const continueBtn = setReaderCopy(actionButton("", () => void continueBlockedNode(ownerNode, continueIncrement), "btn btn-gold"), null, () => t("drawer.buildRecovery.continueBtn", { continueIncrement }));
           // Holding a key can repeat on the replacement button after focus is restored.
           continueBtn.addEventListener("keydown", event => {
             if (event.repeat && (event.key === "Enter" || event.key === " ")) event.preventDefault();
@@ -860,13 +877,13 @@ export function createDrawerView(ctx: ViewContext, actions: {
         }
         if (!runtimeConnected) {
           recoverySection.append(note(retryUnavailableNote()));
-          appendLeadHandoff(recoverySection, "请 Lead 换模型重试", "请为任务 " + task.id + "（" + task.subject + "）换模型重试。");
+          appendLeadHandoff(recoverySection, () => t("drawer.buildRecovery.askLeadToRetry"), t("drawer.buildRecovery.retryPrompt", { id: task.id, subject: task.subject }));
         } else if (state.availableModelAliases.length > 0) {
           const retryWrap = el("div", "retry-model-box");
           const switchNotice = note(retrySwitchNotice(state.availableModelAliases[0]!.alias));
           switchNotice.classList.add("retry-model-notice");
           const sel = el("select", "member-model-select") as HTMLSelectElement;
-          sel.setAttribute("aria-label", "选择重试模型");
+          setReaderCopy(sel, "aria-label", () => t("drawer.buildRecovery.setAttribute"));
           sel.dataset.draftKey = "retry:model";
           for (const item of state.availableModelAliases) {
             const opt = document.createElement("option");
@@ -876,9 +893,9 @@ export function createDrawerView(ctx: ViewContext, actions: {
           }
           sel.addEventListener("change", () => { switchNotice.textContent = retrySwitchNotice(sel.value); });
           const contextSel = el("select", "member-model-select") as HTMLSelectElement;
-          contextSel.setAttribute("aria-label", "上下文继承模式");
+          setReaderCopy(contextSel, "aria-label", () => t("drawer.buildRecovery.setAttribute2"));
           contextSel.dataset.draftKey = "retry:context";
-          for (const [val, label] of [["fresh", "Fresh（新上下文）"], ["fork", "Fork（继承摘要）"]] as const) {
+          for (const [val, label] of [["fresh", t("drawer.buildRecovery.retryContextOption")], ["fork", t("drawer.buildRecovery.retryContextOption2")]] as const) {
             const opt = document.createElement("option");
             opt.value = val;
             opt.textContent = label;
@@ -886,9 +903,9 @@ export function createDrawerView(ctx: ViewContext, actions: {
           }
           const hintInput = el("input", "settings-input") as HTMLInputElement;
           hintInput.type = "text";
-          hintInput.placeholder = "可选：1 句纠偏提示…";
+          setReaderCopy(hintInput, "placeholder", () => t("drawer.buildRecovery.hintInputPlaceholder"));
           hintInput.dataset.draftKey = "retry:hint";
-          const retryBtn = actionButton(retryButtonLabel(), async () => {
+          const retryBtn = setReaderCopy(actionButton("", async () => {
             const token = state.token;
             if (!token || !sel.value) return;
             // A retry is a compare-and-swap: only hand off the task this drawer really
@@ -929,7 +946,7 @@ export function createDrawerView(ctx: ViewContext, actions: {
             } finally {
               retryBtn.disabled = false;
             }
-          }, "btn btn-gold");
+          }, "btn btn-gold"), null, retryButtonLabel);
           retryBtn.dataset.focusKey = "retry";
           const selects = el("div", "retry-model-selects");
           selects.append(sel, contextSel);
@@ -939,8 +956,8 @@ export function createDrawerView(ctx: ViewContext, actions: {
           recoverySection.append(note(retryUnavailableNote()));
         }
       } else if (task.owner !== null) {
-        recoverySection.append(note("原生任务由 Antigravity 宿主调度，不支持换模型重试，请发给 Lead 处理。"));
-        appendLeadHandoff(recoverySection, "发给 Lead 处理", "请处理任务 " + task.id + "（" + task.subject + "）。");
+        recoverySection.append(setReaderCopy(note(""), null, () => t("drawer.buildRecovery.note")));
+        appendLeadHandoff(recoverySection, () => t("drawer.buildRecovery.handOffToLead"), t("drawer.buildRecovery.handoffPrompt", { id: task.id, subject: task.subject }));
       }
       if (recoverySection.childElementCount > 1) return recoverySection;
     }
@@ -949,7 +966,7 @@ export function createDrawerView(ctx: ViewContext, actions: {
 
   function readPlanDetailTask(value: unknown): { task: UiPlanDetailTask | null; invalid: string[] } {
     const record = readRecord(value);
-    if (!record) return { task: null, invalid: ["任务记录"] };
+    if (!record) return { task: null, invalid: [t("drawer.readPlanDetailTask.invalid")] };
     const invalid: string[] = [];
     const isString = (item: unknown): item is string => typeof item === "string";
     const isNullableString = (item: unknown): item is string | null => item === null || typeof item === "string";
@@ -987,33 +1004,33 @@ export function createDrawerView(ctx: ViewContext, actions: {
 
   function readPlanDetailPage(value: unknown, expected: { revision: number; offset: number; total: number }): { page: UiPlanDetailPage | null; error: string; stale?: boolean } {
     const record = readRecord(value);
-    if (!record) return { page: null, error: "响应不是对象" };
+    if (!record) return { page: null, error: t("drawer.readPlanDetailPage.error") };
     if (record.revision !== expected.revision) {
       const { revision } = record;
-      return { page: null, error: "修订不一致（预期 v" + expected.revision + "，收到 " + String(revision) + "）",
+      return { page: null, error: t("drawer.readPlanDetailPage.error2", { expectedRevision: expected.revision, actualRevision: String(revision) }),
         stale: typeof revision === "number" && Number.isSafeInteger(revision) && revision > 0 };
     }
-    if (record.offset !== expected.offset) return { page: null, error: "offset 不连续（预期 " + expected.offset + "，收到 " + String(record.offset) + "）" };
-    if (record.total !== expected.total) return { page: null, error: "total 不一致（预期 " + expected.total + "，收到 " + String(record.total) + "）" };
+    if (record.offset !== expected.offset) return { page: null, error: t("drawer.readPlanDetailPage.error3", { expectedOffset: expected.offset, actualOffset: String(record.offset) }) };
+    if (record.total !== expected.total) return { page: null, error: t("drawer.readPlanDetailPage.error4", { expectedTotal: expected.total, actualTotal: String(record.total) }) };
     const rows = record.draft_tasks;
-    if (!Array.isArray(rows) || rows.length === 0) return { page: null, error: "页面没有任务" };
-    if (rows.length > expected.total - expected.offset) return { page: null, error: "本页任务数超过剩余总数" };
+    if (!Array.isArray(rows) || rows.length === 0) return { page: null, error: t("drawer.readPlanDetailPage.error5") };
+    if (rows.length > expected.total - expected.offset) return { page: null, error: t("drawer.readPlanDetailPage.error6") };
     const tasks: UiPlanDetailTask[] = [];
     for (const [index, raw] of rows.entries()) {
       const parsed = readPlanDetailTask(raw);
       if (!parsed.task) {
-        return { page: null, error: "第 " + (expected.offset + index + 1) + " 项字段缺失或无效（" + parsed.invalid.join("、") + "）" };
+        return { page: null, error: t("drawer.readPlanDetailPage.error7", { position: (expected.offset + index + 1), invalid: parsed.invalid.join("、") }) };
       }
       tasks.push(parsed.task);
     }
     const next = record.next_offset;
     const end = expected.offset + tasks.length;
     if (next === null) {
-      if (end !== expected.total) return { page: null, error: "next_offset 提前结束（已加载 " + end + " / " + expected.total + "）" };
-    } else if (next === undefined) return { page: null, error: "缺少 next_offset 字段" };
-    else if (end === expected.total) return { page: null, error: "末页的 next_offset 必须为 null" };
+      if (end !== expected.total) return { page: null, error: t("drawer.readPlanDetailPage.error8", { end, total: expected.total }) };
+    } else if (next === undefined) return { page: null, error: t("drawer.readPlanDetailPage.error9") };
+    else if (end === expected.total) return { page: null, error: t("drawer.readPlanDetailPage.error10") };
     else if (typeof next !== "number" || !Number.isSafeInteger(next) || next <= expected.offset || next > expected.total || next !== end) {
-      return { page: null, error: "next_offset 未连续前进（预期 " + end + "，收到 " + String(next) + "）" };
+      return { page: null, error: t("drawer.readPlanDetailPage.error11", { end, next: String(next) }) };
     }
     return {
       page: {
@@ -1030,17 +1047,17 @@ export function createDrawerView(ctx: ViewContext, actions: {
     const header = el("div", "detail-head");
     const id = el("div", "detail-id");
     const title = el("h2", "detail-name");
-    title.textContent = plan.status === "draft" ? "待审批计划" : PLAN_STATUS_LABEL[plan.status];
+    setReaderCopy(title, null, () => plan.status === "draft" ? t("drawer.buildPlanDetail.titleTextContent") : PLAN_STATUS_LABEL[plan.status]);
     const summary = el("div", "detail-kind");
-    summary.textContent = "v" + plan.revision + " · " + plan.task_count + " 项任务";
+    setReaderCopy(summary, null, () => t("drawer.buildPlanDetail.revisionAndTaskCount", { revision: plan.revision, taskCount: formatNumber(plan.task_count) }));
     id.append(title, summary);
     header.append(id, detailClose());
     const intro = el("div", "plan-intro");
     if (plan.status === "draft" && plan.description) intro.append(markdownBlock(plan.description, "plan-description"));
     body.append(header, intro);
     if (plan.status !== "draft") {
-      body.append(note("计划已决定，不再接受批准或驳回。批准计划仅创建待领取任务，不会自动开始执行。"));
-      const sourceLabel = note(planDecisionSourceLabel(plan.decision_source));
+      body.append(setReaderCopy(note(""), null, () => t("drawer.buildPlanDetail.note")));
+      const sourceLabel = setReaderCopy(note(""), null, () => planDecisionSourceLabel(plan.decision_source));
       sourceLabel.classList.add("plan-decision-source");
       sourceLabel.setAttribute("role", "status");
       body.append(sourceLabel);
@@ -1048,17 +1065,17 @@ export function createDrawerView(ctx: ViewContext, actions: {
       return;
     }
     const previewNote = plan.draft_truncated === true
-      ? note("快照预览已省略部分内容，正在从服务端加载完整草案；加载完成前不能批准。") : undefined;
+      ? setReaderCopy(note(""), null, () => t("drawer.buildPlanDetail.previewNote")) : undefined;
     if (previewNote) body.append(previewNote);
-    const status = note("正在加载完整草案… 全部字段可见前不能批准。");
+    const status = note(t("drawer.buildPlanDetail.status"));
     status.classList.add("plan-load-status");
     status.setAttribute("role", "status");
     const list = el("ul", "plan-draft-tasks");
     list.hidden = true;
     const decisions = el("div", "plan-decision");
-    const approve = actionButton("批准计划", () => void decide("approve"), "btn btn-gold plan-approve");
-    const reject = actionButton("驳回计划", () => void decide("reject"), "btn plan-reject");
-    const reload = actionButton("重新加载完整草案", () => restart(), "btn btn-ghost plan-reload");
+    const approve = setReaderCopy(actionButton("", () => void decide("approve"), "btn btn-gold plan-approve"), null, () => t("drawer.buildPlanDetail.approve"));
+    const reject = setReaderCopy(actionButton("", () => void decide("reject"), "btn plan-reject"), null, () => t("drawer.buildPlanDetail.reject"));
+    const reload = setReaderCopy(actionButton("", () => restart(), "btn btn-ghost plan-reload"), null, () => t("drawer.buildPlanDetail.reloadDraft"));
     const decisionNote = note("");
     decisionNote.classList.add("plan-decision-note");
     decisionNote.setAttribute("role", "status");
@@ -1104,14 +1121,13 @@ export function createDrawerView(ctx: ViewContext, actions: {
       reject.disabled = !canReject();
       reload.disabled = !mounted() || blocksReload();
       if (previewNote) previewNote.hidden = phase !== "loading" || lock === "decided";
-      if (lock === "decided") status.textContent = "已提交计划决定，等待看板刷新…";
-      else if (phase === "loading") status.textContent = "正在加载完整草案 " + loaded + " / " + total + " 项… 全部字段可见前不能批准。";
-      else if (phase === "ready") status.textContent = "完整草案已加载 " + loaded + " / " + total + " 项（v" + revision + "）。请核对全部任务后再决定。";
-      else if (phase === "error") status.textContent = errorText + " 已禁止批准；请重新加载完整草案。";
-      else status.textContent = (errorText ? errorText + "。" : "")
-        + "计划已变化、修订不一致或会话失效，已停止加载并禁止批准或驳回。请重新加载完整草案。";
-      const message = decisionNoteText || (lock === "pending" ? "正在提交计划决定…"
-        : lock === "recheck" && phase !== "stale" ? "上次计划决定尚未核实，请重新加载完整草案。" : "");
+      if (lock === "decided") setReaderCopy(status, null, () => t("drawer.refreshControls.statusTextContent"));
+      else if (phase === "loading") setReaderCopy(status, null, () => t("drawer.refreshControls.statusTextContent2", { loaded, total }));
+      else if (phase === "ready") setReaderCopy(status, null, () => t("drawer.refreshControls.statusTextContent3", { loaded, total, revision }));
+      else if (phase === "error") setReaderCopy(status, null, () => t("drawer.refreshControls.statusTextContent4", { errorText }));
+      else setReaderCopy(status, null, () => t("drawer.refreshControls.statusTextContent5", { detail1: (errorText ? errorText + "。" : "") }));
+      const message = decisionNoteText || (lock === "pending" ? t("drawer.refreshControls.message")
+        : lock === "recheck" && phase !== "stale" ? t("drawer.refreshControls.message2") : "");
       decisionNote.textContent = message;
       decisionNote.setAttribute("role", decisionTone === "error" ? "alert" : "status");
       decisionNote.hidden = message === "";
@@ -1125,26 +1141,28 @@ export function createDrawerView(ctx: ViewContext, actions: {
       row.append(subject);
       const description = el("div", "plan-task-text");
       if (task.description.trim()) description.append(markdownBlock(task.description, "plan-task-description"));
-      else description.append(note("暂无说明。"));
+      else description.append(setReaderCopy(note(""), null, () => t("drawer.appendTask.note")));
       row.append(description);
       const deps = el("div", "task-chips");
-      deps.append(chip(task.blocked_by.length ? "依赖：" + task.blocked_by.join(", ") : "依赖：无"));
+      deps.append(setReaderCopy(chip(""), null, () => task.blocked_by.length ? t("drawer.appendTask.chip", { blockedBy: task.blocked_by.join(", ") }) : t("drawer.appendTask.chip2")));
       row.append(deps);
       if (task.write_scopes.length) {
         const scopes = el("div", "task-chips");
         for (const scope of task.write_scopes) scopes.append(chip(scope));
         row.append(scopes);
-      } else row.append(note("未声明写域。"));
-      row.append(note(task.verify_cmd ? "验证：" + task.verify_cmd : "验证：未设置验证命令"));
-      if (task.verify_timeout_seconds !== null) row.append(note("验证超时：" + task.verify_timeout_seconds + " 秒"));
+      } else row.append(setReaderCopy(note(""), null, () => t("drawer.appendTask.note2")));
+      row.append(setReaderCopy(note(""), null, () => task.verify_cmd ? t("drawer.appendTask.note3", { verifyCmd: task.verify_cmd }) : t("drawer.appendTask.note4")));
+      if (task.verify_timeout_seconds !== null) row.append(setReaderCopy(note(""), null, () => t("drawer.appendTask.note5", { verifyTimeoutSeconds: formatNumber(task.verify_timeout_seconds ?? 0) })));
+      row.append(setReaderCopy(note(""), null, () => {
       const reviewParts: string[] = [];
-      if (task.review_model) reviewParts.push("模型 " + task.review_model);
-      else reviewParts.push("模型：未设置（不自动审阅）");
+      if (task.review_model) reviewParts.push(t("drawer.appendTask.push", { reviewModel: task.review_model }));
+      else reviewParts.push(t("drawer.appendTask.push2"));
       if (task.max_review_rounds !== null) {
-        reviewParts.push(task.max_review_rounds === 0 ? "自动审阅 0 轮" : "最多 " + task.max_review_rounds + " 轮");
-      } else reviewParts.push("审阅轮数：默认");
-      row.append(note("审阅：" + reviewParts.join(" · ")));
-      if (task.task_id !== null) row.append(note("任务 ID：" + task.task_id));
+        reviewParts.push(task.max_review_rounds === 0 ? t("drawer.appendTask.push3") : t("drawer.appendTask.push4", { maxReviewRounds: task.max_review_rounds }));
+      } else reviewParts.push(t("drawer.appendTask.push5"));
+      return t("drawer.appendTask.note6", { reviewParts: reviewParts.join(" · ") });
+      }));
+      if (task.task_id !== null) row.append(setReaderCopy(note(""), null, () => t("drawer.appendTask.note7", { taskId: task.task_id ?? "" })));
       list.append(row);
     }
 
@@ -1170,7 +1188,7 @@ export function createDrawerView(ctx: ViewContext, actions: {
         return false;
       }
       if (!samePlan()) { failStale(version); return false; }
-      if (!sameTaskCount()) { fail(version, "草案任务总数与当前快照不一致"); return false; }
+      if (!sameTaskCount()) { fail(version, t("drawer.loadApplies.fail")); return false; }
       return true;
     }
 
@@ -1191,7 +1209,7 @@ export function createDrawerView(ctx: ViewContext, actions: {
       list.hidden = true;
       refreshControls();
       if (!loadApplies(version)) return;
-      if (total <= 0) { fail(version, "计划未声明任何任务"); return; }
+      if (total <= 0) { fail(version, t("drawer.loadAll.fail")); return; }
       while (offset < total) {
         try {
           const result = await callServerTool("team_ui_get_snapshot", {
@@ -1204,12 +1222,12 @@ export function createDrawerView(ctx: ViewContext, actions: {
             const code = readString(errorRecord?.code);
             if (invalidatesPlan(code)) { failStale(version); return; }
             const message = readString(errorRecord?.message);
-            fail(version, "加载第 " + (offset + 1) + " 项起的草案失败" + (message ? "：" + message : ""));
+            fail(version, t("drawer.loadAll.fail2", { position: (offset + 1), detail2: (message ? "：" + message : "") }));
             return;
           }
           const parsed = readPlanDetailPage(rawPayload, { revision, offset, total });
           if (!parsed.page) {
-            const message = "第 " + offset + " 项起的页面无效：" + parsed.error;
+            const message = t("drawer.loadAll.message", { offset, error: parsed.error });
             if (parsed.stale) failStale(version, message);
             else fail(version, message);
             return;
@@ -1221,22 +1239,22 @@ export function createDrawerView(ctx: ViewContext, actions: {
           }
           for (const [index, task] of page.draft_tasks.entries()) appendTask(task, offset + index);
           loaded += page.draft_tasks.length;
-          if (loaded > total) { fail(version, "任务总数超过计划声明的 total"); return; }
+          if (loaded > total) { fail(version, t("drawer.loadAll.fail3")); return; }
           list.hidden = loaded === 0;
           if (page.next_offset === null || loaded >= total) {
-            if (loaded !== total) { fail(version, "页面在全部任务加载完成前结束"); return; }
+            if (loaded !== total) { fail(version, t("drawer.loadAll.fail4")); return; }
             break;
           }
           offset = page.next_offset;
           refreshControls();
         } catch {
           if (!loadApplies(version)) return;
-          fail(version, "无法读取第 " + (offset + 1) + " 项起的页面");
+          fail(version, t("drawer.loadAll.fail5", { position: (offset + 1) }));
           return;
         }
       }
       if (!loadApplies(version)) return;
-      if (!allTasksRendered()) { fail(version, "草案任务未全部显示"); return; }
+      if (!allTasksRendered()) { fail(version, t("drawer.loadAll.fail6")); return; }
       phase = "ready";
       // A recheck confirms the current draft only after all pages validate and render.
       if (recheck && planDecisionLock === recheck) planDecisionLock = undefined;
@@ -1255,7 +1273,7 @@ export function createDrawerView(ctx: ViewContext, actions: {
       const version = ++loadVersion; // Reject can start before a detail request finishes.
       const attempt: PlanDecisionLock = { key, phase: "pending" };
       planDecisionLock = attempt;
-      decisionNoteText = decision === "approve" ? "正在提交批准…" : "正在提交驳回…";
+      decisionNoteText = decision === "approve" ? t("drawer.decide.decisionNoteText") : t("drawer.decide.decisionNoteText2");
       decisionTone = "";
       refreshControls();
       try {
@@ -1277,10 +1295,10 @@ export function createDrawerView(ctx: ViewContext, actions: {
             return;
           }
           phase = "error";
-          errorText = "计划决定未成功";
-          decisionNoteText = "决定失败：" + (readString(error?.message) || "服务端未确认") + "。请重新加载完整草案后重试。";
+          errorText = t("drawer.decide.errorText");
+          decisionNoteText = t("drawer.decide.decisionNoteText3", { reason: (readString(error?.message) || t("drawer.decide.decisionNoteText4")) });
           decisionTone = "error";
-          showToast("计划决定失败。", "error");
+          showToast(t("drawer.decide.showToast"), "error");
           return;
         }
         const wantedStatus = decision === "approve" ? "approved" : "rejected";
@@ -1288,8 +1306,8 @@ export function createDrawerView(ctx: ViewContext, actions: {
           || !Number.isSafeInteger(payload.revision) || payload.revision <= revision) {
           if (!mounted()) return;
           phase = "error";
-          errorText = "服务端回执与请求不一致，未确认决定成功。";
-          decisionNoteText = "服务端回执与请求不一致，未确认决定成功；请重新加载完整草案后重读。";
+          errorText = t("drawer.decide.errorText2");
+          decisionNoteText = t("drawer.decide.decisionNoteText5");
           decisionTone = "error";
           return;
         }
@@ -1297,16 +1315,16 @@ export function createDrawerView(ctx: ViewContext, actions: {
         // the old mount’s notifications or reload side effects to the new one.
         attempt.phase = "decided";
         if (!mounted()) return;
-        decisionNoteText = decision === "approve" ? "计划已批准；批准仅创建待领取任务，不会自动开始执行。" : "计划已驳回；可修改草案后重新提交。";
+        decisionNoteText = decision === "approve" ? t("drawer.decide.decisionNoteText6") : t("drawer.decide.decisionNoteText7");
         decisionTone = "ok";
-        showToast(decision === "approve" ? "计划已批准。" : "计划已驳回。", "ok");
+        showToast(decision === "approve" ? t("chrome.plan.approvedAnnouncement") : t("drawer.decide.showToast2"), "ok");
         if (runPoll) void runPoll();
       } catch {
         if (version !== loadVersion || !mounted()) return;
         if (!sameDecisionPlan()) { failStale(version); return; }
         phase = "error";
-        errorText = "计划决定未得到服务端确认";
-        decisionNoteText = "计划决定未得到服务端确认；请重新加载完整草案后重试。";
+        errorText = t("drawer.decide.errorText3");
+        decisionNoteText = t("drawer.decide.decisionNoteText8");
         decisionTone = "error";
       } finally {
         if (planDecisionLock === attempt && (!bound() || !samePlan())) planDecisionLock = undefined;
@@ -1561,8 +1579,17 @@ export function createDrawerView(ctx: ViewContext, actions: {
     lastFocus = null;
   }
 
+  function refreshDrawerLocale(): void {
+    if (!state.drawerOpen) return;
+    refreshTaskLocale?.();
+    const plan = state.snapshot?.plan;
+    if (state.selectedPlan && plan) refreshPlanControls?.(drawerKey);
+    refreshReaderCopy(elements.drawerPanel);
+    syncReading?.();
+  }
+
   return {
-    renderDrawer, openDrawer, closeDrawer, clearFocus, focusMemberInBoard, selectNode, openTaskDiff,
+    renderDrawer, refreshDrawerLocale, openDrawer, closeDrawer, clearFocus, focusMemberInBoard, selectNode, openTaskDiff,
     selectTask, focusTask, focusMember, restoreFocus, undock, syncTaskWorktree, dispose,
   };
 }

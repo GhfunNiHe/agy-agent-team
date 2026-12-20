@@ -20,6 +20,7 @@ import { probeRuntimeControl } from "./runtime-control.js";
 import { inspectRuntimePolicyFile } from "./runtime-policy.js";
 import { ConfigFiles, type ConfigScope } from "./state-files.js";
 import { TeamError } from "./types.js";
+import { uiI18n, type UiI18nDescriptor } from "./ui/display-helpers.js";
 import { isTempWorkspacePath } from "./ui/board-recovery.js";
 import {
   enableSidecarConfig,
@@ -80,6 +81,36 @@ function describeWakeConsumer(health: WakeConsumerHealth): string {
   return parts.join("；");
 }
 
+function describeWakeConsumerI18n(health: WakeConsumerHealth): UiI18nDescriptor[] {
+  const statusLabels: Readonly<Record<WakeConsumerStatus, UiI18nDescriptor>> = {
+    disabled: uiI18n("backend.doctor.wake.status.disabled"),
+    ready: uiI18n("backend.doctor.wake.status.ready"),
+    degraded: uiI18n("backend.doctor.wake.status.degraded"),
+    starting: uiI18n("backend.doctor.wake.status.starting"),
+    stopped: uiI18n("backend.doctor.wake.status.stopped"),
+    stale: uiI18n("backend.doctor.wake.status.stale"),
+    corrupt: uiI18n("backend.doctor.wake.status.corrupt"),
+  };
+  const parts = [statusLabels[health.status], health.ready
+    ? uiI18n("backend.doctor.wake.readyStatus", { status: health.status })
+    : uiI18n("backend.doctor.wake.notReadyStatus", { status: health.status })];
+  if (health.degraded_reasons.length > 0) {
+    parts.push(uiI18n("backend.doctor.wake.degradedReasons", { reasons: health.degraded_reasons.join("、") }));
+  }
+  parts.push(uiI18n("backend.doctor.wake.counts", { unconfirmed: health.unconfirmed_total, pending: health.pending, failed: health.failed, delivered: health.delivered }));
+  if (health.last_ack_at !== undefined) {
+    parts.push(uiI18n("backend.doctor.wake.lastAck", { at: health.last_ack_at }));
+  }
+  const failure = health.last_failure;
+  if (failure !== undefined) {
+    const params = { category: failure.category, at: failure.at };
+    parts.push(failure.event_ids.length > 0
+      ? uiI18n("backend.doctor.wake.lastFailureCount", { ...params, count: failure.event_ids.length })
+      : uiI18n("backend.doctor.wake.lastFailure", params));
+  }
+  return parts;
+}
+
 export type DoctorSeverity = "ok" | "warn" | "error";
 
 export type DoctorFixActionId =
@@ -90,6 +121,7 @@ export type DoctorFixActionId =
 export interface DoctorFixAction {
   readonly id: DoctorFixActionId;
   readonly label: string;
+  readonly label_i18n?: UiI18nDescriptor;
 }
 
 export interface DoctorCheckItem {
@@ -98,6 +130,10 @@ export interface DoctorCheckItem {
   readonly title: string;
   readonly status: DoctorSeverity;
   readonly summary: string;
+  readonly title_i18n?: UiI18nDescriptor;
+  readonly summary_i18n?: UiI18nDescriptor;
+  /** Render every part; fall back to summary if a translation is unavailable. */
+  readonly summary_i18n_parts?: readonly UiI18nDescriptor[];
   readonly details?: Record<string, unknown>;
   readonly fix_action?: DoctorFixAction;
 }
@@ -118,6 +154,8 @@ export interface DoctorOptions {
   readonly home?: string;
   readonly env?: NodeJS.ProcessEnv;
   readonly runningVersion: string;
+  /** Opt in to UI metadata; legacy Doctor callers keep the exact report shape. */
+  readonly includeI18n?: boolean;
   /** True when called directly inside the live MCP Server process (no loopback hop needed). */
   readonly inMcpProcess?: boolean;
   readonly signal?: AbortSignal;
@@ -220,10 +258,16 @@ export async function runTeamDoctor(options: DoctorOptions): Promise<DoctorRepor
     id: "version_consistency",
     category: "version",
     title: "插件版本一致性",
+    title_i18n: uiI18n("backend.doctor.title.version"),
     status: mismatches.length === 0 ? "ok" : "warn",
     summary: mismatches.length === 0
       ? `运行版本 v${options.runningVersion}${pkgVersion || pluginVersion ? " 与插件清单一致" : ""}`
       : `运行版本 v${options.runningVersion} 与 ${mismatches.join("、")} 不一致，建议重新构建或重启宿主`,
+    summary_i18n: mismatches.length > 0
+      ? uiI18n("backend.doctor.summary.versionMismatch", { version: options.runningVersion, mismatches: mismatches.join("、") })
+      : pkgVersion || pluginVersion
+        ? uiI18n("backend.doctor.summary.versionMatches", { version: options.runningVersion })
+        : uiI18n("backend.doctor.summary.version", { version: options.runningVersion }),
     details: {
       running_version: options.runningVersion,
       package_version: pkgVersion,
@@ -269,8 +313,21 @@ export async function runTeamDoctor(options: DoctorOptions): Promise<DoctorRepor
     id: "sidecar_readiness",
     category: "sidecar",
     title: "Sidecar 与运行通道就绪状态",
+    title_i18n: uiI18n("backend.doctor.title.sidecar"),
     status: sidecarStatus,
     summary: sidecarSummary,
+    ...(wakeSettings.sidecar_id === null
+      ? { summary_i18n: uiI18n("backend.doctor.wake.unidentifiedSidecar") }
+      : !wakeEnabled
+        ? { summary_i18n: uiI18n("backend.doctor.wake.sidecarDisabled") }
+        : { summary_i18n_parts: [
+          runtimeHealth.connected
+            ? leadBound
+              ? uiI18n("backend.doctor.wake.sidecarLeadBound")
+              : uiI18n("backend.doctor.wake.sidecarLeadUnbound")
+            : uiI18n("backend.doctor.wake.sidecarOffline"),
+          ...describeWakeConsumerI18n(wakeHealth),
+        ] }),
     details: {
       ...wakeSettings,
       runtime_connected: runtimeHealth.connected,
@@ -291,9 +348,10 @@ export async function runTeamDoctor(options: DoctorOptions): Promise<DoctorRepor
       // Repeat the caveat in the structured payload so no consumer of this
       // report can render an ack as a read receipt.
       wake_ack_meaning: WAKE_ACK_CAVEAT,
+      wake_ack_meaning_i18n: uiI18n("backend.doctor.wake.ackCaveat"),
     },
     ...(!wakeEnabled && wakeSettings.sidecar_id !== null
-      ? { fix_action: { id: "enable_sidecar", label: "一键启用 Sidecar" } }
+      ? { fix_action: { id: "enable_sidecar", label: "一键启用 Sidecar", label_i18n: uiI18n("backend.doctor.label.sidecar") } }
       : {}),
   });
 
@@ -327,17 +385,29 @@ export async function runTeamDoctor(options: DoctorOptions): Promise<DoctorRepor
     // Reported under config health below.
   }
 
+  const proxy = httpsProxy ?? httpProxy;
   const proxyMismatch = hasProxyEnv && !allowProxyFakeIpWebFetch;
+  const networkParams = { models: configuredModels, search: webSearchRoute, fetch: webFetchRoute };
   checks.push({
     id: "network_proxy",
     category: "network",
     title: "网络、代理与模型路由",
+    title_i18n: uiI18n("backend.doctor.title.network"),
     status: webConfigError ? "error" : proxyMismatch ? "warn" : "ok",
     summary: webConfigError
       ? `联网配置读取失败：${webConfigError}`
       : proxyMismatch
         ? `检测到代理环境变量（${httpsProxy ?? httpProxy}），但 web_fetch 代理/Fake-IP 开关已关闭`
         : `已配置 ${configuredModels} 个外部模型；联网路由 search=${webSearchRoute} / fetch=${webFetchRoute}；代理/Fake-IP=${allowProxyFakeIpWebFetch ? "开启" : "关闭"}${hasProxyEnv ? `（${httpsProxy ?? httpProxy}）` : ""}`,
+    summary_i18n: webConfigError
+      ? uiI18n("backend.doctor.summary.webConfigFailed", { detail: webConfigError })
+      : proxyMismatch && proxy !== null
+        ? uiI18n("backend.doctor.summary.proxyMismatch", { proxy })
+        : proxy !== null
+          ? uiI18n("backend.doctor.summary.proxyEnabledWithUrl", { ...networkParams, proxy })
+          : allowProxyFakeIpWebFetch
+            ? uiI18n("backend.doctor.summary.proxyEnabled", networkParams)
+            : uiI18n("backend.doctor.summary.proxyDisabled", networkParams),
     details: {
       configured_models: configuredModels,
       https_proxy: httpsProxy,
@@ -348,7 +418,7 @@ export async function runTeamDoctor(options: DoctorOptions): Promise<DoctorRepor
       web_fetch_route: webFetchRoute,
     },
     ...(proxyMismatch
-      ? { fix_action: { id: "enable_proxy_fake_ip_web_fetch", label: "开启代理 / Fake-IP 兼容" } }
+      ? { fix_action: { id: "enable_proxy_fake_ip_web_fetch", label: "开启代理 / Fake-IP 兼容", label_i18n: uiI18n("backend.doctor.label.proxy") } }
       : {}),
   });
 
@@ -406,8 +476,18 @@ export async function runTeamDoctor(options: DoctorOptions): Promise<DoctorRepor
     id: "config_board_health",
     category: "config",
     title: "配置、SKILL 体积与看板健康度",
+    title_i18n: uiI18n("backend.doctor.title.config"),
     status: configStatus,
     summary: configSummaryParts.join("；"),
+    summary_i18n_parts: [
+      corruptConfigs.length > 0
+        ? uiI18n("backend.doctor.summary.corruptConfigs", { count: corruptConfigs.length })
+        : uiI18n("backend.doctor.summary.validConfig"),
+      ...(skillBytes === null || skillHeadroom === null ? [] : [
+        uiI18n("backend.doctor.summary.skillBytes", { bytes: skillBytes, target: SKILL_TARGET_BYTES, headroom: skillHeadroom }),
+      ]),
+      ...(recentStats.stale === 0 ? [] : [uiI18n("backend.doctor.summary.staleBoards", { count: recentStats.stale })]),
+    ],
     details: {
       corrupt_configs: corruptConfigs,
       skill_bytes: skillBytes,
@@ -418,7 +498,7 @@ export async function runTeamDoctor(options: DoctorOptions): Promise<DoctorRepor
       stale_recent_boards: recentStats.stale,
     },
     ...(recentStats.stale > 0
-      ? { fix_action: { id: "clean_stale_recent_boards", label: "清理无效临时看板记录" } }
+      ? { fix_action: { id: "clean_stale_recent_boards", label: "清理无效临时看板记录", label_i18n: uiI18n("backend.doctor.label.recentBoards") } }
       : {}),
   });
 
@@ -434,7 +514,11 @@ export async function runTeamDoctor(options: DoctorOptions): Promise<DoctorRepor
     overall,
     running_version: options.runningVersion,
     runtime_connected: runtimeHealth.connected,
-    checks,
+    checks: options.includeI18n ? checks : checks.map(({ title_i18n: _title, summary_i18n: _summary, summary_i18n_parts: _parts, ...check }) => {
+      if (check.fix_action === undefined) return check;
+      const { label_i18n: _label, ...fix_action } = check.fix_action;
+      return { ...check, fix_action };
+    }),
   };
 }
 
@@ -442,20 +526,23 @@ export async function runTeamDoctor(options: DoctorOptions): Promise<DoctorRepor
 export async function applyDoctorFix(
   fixId: DoctorFixActionId,
   options: DoctorOptions,
-): Promise<{ fixed: boolean; action: DoctorFixActionId; message: string; report: DoctorReport }> {
+): Promise<{ fixed: boolean; action: DoctorFixActionId; message: string; message_i18n?: UiI18nDescriptor; report: DoctorReport }> {
   const home = options.home ?? homedir();
   const env = options.env ?? process.env;
   let message = "";
+  let messageI18n: UiI18nDescriptor;
 
   switch (fixId) {
     case "enable_sidecar": {
       const { sidecar_id } = await enableSidecarConfig(home);
       message = `已在全局配置中启用 ${sidecar_id} Sidecar。`;
+      messageI18n = uiI18n("backend.doctor.message.sidecarEnabled", { sidecarId: sidecar_id });
       break;
     }
     case "enable_proxy_fake_ip_web_fetch": {
       if (!options.workspaceRoot) {
-        throw new TeamError("TEAM_INVALID_ARGUMENT", "workspace_root is required to update web proxy settings.");
+        throw new TeamError("TEAM_INVALID_ARGUMENT", "workspace_root is required to update web proxy settings.",
+          options.includeI18n ? { message_i18n: uiI18n("backend.doctor.message.workspaceRequired") } : undefined);
       }
       await saveWebConfig(
         { workspaceRoot: options.workspaceRoot, env, home },
@@ -477,6 +564,7 @@ export async function applyDoctorFix(
         // Ignore if workspace web config is unreadable; global update already succeeded.
       }
       message = "已开启全局 web_fetch 代理 / Fake-IP 兼容开关（并同步清理工作区禁用覆盖）。";
+      messageI18n = uiI18n("backend.doctor.message.proxyEnabled");
       break;
     }
     case "clean_stale_recent_boards": {
@@ -498,12 +586,14 @@ export async function applyDoctorFix(
         return { boards: kept };
       });
       message = `已清理 ${removed} 条失效或临时工作区看板记录。`;
+      messageI18n = uiI18n("backend.doctor.message.staleBoardsRemoved", { removed });
       break;
     }
     default:
-      throw new TeamError("TEAM_INVALID_ARGUMENT", `Unsupported doctor fix action: ${String(fixId)}`);
+      throw new TeamError("TEAM_INVALID_ARGUMENT", `Unsupported doctor fix action: ${String(fixId)}`,
+        options.includeI18n ? { message_i18n: uiI18n("backend.doctor.message.unsupported", { action: String(fixId) }) } : undefined);
   }
 
   const report = await runTeamDoctor(options);
-  return { fixed: true, action: fixId, message, report };
+  return { fixed: true, action: fixId, message, ...(options.includeI18n ? { message_i18n: messageI18n } : {}), report };
 }

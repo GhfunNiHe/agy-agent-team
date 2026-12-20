@@ -1,3 +1,7 @@
+import { t } from "./i18n/index.js";
+import { backendMessage } from "./snapshot-reader.js";
+export { backendMessage, resolveBackendText } from "./snapshot-reader.js";
+import { ZH_CN } from "./i18n/locales/zh-CN.js";
 import { PostMessageTransport, type App } from "@modelcontextprotocol/ext-apps";
 import type { Transport, TransportSendOptions } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { JSONRPCMessage, RequestId } from "@modelcontextprotocol/sdk/types.js";
@@ -158,7 +162,9 @@ export interface SidecarHostBridge {
   memberStandaloneUrl(boardId: string, memberId: string, workspaceRoot?: string): string;
 }
 
-export const HOST_MESSAGE_UNAVAILABLE = "当前视图不能向对话发送消息。请在对话中手动联系 Lead。";
+// Kept as a default-locale export; interactive renderers use the live getter.
+export const HOST_MESSAGE_UNAVAILABLE = ZH_CN["chrome.sync.messageUnavailable"];
+export function hostMessageUnavailable(): string { return t("chrome.sync.messageUnavailable"); }
 
 export function canSendHostMessage(app: Pick<App, "getHostCapabilities">, bridge: SidecarHostBridge | null): boolean {
   // MCP Apps negotiates content modalities per connection. Context updates are
@@ -321,7 +327,7 @@ function hostMessageRecord(data: unknown): Record<string, unknown> | undefined {
 function describeError(error: unknown): string {
   if (error instanceof Error && error.message.length > 0) return error.message.slice(0, 400);
   if (typeof error === "string" && error.length > 0) return error.slice(0, 400);
-  return "The Sidecar request failed.";
+  return t("hostTransport.describeError.copy");
 }
 
 function safeStringify(value: unknown): string {
@@ -554,9 +560,9 @@ export function createSidecarHttpTransport(options: SidecarHttpTransportOptions 
     callOptions?: SidecarToolCallOptions,
   ): Promise<SidecarToolResult> {
     const toolName = typeof name === "string" ? name.trim() : "";
-    if (toolName.length === 0) return toolFailure("TEAM_INVALID_ARGUMENT", "A tool name is required.");
+    if (toolName.length === 0) return toolFailure("TEAM_INVALID_ARGUMENT", t("hostTransport.callTool.toolFailure"));
     const fetchImpl = options.fetchImpl ?? (typeof fetch === "function" ? fetch : undefined);
-    if (fetchImpl === undefined) return toolFailure("TEAM_UNAVAILABLE", "This page cannot reach the Sidecar.");
+    if (fetchImpl === undefined) return toolFailure("TEAM_UNAVAILABLE", t("hostTransport.callTool.toolFailure2"));
     const context: Record<string, unknown> = { workspace_roots: [...workspaceRoots] };
     if (conversationId !== undefined) context.conversation_id = conversationId;
     // One deadline covers the request *and* the body: a Sidecar that accepts the
@@ -573,11 +579,11 @@ export function createSidecarHttpTransport(options: SidecarHttpTransportOptions 
     const onTimeout = (): void => {
       timedOut = true;
       abortForDeadline();
-      rejectDeadline?.(new Error("The Sidecar request timed out."));
+      rejectDeadline?.(new Error(t("hostTransport.onTimeout.rejectDeadline")));
     };
     const onExternalAbort = (): void => {
       abortForDeadline();
-      rejectDeadline?.(new Error("The Sidecar request was cancelled."));
+      rejectDeadline?.(new Error(t("hostTransport.onExternalAbort.rejectDeadline")));
     };
     if (externalSignal !== undefined) {
       if (externalSignal.aborted) onExternalAbort();
@@ -612,7 +618,7 @@ export function createSidecarHttpTransport(options: SidecarHttpTransportOptions 
     } catch (error) {
       return toolFailure(
         "TEAM_UNAVAILABLE",
-        timedOut ? "The Sidecar request timed out." : describeError(error),
+        timedOut ? t("hostTransport.onTimeout.rejectDeadline") : describeError(error),
         timedOut ? { timed_out: true } : undefined,
       );
     } finally {
@@ -620,9 +626,9 @@ export function createSidecarHttpTransport(options: SidecarHttpTransportOptions 
       if (externalSignal !== undefined) externalSignal.removeEventListener("abort", onExternalAbort);
       abortForDeadline();
     }
-    if (timedOut) return toolFailure("TEAM_UNAVAILABLE", "The Sidecar request timed out.", { timed_out: true });
+    if (timedOut) return toolFailure("TEAM_UNAVAILABLE", t("hostTransport.onTimeout.rejectDeadline"), { timed_out: true });
     if (payload === undefined) {
-      return toolFailure("TEAM_INTERNAL_ERROR", "The Sidecar returned an unreadable response.");
+      return toolFailure("TEAM_INTERNAL_ERROR", t("hostTransport.callTool.toolFailure3"));
     }
     if (payload.ok === true) {
       const result = payload.result;
@@ -634,8 +640,7 @@ export function createSidecarHttpTransport(options: SidecarHttpTransportOptions 
     }
     const error = isRecord(payload.error) ? payload.error : {};
     const code = typeof error.code === "string" && error.code.length > 0 ? error.code : "TEAM_INTERNAL_ERROR";
-    const message = typeof error.message === "string" && error.message.length > 0
-      ? error.message : "The Sidecar tool call failed.";
+    const message = backendMessage(error, t("hostTransport.callTool.message"));
     return toolFailure(code, message, isRecord(error.details) ? error.details : undefined);
   }
 

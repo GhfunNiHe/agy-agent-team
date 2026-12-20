@@ -1,3 +1,5 @@
+import { formatNumber, getLocale, t } from "./i18n/index.js";
+import { backendMessage } from "./snapshot-reader.js";
 import { type ViewContext } from "./view-context.js";
 import { type UiSurfaceStyle } from "./liquid-glass.js";
 import { payloadOf, readRecord, readString } from "./snapshot-reader.js";
@@ -27,9 +29,9 @@ function formatAutoContinueGuardrail(
     && Number.isInteger(autoContinueMaxTotalTurns)
     && autoContinueMaxTotalTurns >= 1
   ) {
-    return `允许 Leader 自动续跑（当前生效护栏：最多 ${maxAutoContinues} 次 / 累计 ${autoContinueMaxTotalTurns} 轮）`;
+    return t("runtimePolicy.formatAutoContinueGuardrail.effectiveContinuationGuardrails", { maxAutoContinues: formatNumber(maxAutoContinues, { useGrouping: false }), autoContinueMaxTotalTurns: formatNumber(autoContinueMaxTotalTurns, { useGrouping: false }) });
   }
-  return `允许 Leader 自动续跑（默认参考护栏：最多 ${DEFAULT_MAX_AUTO_CONTINUES} 次 / 累计 ${DEFAULT_AUTO_CONTINUE_MAX_TOTAL_TURNS} 轮）`;
+  return t("settings.policy.autoContinueDefault");
 }
 
 export function createRuntimePolicyView(ctx: ViewContext, actions: {
@@ -54,6 +56,22 @@ export function createRuntimePolicyView(ctx: ViewContext, actions: {
   let confirmedDraftKeys: { provisional: string; known: string } | null = null;
   const scopeDraftKey = (scope: string, boardKey: string) => `${scope}|${boardKey}`;
   const provisionalBoardKey = (token: string, board: string) => `\u0000${token}\u0000${board}`;
+
+  let statusCopy: () => string = () => "";
+  let effectiveCopy: () => string = () => "";
+  let guardrailCopy = () => formatAutoContinueGuardrail(false);
+
+  function setPolicyStatus(copy: () => string): void {
+    statusCopy = copy;
+    setText(elements.policyStatus, copy());
+  }
+
+  function refreshRuntimePolicyLocale(): void {
+    setText(elements.policyStatus, statusCopy());
+    setText(elements.policyEffective, effectiveCopy());
+    setText(elements.policyAllowAutoContinueLabel, guardrailCopy());
+    refreshRuntimePolicyPreview();
+  }
 
   function confirmedBoardKey(scope: string, boardKey: string): string {
     return scope === "workspace" && confirmedDraftKeys?.provisional === boardKey ? confirmedDraftKeys.known : boardKey;
@@ -167,11 +185,13 @@ export function createRuntimePolicyView(ctx: ViewContext, actions: {
     loadedBoardKey = "";
     enableForm(false);
     allow.checked = false;
-    setText(elements.policyAllowAutoContinueLabel, formatAutoContinueGuardrail(false));
+    guardrailCopy = () => formatAutoContinueGuardrail(false);
+    setText(elements.policyAllowAutoContinueLabel, guardrailCopy());
     for (const input of inputs) input.value = "";
     clearRuntimePolicyPreview();
-    setText(elements.policyEffective, "");
-    setText(elements.policyStatus, "选择看板后可编辑运行策略。");
+    effectiveCopy = () => "";
+    setText(elements.policyEffective, effectiveCopy());
+    setPolicyStatus(() => t("runtimePolicy.invalidateRuntimePolicy.setText"));
   }
 
   /** Stash only edits relative to the baseline; keep raw invalid input for correction. */
@@ -257,7 +277,7 @@ export function createRuntimePolicyView(ctx: ViewContext, actions: {
     const boardKey = draftBoardIdentity(scope, token);
     viewedScope = scope;
     const current = beginRequest(token, scope);
-    setText(elements.policyStatus, "读取运行策略…");
+    setPolicyStatus(() => t("runtimePolicy.loadRuntimePolicy.setText"));
     try {
       const result = await callServerTool("team_ui_runtime_policy_get", { view_token: token, scope });
       if (!current()) return;
@@ -271,11 +291,11 @@ export function createRuntimePolicyView(ctx: ViewContext, actions: {
         ? { ...defaults, ...globalPatch }
         : { ...defaults, ...globalPatch, ...workspacePatch };
       const baseline: Record<string, number | boolean> = Object.create(null);
-      const overrides: string[] = [];
+      const overrides: Array<() => string> = [];
       if (typeof scoped.allowLeaderAutoContinue === "boolean") {
         allow.checked = baseline.allowLeaderAutoContinue = scoped.allowLeaderAutoContinue;
         if (typeof effective.allowLeaderAutoContinue === "boolean" && effective.allowLeaderAutoContinue !== allow.checked) {
-          overrides.push(`Leader 自动续跑：${effective.allowLeaderAutoContinue ? "允许" : "关闭"}`);
+          overrides.push(() => t(effective.allowLeaderAutoContinue ? "runtimePolicy.loadRuntimePolicy.push" : "runtimePolicy.loadRuntimePolicy.push2"));
         }
       }
       for (const input of inputs) {
@@ -285,8 +305,11 @@ export function createRuntimePolicyView(ctx: ViewContext, actions: {
         input.value = String(value);
         baseline[key] = value;
         if (typeof effective[key] === "number" && effective[key] !== value) {
-          const label = input.labels?.[0]?.querySelector("span")?.textContent ?? key;
-          overrides.push(`${label}：${effective[key]}`);
+          const override = effective[key];
+          overrides.push(() => {
+            const label = input.labels?.[0]?.querySelector("span")?.textContent ?? key;
+            return label + (getLocale() === "zh-CN" ? "：" : ": ") + formatNumber(override, { useGrouping: false });
+          });
         }
       }
       if (!Object.keys(baseline).length) throw new Error("policy_unavailable");
@@ -296,23 +319,23 @@ export function createRuntimePolicyView(ctx: ViewContext, actions: {
       const restored = restoreScopeDraft(scope, loadedBoardKey);
       const style = effective.uiThemeStyle;
       if ((style === "solid_minimal" || style === "liquid_glass") && style !== state.surfaceStyle) applySurfaceStyle(style);
-      setText(elements.policyAllowAutoContinueLabel, formatAutoContinueGuardrail(
+      guardrailCopy = () => formatAutoContinueGuardrail(
         true,
         effective.maxAutoContinues,
         effective.autoContinueMaxTotalTurns,
-      ));
-      const scopeLabel = scope === "global" ? "全局" : "当前项目";
-      setText(elements.policyStatus, restored
-        ? `已恢复${scopeLabel}作用域未保存的改动，保存后生效。`
-        : `当前作用域：${scopeLabel}`);
-      setText(elements.policyEffective, overrides.length
-        ? "当前项目实际生效值（其余同所选作用域）：" + overrides.join("；")
-        : "当前项目实际生效值与所选作用域的已保存值一致。");
-      refreshRuntimePolicyPreview();
+      );
+      setPolicyStatus(() => {
+        const scopeLabel = t(scope === "global" ? "settings.scope.global" : "settings.scope.currentProject");
+        return t(restored ? "runtimePolicy.loadRuntimePolicy.setText2" : "runtimePolicy.loadRuntimePolicy.setText3", { scopeLabel });
+      });
+      effectiveCopy = () => overrides.length
+        ? t("runtimePolicy.loadRuntimePolicy.setText4", { overrides: overrides.map(copy => copy()).join(getLocale() === "zh-CN" ? "；" : "; ") })
+        : t("runtimePolicy.loadRuntimePolicy.setText5");
+      refreshRuntimePolicyLocale();
     } catch {
       if (current()) {
         clearRuntimePolicyPreview();
-        setText(elements.policyStatus, "无法读取运行策略，请重新选择作用域后重试。");
+        setPolicyStatus(() => t("runtimePolicy.loadRuntimePolicy.setText6"));
         // Keep the selector usable so the user can follow the retry instruction.
         elements.policyScope.disabled = false;
       }
@@ -347,36 +370,37 @@ export function createRuntimePolicyView(ctx: ViewContext, actions: {
     const boardKey = draftBoardIdentity(scope, token);
     const patch = reset ? {} : changes();
     if (!patch) {
-      setText(elements.policyStatus, "请填写有效的策略数值。");
+      setPolicyStatus(() => t("runtimePolicy.saveRuntimePolicy.setText"));
       return;
     }
     if (!reset && !Object.keys(patch).length) {
-      setText(elements.policyStatus, "当前作用域无未保存改动。");
+      setPolicyStatus(() => t("runtimePolicy.saveRuntimePolicy.setText2"));
       return;
     }
     const current = beginRequest(token, scope);
     saving = true;
-    setText(elements.policyStatus, reset ? "正在恢复默认…" : "正在保存…");
+    setPolicyStatus(() => reset ? t("runtimePolicy.saveRuntimePolicy.setText3") : t("settings.approval.saving"));
     try {
       const result = await callServerTool("team_ui_runtime_policy_save", {
         view_token: token, scope, ...(reset ? { reset: true } : { patch }),
       });
       if (!current()) return;
       if (result.isError) {
-        const message = readString(readRecord(payloadOf(result)?.error)?.message) || "保存策略失败。";
-        setText(elements.policyStatus, message);
-        showToast(message, "error");
+        const error = payloadOf(result)?.error;
+        const message = () => backendMessage(error, t("runtimePolicy.saveRuntimePolicy.message"));
+        setPolicyStatus(message);
+        showToast(message(), "error");
         return;
       }
-      showToast(reset ? "已恢复默认运行策略。" : "已保存运行策略。", "ok");
+      showToast(reset ? t("runtimePolicy.saveRuntimePolicy.showToast") : t("runtimePolicy.saveRuntimePolicy.showToast2"), "ok");
       dropScopeDrafts(scope, boardKey);
       captureSuspended += 1;
       try { void loadRuntimePolicy(); } finally { captureSuspended -= 1; }
       void runPoll();
     } catch {
       if (!current()) return;
-      setText(elements.policyStatus, "保存策略失败。");
-      showToast("保存策略失败。", "error");
+      setPolicyStatus(() => t("runtimePolicy.saveRuntimePolicy.message"));
+      showToast(t("runtimePolicy.saveRuntimePolicy.message"), "error");
     } finally {
       if (current()) {
         saving = false;
@@ -393,18 +417,18 @@ export function createRuntimePolicyView(ctx: ViewContext, actions: {
   });
   allow.addEventListener("change", () => {
     if (!loaded) return;
-    setText(elements.policyStatus, "运行策略有未保存的改动，点击「保存策略」后生效。");
+    setPolicyStatus(() => t("runtimePolicy.createRuntimePolicyView.setText"));
     refreshRuntimePolicyPreview();
   });
   for (const input of inputs) {
     input.addEventListener("input", () => {
       if (!loaded) return;
-      setText(elements.policyStatus, "运行策略有未保存的改动，点击「保存策略」后生效。");
+      setPolicyStatus(() => t("runtimePolicy.createRuntimePolicyView.setText"));
       refreshRuntimePolicyPreview();
     });
   }
   elements.policySaveBtn.addEventListener("click", () => void saveRuntimePolicy());
   elements.policyResetBtn.addEventListener("click", () => void saveRuntimePolicy(true));
 
-  return { hasPolicyDraft, loadRuntimePolicy, invalidateRuntimePolicy, refreshRuntimePolicyPreview, promoteConfirmedWorkspaceDraft };
+  return { hasPolicyDraft, loadRuntimePolicy, invalidateRuntimePolicy, refreshRuntimePolicyPreview, refreshRuntimePolicyLocale, promoteConfirmedWorkspaceDraft };
 }

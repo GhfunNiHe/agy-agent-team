@@ -2,12 +2,12 @@
 import { execFileSync } from 'node:child_process';
 import { copyFile, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-const batchDir = join(root, '.agent-team', 'artifacts', 'i18n-p0-p1', 'batches');
+const phase1BatchDir = join(root, '.agent-team', 'artifacts', 'i18n-p0-p1', 'batches');
 const batchIds = ['01-chrome-nav', '02-topology', '03-board-attention', '04-settings-appearance'];
 const localePath = join('mcp-server', 'ui', 'i18n');
 const localeDir = join(root, localePath, 'locales');
@@ -96,7 +96,7 @@ function verify(script, args = []) {
   }
 }
 
-async function checkAndCompile(temp, batchNames, seed) {
+async function checkAndCompile(temp, batchDir, batchNames, seed) {
   const verifier = join(temp, 'scripts', 'verify-i18n.mjs');
   const i18n = join(temp, localePath);
   const testingLocales = join(i18n, 'locales');
@@ -158,26 +158,42 @@ async function publish(paths, seed, files) {
   }
 }
 
-async function main() {
-  const { values } = parseArgs({ options: { check: { type: 'boolean' }, 'dry-run': { type: 'boolean' }, help: { type: 'boolean', short: 'h' } } });
-  if (values.help) {
-    console.log('Usage: node scripts/apply-i18n-batches.mjs [--check | --dry-run]\nRequire all four Phase 1 translation batches. Both flags verify and compile without replacing locale files.');
-    return;
-  }
-  const batchNames = batchIds.map((id) => `batch-${id}`);
+async function findBatches(batchDir, customDir) {
+  const files = (await readdir(batchDir)).sort();
+  const batchNames = customDir
+    ? files.filter((name) => name.startsWith('batch-') && name.endsWith('.json') && !name.endsWith('.translated.json'))
+      .map((name) => name.slice(0, -'.json'.length))
+    : batchIds.map((id) => `batch-${id}`);
   const expected = new Set(batchNames.map((name) => `${name}.translated.json`));
-  const found = new Set((await readdir(batchDir)).filter((name) => /^batch-.*\.translated\.json$/u.test(name)));
+  const found = new Set(files.filter((name) => customDir ? name.endsWith('.translated.json') : /^batch-.*\.translated\.json$/u.test(name)));
   const missing = [...expected].filter((name) => !found.has(name));
   const extra = [...found].filter((name) => !expected.has(name));
   if (missing.length || extra.length) {
-    throw new Error(`expected all four returned batches${missing.length ? `; missing: ${missing.join(', ')}` : ''}${extra.length ? `; unexpected: ${extra.sort().join(', ')}` : ''}`);
+    const requirement = customDir ? 'expected one returned translation for every source batch' : 'expected all four returned batches';
+    throw new Error(`${requirement}${missing.length ? `; missing: ${missing.join(', ')}` : ''}${extra.length ? `; unexpected: ${extra.join(', ')}` : ''}`);
   }
+  if (!batchNames.length) throw new Error(`${batchDir}: no batch-*.json source manifests found`);
+  return batchNames;
+}
+
+async function main() {
+  const { values } = parseArgs({ options: { dir: { type: 'string' }, check: { type: 'boolean' }, 'dry-run': { type: 'boolean' }, help: { type: 'boolean', short: 'h' } } });
+  if (values.help) {
+    console.log('Usage: node scripts/apply-i18n-batches.mjs [--dir <path>] [--check | --dry-run]\n'
+      + 'By default, require all four Phase 1 translation batches. With --dir, require a matching .translated.json for each batch-*.json.\n'
+      + 'Both --check and --dry-run verify and compile without replacing locale files.');
+    return;
+  }
+  if (values.dir === '') throw new Error('--dir requires a non-empty path');
+  const customDir = values.dir !== undefined;
+  const batchDir = customDir ? resolve(values.dir) : phase1BatchDir;
+  const batchNames = await findBatches(batchDir, customDir);
   const paths = [join(localeDir, zhFile), join(localeDir, enFile)];
   const seed = await Promise.all(paths.map(plainFile));
   const temp = await mkdtemp(join(tmpdir(), 'agent-team-i18n-'));
   let compiled;
   try {
-    compiled = await checkAndCompile(temp, batchNames, seed);
+    compiled = await checkAndCompile(temp, batchDir, batchNames, seed);
   } finally {
     await rm(temp, { recursive: true, force: true });
   }

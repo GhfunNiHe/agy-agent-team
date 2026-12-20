@@ -41,7 +41,7 @@ const ctx = createViewContext();
 const { state, elements, app, callServerTool, showToast, announce, avatarFor, findNode, findTask } = ctx;
 
 // Cross-view callbacks are deferred until interaction: no view imports another pane.
-const { renderMemberView, syncMemberWorktree, syncComposerDraft, resetKillArm, closeMember, continueBlockedNode } = createMemberView(ctx, {
+const { renderMemberView, refreshMemberLocale, syncMemberWorktree, syncComposerDraft, resetKillArm, closeMember, continueBlockedNode } = createMemberView(ctx, {
   setSurface, runPoll, setReadingExpanded,
   selectTask: task => {
     if (state.standaloneMember !== null) return;
@@ -54,7 +54,7 @@ const drawer = createDrawerView(ctx, {
   revealTask: id => taskBoardView.reveal(id), revealNode: id => topology.reveal(id),
 });
 const {
-  renderDrawer, openDrawer, closeDrawer, clearFocus, focusMemberInBoard, selectNode, openTaskDiff,
+  renderDrawer, refreshDrawerLocale, openDrawer, closeDrawer, clearFocus, focusMemberInBoard, selectNode, openTaskDiff,
   selectTask, focusTask, focusMember, restoreFocus,
 } = drawer;
 const { renderActivity, setActivityOpen } = createActivityView(ctx, { focusTask, focusMember });
@@ -357,7 +357,7 @@ function renderBoard(): void {
   });
 }
 
-/** Repaint the MVP chrome, not the member, drawer or connection editors. */
+/** Repaint mounted surfaces without changing their session or request bindings. */
 function refreshLocale(): void {
   const focused = document.activeElement;
   const controls = "button, a[href], [tabindex]";
@@ -375,6 +375,8 @@ function refreshLocale(): void {
   taskBoardView.refreshLocale();
   renderAttentionBanner();
   renderActivity();
+  refreshDrawerLocale();
+  refreshMemberLocale();
   renderStatus();
   updateHeader();
   if (elements.boardSwitcher.dataset.open === "true") setBoardMenu(true);
@@ -673,7 +675,7 @@ async function refreshBoardsForAutoFollow(allowSelection = true): Promise<void> 
     if (!isFreshActivity) return;
     await selectBoard(candidate, { manual: false });
     if (state.boardId === candidate.board_id && state.workspaceRoot === candidate.workspace_root) {
-      showToast("已切换至最新看板 " + candidate.board_id, "info");
+      showToast(t("chrome.follow.switched", { boardId: candidate.board_id }), "info");
     }
   } catch { /* Best-effort background board check. */ }
 }
@@ -853,7 +855,7 @@ function applySnapshot(snapshot: UiSnapshotView, initial: boolean): void {
   }
   const plan = snapshot.plan;
   if (prior && plan?.status === "approved" && (prior.status !== "approved" || prior.revision < plan.revision)) {
-    showToast("计划已批准 · v" + plan.revision + " · " + plan.task_count + " 项", "ok");
+    showToast(t("chrome.plan.approvedSummary", { revision: plan.revision, count: plan.task_count }), "ok");
     announce(t("chrome.plan.approvedAnnouncement"));
   }
   // 4 Key-Event Lightweight Toasts (only on transitions, zero noise on routine logs)

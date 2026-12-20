@@ -1,8 +1,17 @@
 import assert from "node:assert/strict";
+import { setSmokeLocale, smokeCopy, smokeLocale } from "./smoke-zip-import-fixture.mjs";
 import { withReadingFixture } from "./reading-smoke-fixture.mjs";
 
 await withReadingFixture(async ({ frame, wait, visible, setView, set, click, key, focus, cdp, shot, ids, expected,
   writeActivity, mutateTask, armDiff, diffStarted, releaseDiff, theme, assertNoSecrets }) => {
+  if (smokeLocale) {
+    await click("#settings-btn");
+    await click("#settings-tab-appearance");
+    await setSmokeLocale({ frame, set, wait });
+    await click("#settings-back");
+    await wait(() => visible("#board"), "board after language change");
+  }
+  const copy = await smokeCopy(frame);
   const task = id => `.task-card[data-task-id="${id}"] .task-main`;
   const settled = (shell, expanded) => wait(() => frame((selector, full) => {
     const el = $(selector);
@@ -36,14 +45,14 @@ await withReadingFixture(async ({ frame, wait, visible, setView, set, click, key
   };
   const checkExpanded = async shell => {
     await settled(shell, true);
-    assert(await frame(selector => {
+    assert(await frame((selector, restoreLabel) => {
       const el = $(selector), win = d.defaultView, b = el.getBoundingClientRect();
       const inset = win.innerWidth <= 680 ? 0 : 14;
       return $("#app").inert && $("#app").classList.contains("reading-locked") && shown($("#scrim"))
-        && el.getAttribute("aria-modal") === "true" && el.querySelector(".reading-toggle").getAttribute("aria-label") === "还原侧栏"
+        && el.getAttribute("aria-modal") === "true" && el.querySelector(".reading-toggle").getAttribute("aria-label") === restoreLabel
         && !win.getComputedStyle(el).backdropFilter.includes("url(")
         && [b.left, b.top, win.innerWidth - b.right, win.innerHeight - b.bottom].every(x => Math.abs(x - inset) <= 1);
-    }, shell), `full-screen geometry, focus isolation and CSS glass on ${shell}`);
+    }, shell, copy("readingMode.updateReadingToggle.label")), `full-screen geometry, focus isolation and CSS glass on ${shell}`);
   };
   // Programmatic click preserves the active text control, as the pointer handler does.
   const toggle = shell => frame(selector => {

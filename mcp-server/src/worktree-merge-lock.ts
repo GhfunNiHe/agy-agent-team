@@ -28,6 +28,7 @@ import * as path from "node:path";
 import lockfile from "proper-lockfile";
 
 import { TeamError } from "./types.js";
+import { uiI18n } from "./ui/display-helpers.js";
 
 const LOCK_ROOT_NAME = "agent-team-worktree-merge-locks";
 const LOCK_SUFFIX = ".lock";
@@ -59,9 +60,10 @@ export function worktreeMergeLockPath(workspaceRoot: string): string {
   return worktreeMergeLockTarget(workspaceRoot) + LOCK_SUFFIX;
 }
 
-function lockUnavailable(detail: string): TeamError {
+function lockUnavailable(detail: string, fallbackKey: string, code?: string): TeamError {
   return new TeamError("TEAM_INTERNAL_ERROR", "无法建立仓库合入互斥锁，未执行任何 Git 变更：" + detail, {
     reason: "lock_unavailable",
+    message_i18n: code === undefined ? uiI18n(fallbackKey) : uiI18n("backend.worktreeLock.unavailableCode", { code }),
   });
 }
 
@@ -70,13 +72,13 @@ async function assertSafeLockRoot(lockRoot: string): Promise<void> {
     const stats = await nodeFs.promises.lstat(lockRoot);
     if (stats.isSymbolicLink() || !stats.isDirectory()) {
       throw new TeamError("TEAM_INTERNAL_ERROR", "仓库合入互斥锁目录不安全（不是真实目录），未执行任何 Git 变更。", {
-        reason: "lock_unavailable",
+        reason: "lock_unavailable", message_i18n: uiI18n("backend.worktreeLock.unsafeDirectory"),
       });
     }
   } catch (error) {
     if (error instanceof TeamError) throw error;
     const code = (error as NodeJS.ErrnoException | null)?.code;
-    if (code !== "ENOENT") throw lockUnavailable(String(code ?? "无法检查锁目录"));
+    if (code !== "ENOENT") throw lockUnavailable(String(code ?? "无法检查锁目录"), "backend.worktreeLock.checkDirectory", code);
   }
 }
 
@@ -87,18 +89,18 @@ async function assertSafeLockDirectory(lockPath: string): Promise<void> {
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | null)?.code;
     if (code === "ENOENT") return;
-    throw lockUnavailable(String(code ?? "无法检查锁路径"));
+    throw lockUnavailable(String(code ?? "无法检查锁路径"), "backend.worktreeLock.checkPath", code);
   }
   if (stats.isSymbolicLink() || !stats.isDirectory()) {
     throw new TeamError("TEAM_INTERNAL_ERROR", "仓库合入互斥锁路径不安全（不是真实目录），未执行任何 Git 变更。", {
-      reason: "lock_unavailable",
+      reason: "lock_unavailable", message_i18n: uiI18n("backend.worktreeLock.unsafePath"),
     });
   }
 }
 
 function busy(): TeamError {
   return new TeamError("TEAM_CONFLICT", "同一仓库已有另一场合入正在进行，请稍后重试。", {
-    worktree_lock: "busy",
+    worktree_lock: "busy", message_i18n: uiI18n("backend.worktreeLock.busy"),
   });
 }
 
@@ -114,7 +116,7 @@ export async function acquireWorktreeMergeLock(workspaceRoot: string): Promise<(
   try {
     await nodeFs.promises.mkdir(lockRoot, { recursive: true, mode: 0o700 });
   } catch (error) {
-    throw lockUnavailable(String((error as NodeJS.ErrnoException | null)?.code ?? "无法创建锁目录"));
+    throw lockUnavailable(String((error as NodeJS.ErrnoException | null)?.code ?? "无法创建锁目录"), "backend.worktreeLock.createDirectory", (error as NodeJS.ErrnoException | null)?.code);
   }
   await assertSafeLockRoot(lockRoot);
   await assertSafeLockDirectory(lockPath);
@@ -130,9 +132,9 @@ export async function acquireWorktreeMergeLock(workspaceRoot: string): Promise<(
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | null)?.code;
     if (code === "ELOCKED") throw busy();
-    throw lockUnavailable(String(code ?? "无法获取锁"));
+    throw lockUnavailable(String(code ?? "无法获取锁"), "backend.worktreeLock.acquire", code);
   }
-  if (release === undefined) throw lockUnavailable("锁实现未返回释放句柄");
+  if (release === undefined) throw lockUnavailable("锁实现未返回释放句柄", "backend.worktreeLock.missingRelease");
   const releaseFn = release;
   let released = false;
   return async () => {

@@ -2,8 +2,19 @@ import { type ViewContext } from "./view-context.js";
 import { glideChoice, togglePopover } from "./interaction-motion.js";
 import type { UiEvent } from "../src/ui/contract.js";
 import { ACTIVITY_FILTER_OPTIONS, filterActivityEvents } from "./attention.js";
-import { actionButton, el, formatClock, formatLogTime, setText } from "./view-utils.js";
-import { applyStaticI18n, getLocale, localizeText, t } from "./i18n/index.js";
+import { actionButton, el, setText } from "./view-utils.js";
+import { applyStaticI18n, formatDateTime, formatNumber, getLocale, localizeText, t } from "./i18n/index.js";
+
+import { resolveBackendText } from "./snapshot-reader.js";
+
+export function activityEventLabel(event: UiEvent): string {
+  return resolveBackendText((event as UiEvent & { label_i18n?: unknown }).label_i18n, event.label);
+}
+
+function activityTime(at: string, seconds = false): string {
+  const time = Date.parse(at);
+  return Number.isFinite(time) ? formatDateTime(time, { hour: "2-digit", minute: "2-digit", ...(seconds ? { second: "2-digit" } : {}) }) : "";
+}
 
 export function createActivityView(ctx: ViewContext, actions: {
   focusTask(id: string): void;
@@ -44,12 +55,13 @@ export function createActivityView(ctx: ViewContext, actions: {
   function activityDescription(event: UiEvent): string {
     const actor = findNode(event.member_id ?? null)?.label;
     const task = findTask(event.task_id ?? null);
-    if (task && (event.kind === "claim" || event.kind === "complete")) {
-      const action = event.kind === "claim" ? "认领" : "完成";
+    const label = activityEventLabel(event);
+    if (label === event.label && task && (event.kind === "claim" || event.kind === "complete")) {
+      const action = event.kind === "claim" ? t("activity.activityDescription.taskAction") : t("activity.activityDescription.taskAction2");
       const id = task.id.replace(/^task-(?=[0-9]+$)/u, "");
       return [actor, action, "#" + id, task.subject].filter(Boolean).join(" ");
     }
-    return actor && !event.label.startsWith(actor) ? actor + " · " + event.label : event.label;
+    return actor && !label.startsWith(actor) ? actor + " · " + label : label;
   }
 
   function setActivityOpen(open: boolean): void {
@@ -63,11 +75,11 @@ export function createActivityView(ctx: ViewContext, actions: {
     const events = state.snapshot?.events ?? [];
     const nodes = state.snapshot?.nodes ?? [];
     const latest = events.at(-1);
-    const summary = latest ? formatClock(latest.at).slice(0, 5) + " " + activityDescription(latest) : t("chrome.activity.empty");
+    const summary = latest ? activityTime(latest.at) + " " + activityDescription(latest) : t("chrome.activity.empty");
     setText(elements.activitySummary, summary);
     elements.activitySummary.title = summary;
     elements.activityDot.dataset.kind = latest?.kind ?? "";
-    setText(elements.activityCount, String(events.length));
+    setText(elements.activityCount, formatNumber(events.length));
     elements.activity.dataset.open = String(state.activityOpen);
     elements.activityToggle.setAttribute("aria-expanded", String(state.activityOpen));
     if (!state.activityOpen) return;
@@ -110,7 +122,7 @@ export function createActivityView(ctx: ViewContext, actions: {
       const dot = el("span", "activity-dot");
       dot.setAttribute("aria-hidden", "true");
       dot.dataset.kind = event.kind ?? "";
-      time.append(dot, formatLogTime(event.at));
+      time.append(dot, activityTime(event.at, true));
       const label = el("span", "activity-label");
       label.textContent = description;
       row.title = description;

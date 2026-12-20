@@ -1,3 +1,4 @@
+import { resolveBackendText } from "./review-sections.js";
 import { getLocale, t, type I18nKey } from "./i18n/index.js";
 import type { UiEvent, UiNode, UiSnapshot, UiTask } from "../src/ui/contract";
 
@@ -172,21 +173,32 @@ function isApprovalReason(reason: string | undefined, scopeWarning = false): boo
 
 /** Extract the most specific single-line error or block reason for a member node. */
 export function extractNodeErrorSummary(node: UiNode): string {
-  return nodeErrorDetail(node) || t(node.can_continue ? "attention.member.canContinue" : "attention.member.interrupted");
+  return nodeErrorDetail(node, true) || t(node.can_continue ? "attention.member.canContinue" : "attention.member.interrupted");
 }
 
-function nodeErrorDetail(node: UiNode): string {
-  if (node.block_reason && node.block_reason.trim()) return node.block_reason.trim();
+export function displayBlockReason(node: UiNode): string {
+  const wire = node as UiNode & { block_reason_i18n?: unknown; reason_i18n?: unknown };
+  return resolveBackendText(wire.block_reason_i18n ?? wire.reason_i18n, node.block_reason?.trim() ?? "");
+}
+
+function displayTaskReason(task: UiTask): string {
+  return resolveBackendText((task as UiTask & { status_reason_i18n?: unknown }).status_reason_i18n, task.status_reason ?? "");
+}
+
+function nodeErrorDetail(node: UiNode, display = false): string {
+  const reason = display ? displayBlockReason(node) : node.block_reason?.trim();
+  if (reason) return reason;
   const logs = Array.isArray(node.logs) ? node.logs : [];
   for (let i = logs.length - 1; i >= 0; i -= 1) {
     const entry = logs[i];
     if (entry && (entry.state === "error" || entry.state === "blocked") && entry.label?.trim()) {
-      return entry.label.trim();
+      return display ? resolveBackendText((entry as typeof entry & { label_i18n?: unknown }).label_i18n, entry.label.trim()) : entry.label.trim();
     }
   }
   for (let i = logs.length - 1; i >= 0; i -= 1) {
     const label = logs[i]?.label?.trim();
-    if (label) return label;
+    const log = logs[i];
+    if (label) return display ? resolveBackendText((log as { label_i18n?: unknown } | undefined)?.label_i18n, label) : label;
   }
   return "";
 }
@@ -289,7 +301,7 @@ export function collectAttentionItems(snapshot: UiSnapshot | null, scope?: Atten
   for (const node of snapshot.nodes) {
     if (node.state === "blocked" && isApprovalReason(node.block_reason)) {
       seenNodes.add(node.id);
-      const detail = withConfirmHint(node.block_reason || t("attention.confirm.memberReason"));
+      const detail = withConfirmHint(displayBlockReason(node) || t("attention.confirm.memberReason"));
       items.push({
         id: `p0:node:${node.id}`,
         signature: `${prefix}p0:node:${node.id}:${node.updated_at ?? ""}:${node.block_reason ?? ""}`,
@@ -313,7 +325,7 @@ export function collectAttentionItems(snapshot: UiSnapshot | null, scope?: Atten
       // A scope overlap is an advisory warning, never a confirmed interception, so
       // only the approval case may state that a human decision is pending.
       const ownerNote = owner ? t("attention.task.owner", { member: owner.label }) : "";
-      const reason = task.status_reason || ownerNote;
+      const reason = displayTaskReason(task) || ownerNote;
       const detail = approvalBlocked
         ? withConfirmHint(reason || t("attention.confirm.taskReason"))
         : [reason, t("attention.task.scopeDetail")].filter(Boolean).join(getLocale() === "en" ? "; " : "；");

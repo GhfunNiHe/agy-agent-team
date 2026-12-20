@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ACTIVITY_FILTER_OPTIONS, collectAttentionItems, filterActivityEvents } from "../ui/attention.js";
 import type { UiSnapshot } from "../src/ui/contract.js";
 import {
-  applyStaticI18n, getLocale, localizeText, LocaleCalibration, readLocaleCache,
+  applyStaticI18n, formatDateTime, formatNumber, getLocale, localizeText, LocaleCalibration, readLocaleCache,
   resolveInitialLocale, setLocale, t,
 } from "../ui/i18n/index.js";
 import { ZH_CN } from "../ui/i18n/locales/zh-CN.js";
@@ -91,7 +91,7 @@ function loadActivity(document: unknown) {
   return activityScript.runInNewContext({
     module: { exports: {} }, document, HTMLElement: Control,
     require(path: string) {
-      if (path === "./i18n/index.js") return { applyStaticI18n, getLocale, localizeText, t };
+      if (path === "./i18n/index.js") return { applyStaticI18n, formatDateTime, formatNumber, getLocale, localizeText, t };
       if (path === "./attention.js") return { ACTIVITY_FILTER_OPTIONS, filterActivityEvents };
       if (path === "./interaction-motion.js") return { glideChoice() {}, togglePopover() {} };
       throw new Error(`Unexpected activity import: ${path}`);
@@ -164,7 +164,8 @@ function coordinator(bound: "mcp" | "sidecar") {
   const api = new Script(transformSync(source, { loader: "ts" }).code +
     "\n({ calibrateLocale, bindDisplayLanguage, refreshLocale, updateHostContext, applySnapshot });").runInNewContext({
     ...mock, state: activityState, renderActivity, findNode, findTask,
-    renderBoard: noop, renderDrawer: noop, updateAvatarSettings: noop, ensureAvatars: noop,
+    renderBoard: noop, renderDrawer: noop, refreshDrawerLocale: noop, refreshMemberLocale: noop,
+    updateAvatarSettings: noop, ensureAvatars: noop,
   }) as {
     calibrateLocale(): Promise<void>; bindDisplayLanguage(): void; refreshLocale(): void; updateHostContext(context: unknown): void;
     applySnapshot(snapshot: UiSnapshot, initial: boolean): void;
@@ -278,14 +279,15 @@ describe("Phase 1 task board language", () => {
       nodes: [{ id: "worker", label: "队友", kind: "external", state: "idle", avatar_key: "worker", task_ids: [], logs: [] }],
       events: [{ id: "lead", at, kind: "plan", label: "Lead event" }, { id: "worker", at, kind: "message", label: original, member_id: "worker" }],
     }, false);
-    const summary = f.activitySummary.textContent;
-    expect(summary).toContain(original);
+    const summaryFor = (locale: string) =>
+      new Intl.DateTimeFormat(locale, { hour: "2-digit", minute: "2-digit" }).format(Date.parse(at)) + " " + original;
+    expect(f.activitySummary.textContent).toBe(summaryFor("en"));
     list!.querySelector(".activity-row")!.focus();
     list!.scrollTop = 24;
     for (const [locale, labels] of [["zh-CN", zh], ["en", en]] as const) {
       f.choose(locale);
       checkFilters(labels, 2);
-      expect(f.activitySummary.textContent).toBe(summary);
+      expect(f.activitySummary.textContent).toBe(summaryFor(locale));
       expect(list!.querySelectorAll(".activity-label").map(label => label.textContent)).toEqual([original]);
       expect(f.doc.activeElement).toBe(list!.querySelector(".activity-row"));
       expect(list!.scrollTop).toBe(24);

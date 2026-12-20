@@ -255,14 +255,21 @@ describe("v0.6.3: real persisted state → wire JSON → browser reader", () => 
 
   it("renders the complete plan detail with safe DOM APIs and gates approval on the loaded revision", () => {
     expect(DRAWER_TS).toContain('subject.textContent = task.key ? task.key + " · " + task.subject : task.subject;');
-    expect(DRAWER_TS).toContain('"依赖：" + task.blocked_by.join(", ")');
-    expect(DRAWER_TS).toContain('"验证：" + task.verify_cmd');
-    expect(DRAWER_TS).toContain('"模型 " + task.review_model');
-    expect(DRAWER_TS).toContain('"最多 " + task.max_review_rounds + " 轮"');
+    expect(DRAWER_TS).toContain('t("drawer.appendTask.chip", { blockedBy: task.blocked_by.join(", ") })');
+    expect(ZH_CN["drawer.appendTask.chip"]).toBe("依赖：{blockedBy}");
+    expect(DRAWER_TS).toContain('t("drawer.appendTask.note3", { verifyCmd: task.verify_cmd })');
+    expect(ZH_CN["drawer.appendTask.note3"]).toBe("验证：{verifyCmd}");
+    expect(DRAWER_TS).toContain('t("drawer.appendTask.push", { reviewModel: task.review_model })');
+    expect(ZH_CN["drawer.appendTask.push"]).toBe("模型 {reviewModel}");
+    expect(DRAWER_TS).toContain('t("drawer.appendTask.push4", { maxReviewRounds: task.max_review_rounds })');
+    expect(ZH_CN["drawer.appendTask.push4"]).toBe("最多 {maxReviewRounds} 轮");
     expect(DRAWER_TS).toContain("plan.draft_truncated === true");
-    expect(DRAWER_TS).toContain("快照预览已省略部分内容，正在从服务端加载完整草案；加载完成前不能批准。");
-    expect(DRAWER_TS).toContain("批准计划仅创建待领取任务，不会自动开始执行");
-    expect(DRAWER_TS).toContain("重新加载完整草案");
+    expect(DRAWER_TS).toContain('t("drawer.buildPlanDetail.previewNote")');
+    expect(ZH_CN["drawer.buildPlanDetail.previewNote"]).toBe("快照预览已省略部分内容，正在从服务端加载完整草案；加载完成前不能批准。");
+    expect(DRAWER_TS).toContain('t("drawer.buildPlanDetail.note")');
+    expect(ZH_CN["drawer.buildPlanDetail.note"]).toBe("计划已决定，不再接受批准或驳回。批准计划仅创建待领取任务，不会自动开始执行。");
+    expect(DRAWER_TS).toContain('t("drawer.buildPlanDetail.reloadDraft")');
+    expect(ZH_CN["drawer.buildPlanDetail.reloadDraft"]).toBe("重新加载完整草案");
     expect(DRAWER_TS).toContain('callServerTool("team_ui_get_snapshot"');
     expect(DRAWER_TS).toContain("plan_detail: { revision, offset }");
     expect(DRAWER_TS).toContain('callServerTool("team_ui_plan_decide"');
@@ -270,7 +277,8 @@ describe("v0.6.3: real persisted state → wire JSON → browser reader", () => 
     expect(DRAWER_TS).toContain("next_offset");
     expect(DRAWER_TS).toContain("TEAM_PLAN_STALE_REVISION");
     expect(DRAWER_TS).not.toContain("请返回 Lead 对话确认审批");
-    expect(DRAWER_TS).toContain('" · " + plan.task_count + " 项任务"');
+    expect(DRAWER_TS).toContain('t("drawer.buildPlanDetail.revisionAndTaskCount", { revision: plan.revision, taskCount: formatNumber(plan.task_count) })');
+    expect(ZH_CN["drawer.buildPlanDetail.revisionAndTaskCount"]).toBe("v{revision} · {taskCount} 项任务");
     expect(DRAWER_TS).not.toContain("innerHTML");
     expect(DRAWER_TS).not.toContain("outerHTML");
     expect(DRAWER_TS).not.toContain("eval(");
@@ -283,7 +291,10 @@ describe("v0.6.3: real persisted state → wire JSON → browser reader", () => 
     expect(DRAWER_TS).toContain('callServerTool("team_ui_task_review"');
     expect(DRAWER_TS).toContain("review_verdict: verdict");
     expect(DRAWER_TS).toContain("expected_revision: revision");
-    expect(REVIEW_TS).toContain("不能提交人工判词");
+    expect(REVIEW_TS).toContain('t("review.reviewEligibilityHint.copy")');
+    expect(REVIEW_TS).toContain('t("review.reviewEligibilityHint.copy2")');
+    expect(ZH_CN["review.reviewEligibilityHint.copy"]).toBe("自动审阅进行中：服务端确认存在活跃的审阅实例。当前仅可读取审阅记录，不能提交人工判词。");
+    expect(ZH_CN["review.reviewEligibilityHint.copy2"]).toBe("审阅状态未知：服务端无法确认自动审阅已经结束。当前仅可读取审阅记录，不能提交人工判词；请等待或刷新。");
     expect(DRAWER_TS).toContain("reviewEligibilityHint(eligibility)");
     expect(SETTINGS_TS).toContain('t("settings.approval.floorConstraint")');
     expect(ZH_CN["settings.approval.floorConstraint"]).toContain("全局 strict 是审批下限");
@@ -502,7 +513,8 @@ describe("SEC-002A: audit provenance channels for review history and plan decisi
     expect(REVIEW_TS).toContain("export type PlanDecisionSource");
     expect(REVIEW_TS).toContain("export function reviewHistorySourceOf");
     expect(REVIEW_TS).toContain("export function planDecisionSourceOf");
-    expect(REVIEW_TS).toContain("来源：自动审批策略");
+    expect(REVIEW_TS).toContain('automatic_policy: "review.automaticPolicy"');
+    expect(ZH_CN["review.automaticPolicy"]).toBe("来源：自动审批策略");
     expect(SNAPSHOT_READER_TS).toContain("reviewHistorySourceOf(entry.source)");
     expect(SNAPSHOT_READER_TS).toContain("planDecisionSourceOf(plan.decision_source)");
     expect(DRAWER_TS).toContain("planDecisionSourceLabel(plan.decision_source)");

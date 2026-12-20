@@ -1,3 +1,4 @@
+import { resolveBackendText } from "./review-sections.js";
 import { localizeAlt, t } from "./i18n/index.js";
 import {
   ACTIVITY_STATES, AVATAR_KEY_PATTERN, AVATAR_PACK_ID_PATTERN, AVATAR_PACK_LIMITS,
@@ -55,7 +56,7 @@ export function readAvatarAccent(value: unknown): string | undefined {
   return typeof value === "string" && /^#[0-9a-f]{6}$/i.test(value) ? value.toLowerCase() : undefined;
 }
 
-export function readAvatarAsset(value: unknown): AvatarAsset | null {
+export function readAvatarAsset(value: unknown, labelI18n?: unknown): AvatarAsset | null {
   const avatar = readRecord(value);
   if (!avatar) return null;
   const src = readAvatarImageSrc(avatar.src, AVATAR_PACK_LIMITS.pngBase64Chars);
@@ -80,7 +81,10 @@ export function readAvatarAsset(value: unknown): AvatarAsset | null {
   const portraitSrc = typeof original === "string" && original.trimEnd() === original && /^[a-z0-9_-][a-z0-9._-]{0,123}\.png$/i.test(original)
     ? original : undefined;
   return {
-    label: typeof avatar.label === "string" && avatar.label ? avatar.label : t("topology.memberFallback"),
+    get label() {
+      const fallback = typeof avatar.label === "string" && avatar.label ? avatar.label : t("topology.memberFallback");
+      return resolveBackendText(avatar.label_i18n ?? labelI18n, fallback);
+    },
     accent: readAvatarAccent(avatar.accent) ?? DEFAULT_ACCENT,
     size: Math.round(readBoundedNumber(avatar.size, 46, 8, 128)),
     mode: hasSprites ? "spritesheet" : "single",
@@ -123,13 +127,13 @@ export interface LoadedAvatarPages {
   activePackId: string;
 }
 
-function mergeAvatarPage(avatars: Map<string, AvatarAsset>, entries: Record<string, unknown>): void {
+function mergeAvatarPage(avatars: Map<string, AvatarAsset>, entries: Record<string, unknown>, labels?: Record<string, unknown>): void {
   for (const name of Object.keys(entries).slice(0, MAX_AVATAR_ASSETS)) {
     const key = name.toLowerCase();
     if (!AVATAR_KEY_PATTERN.test(key)) continue;
     const previous = avatars.get(key);
     if (!previous && avatars.size >= MAX_AVATAR_ASSETS) continue;
-    const asset = readAvatarAsset(entries[name]);
+    const asset = readAvatarAsset(entries[name], labels?.[name]);
     if (!asset) continue;
     if (!previous) {
       avatars.set(key, asset);
@@ -137,7 +141,9 @@ function mergeAvatarPage(avatars: Map<string, AvatarAsset>, entries: Record<stri
     }
     if (previous.src && asset.src && previous.src !== asset.src) throw new Error("avatar_changed_between_pages");
     const sprites = previous.sprites || asset.sprites ? { ...previous.sprites, ...asset.sprites } : undefined;
-    avatars.set(key, { ...(previous.src ? previous : asset), sprites, mode: sprites ? "spritesheet" : "single" });
+    const base = previous.src ? previous : asset;
+    avatars.set(key, Object.defineProperty({ ...base, sprites, mode: sprites ? "spritesheet" : "single" }, "label",
+      Object.getOwnPropertyDescriptor(base, "label")!));
   }
 }
 
@@ -153,7 +159,7 @@ export async function loadAvatarPages(load: (cursor: number) => Promise<unknown>
     if (!page || !entries) throw new Error("invalid_avatar_page");
     first ??= page;
     if (page.activePackId !== first.activePackId) throw new Error("avatar_pack_changed_between_pages");
-    mergeAvatarPage(avatars, entries);
+    mergeAvatarPage(avatars, entries, readRecord(page.avatar_label_i18n) ?? undefined);
     const next = page.nextCursor;
     if (next === undefined) break;
     if (typeof next !== "number" || !Number.isInteger(next) || next <= cursor || next > AVATAR_PACK_LIMITS.pageCursorMax) {

@@ -1,5 +1,15 @@
 import type { AvatarAsset, AvatarPackBindings, UiNode, UiTask } from "./contract.js";
 
+/** Optional metadata accompanying a legacy display string, never a replacement for it. */
+export interface UiI18nDescriptor {
+  readonly key: string;
+  readonly params?: Readonly<Record<string, string | number>>;
+}
+
+export function uiI18n(key: string, params?: UiI18nDescriptor["params"]): UiI18nDescriptor {
+  return params === undefined ? { key } : { key, params };
+}
+
 export const STANDARD_AVATAR_KEYS = [
   "gemini", "claude", "openai", "deepseek", "kimi", "qwen", "zai", "grok", "minimax", "llama", "default",
 ] as const;
@@ -153,11 +163,25 @@ export function topologyDisplayName(
  * Line 2 subtitle of a topology card: the current task, else the model shorthand,
  * else a placeholder. Teammates are prefixed with their 原生 / 外部 origin.
  */
+export function topologySubtitleView(
+  node: Pick<UiNode, "kind" | "model_alias" | "model_name">,
+  task?: Pick<UiTask, "subject">,
+): { subtitle: string; subtitle_i18n?: UiI18nDescriptor } {
+  const shorthand = shortModel(node.model_alias || node.model_name || "");
+  const subject = task?.subject || shorthand;
+  if (node.kind === "lead") return subject
+    ? { subtitle: subject }
+    : { subtitle: "无任务", subtitle_i18n: uiI18n("backend.topology.noTask") };
+  const subtitle = `${TOPOLOGY_SOURCE_LABEL[node.kind]} · ${subject || "无任务"}`;
+  const subtitle_i18n = node.kind === "native"
+    ? subject ? uiI18n("backend.topology.native", { subject }) : uiI18n("backend.topology.nativeNoTask")
+    : subject ? uiI18n("backend.topology.external", { subject }) : uiI18n("backend.topology.externalNoTask");
+  return { subtitle, subtitle_i18n };
+}
+
 export function topologySubtitle(
   node: Pick<UiNode, "kind" | "model_alias" | "model_name">,
   task?: Pick<UiTask, "subject">,
 ): string {
-  const shorthand = shortModel(node.model_alias || node.model_name || "");
-  const subject = task?.subject || shorthand || "无任务";
-  return node.kind === "lead" ? subject : `${TOPOLOGY_SOURCE_LABEL[node.kind]} · ${subject}`;
+  return topologySubtitleView(node, task).subtitle;
 }

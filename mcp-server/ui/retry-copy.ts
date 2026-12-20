@@ -1,16 +1,20 @@
+import { t } from "./i18n/index.js";
+import { ZH_CN } from "./i18n/locales/zh-CN.js";
 // P1-07: team_ui_task_reassign_retry hands the task to a NEW external member.
 // The UI must never call that an in-place model switch, and it must not promise
 // that the old member stops: sibling tasks can keep it alive, so only the
 // previous_owner_stopped flag returned by the server is authoritative.
 
-export const RETRY_SECTION_TITLE = "恢复与重试";
+// Legacy default-locale export; interactive views use the live getter.
+export const RETRY_SECTION_TITLE = ZH_CN["taskRetry.sectionTitle"];
+export function retrySectionTitle(): string { return t("taskRetry.sectionTitle"); }
 
 export function retrySwitchNotice(alias: string): string {
-  return "换模型重试会把任务交接给新成员（模型 " + alias + "）继续；原负责人是否停止取决于它是否还有其他任务。";
+  return t("taskRetry.retrySwitchNotice.copy", { alias });
 }
 
 export function retryButtonLabel(): string {
-  return "换模型重试（新成员接手）";
+  return t("taskRetry.retryButtonLabel.switchModelButton");
 }
 
 export function retryAcceptedMessage(
@@ -19,22 +23,22 @@ export function retryAcceptedMessage(
   newMemberId?: string | null,
   previousOwnerStopped?: boolean | null,
 ): string {
-  const member = newMemberId ? "，新成员 " + newMemberId : "";
+  const member = newMemberId ? t("taskRetry.retryAcceptedMessage.member", { newMemberId }) : "";
   const owner = previousOwnerStopped === true
-    ? "；原负责人已没有其他任务，已停止。"
+    ? t("taskRetry.retryAcceptedMessage.owner")
     : previousOwnerStopped === false
-      ? "；原负责人仍有其他任务，继续保留。"
-      : "；原负责人状态请以成员列表为准。";
-  return "已交接给新成员（模型 " + alias + member + "）重试任务 " + taskId + owner;
+      ? t("taskRetry.retryAcceptedMessage.owner2")
+      : t("taskRetry.retryAcceptedMessage.owner3");
+  return t("taskRetry.retryAcceptedMessage.copy", { alias, member, taskId, owner });
 }
 
 export function retryRejectedMessage(reason?: string | null): string {
-  return reason && reason.trim().length > 0 ? reason : "换模型重试未执行，任务未发生交接；请刷新后确认当前状态。";
+  return reason && reason.trim().length > 0 ? reason : t("taskRetry.retryRejectedMessage.copy");
 }
 
 /** Manual Lead hand-off stays available when no alias is configured or the runtime is gone. */
 export function retryUnavailableNote(): string {
-  return "配置外部模型后可在此一键换模型重试；也可继续请 Lead 手动处理（不会删除任务）。";
+  return t("taskRetry.retryUnavailableNote.copy");
 }
 
 export interface RetrySelection {

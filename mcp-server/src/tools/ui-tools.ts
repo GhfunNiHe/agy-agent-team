@@ -940,6 +940,7 @@ export function registerUiTools(context: ToolContext) {
           env: context.providerEnv,
           runningVersion: PLUGIN_VERSION,
           inMcpProcess: true,
+          includeI18n: true,
           signal,
         });
         return uiResult({ ...report }, { text: { overall: report.overall, checks: report.checks.length } });
@@ -954,6 +955,7 @@ export function registerUiTools(context: ToolContext) {
           env: context.providerEnv,
           runningVersion: PLUGIN_VERSION,
           inMcpProcess: true,
+          includeI18n: true,
           signal,
         });
         return uiResult({ ...result }, { text: { fixed: result.fixed, action: result.action } });
