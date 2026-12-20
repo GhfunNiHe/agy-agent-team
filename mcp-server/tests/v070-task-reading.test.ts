@@ -68,6 +68,7 @@ describe("task reading identity", () => {
 // the file renderer itself is exercised separately by the Diff reader tests.
 interface DiffOptions {
   compact: boolean;
+  hideTitle?: boolean;
   openFile?: (path: string) => void;
   onSelectFile(path: string): void;
   loadFile(path: string): Promise<unknown>;
@@ -419,6 +420,7 @@ describe("live task drawer", () => {
       drawer.renderDrawer(); await setImmediate();
       expect(options[0]!.openFile).toBeUndefined();
       options[0]!.onSelectFile(file);
+      expect(options[1]!.hideTitle).toBe(true);
       expect(options[1]!.openFile).toBeUndefined();
     },
   );
@@ -428,6 +430,7 @@ describe("live task drawer", () => {
     call.mockResolvedValueOnce(wire({ worktree: true, worktree_path: "/wt/one", files: [{ path: file }] }))
       .mockResolvedValueOnce(wire({ files: [{ path: file }] }));
     drawer.renderDrawer(); await setImmediate();
+    expect(options[0]!.hideTitle).toBe(true);
     options[0]!.openFile!(file);
     state.selectedTaskId = "B";
     drawer.renderDrawer(); await setImmediate();

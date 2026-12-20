@@ -9,7 +9,7 @@ import { createAppearanceView } from "./appearance-view.js";
 import { createRuntimePolicyView } from "./runtime-policy-view.js";
 import { resolveCrewCompact } from "./attention.js";
 import { type ApprovalMode, readApprovalSettings, payloadOf, readRecord, readNumber, readString } from "./snapshot-reader.js";
-import { actionButton, el, setText } from "./view-utils.js";
+import { actionButton, copyText, el, setText } from "./view-utils.js";
 import { animateSection } from "./shared-transition.js";
 import { glideChoice } from "./interaction-motion.js";
 
@@ -821,12 +821,9 @@ export function createSettingsView(ctx: ViewContext, actions: {
   elements.sidecarCopyBtn.addEventListener("click", async () => {
     const sidecarId = state.approval.settings?.sidecarId;
     if (!state.token || state.destroyed || sidecarId === undefined) return;
-    try {
-      await navigator.clipboard.writeText(JSON.stringify({ sidecars: { [sidecarId]: { enabled: true } } }, null, 2));
-      showToast(t("settings.sidecar.copied"), "ok");
-    } catch {
-      showToast(t("settings.sidecar.copyFailed"), "error");
-    }
+    const copied = await copyText(JSON.stringify({ sidecars: { [sidecarId]: { enabled: true } } }, null, 2));
+    if (copied) showToast(t("settings.sidecar.copied"), "ok");
+    else showToast(t("settings.sidecar.copyFailed"), "error");
   });
   elements.boardArchiveBtn.addEventListener("click", () => void toggleArchiveCurrentBoard());
   elements.boardCleanupBtn.addEventListener("click", () => void cleanupFinishedBoards());

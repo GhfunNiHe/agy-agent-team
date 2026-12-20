@@ -306,7 +306,7 @@ describe("P2-4 — Collapsible ZIP avatar import & simplified compact crew auto-
 });
 
 /**
- * P-3: 只移除“确认无可用动作”的历史外部 error 成员节点级 P2。
+ * P-3: 只移除“确认无可用动作”的历史外部 error / blocked 成员节点级 P2。
  * 可操作条件约定（与现有 UI/契约一致）：
  * - runtime_connected 必须是显式 true（缺字段或 false 时能力位不可信，保守保留）；
  * - can_message 必须是显式 false（缺字段视为未知，保守保留）；
@@ -342,7 +342,7 @@ function p3Snapshot(overrides: Partial<UiSnapshot> = {}): UiSnapshot {
   });
 }
 
-describe("P-3 — suppress only inactive historical external error members", () => {
+describe("P-3 — suppress only inactive historical external error or blocked members", () => {
   it("suppresses node-level P2 for an external error member with no tasks and no available action, keeping error detail readable", () => {
     const ghost = p3Node();
     const snap = p3Snapshot({ nodes: [ghost], tasks: [], task_count: 0 });
@@ -496,9 +496,14 @@ describe("P-3 — suppress only inactive historical external error members", () 
     })).map((item) => item.id)).toEqual(["p2:node:ext:ghost"]);
   });
 
-  it("leaves P0, draft plan, ordinary blocked members, other member kinds, topology/logs and dismiss behavior unchanged", () => {
+  it("suppresses node-level P2 for a historical blocked external member with no tasks and no available action", () => {
+    const historicalBlocked = p3Node({ id: "ext:historical-blocked", state: "blocked", block_reason: "budget_limit_reached" });
+    expect(collectAttentionItems(p3Snapshot({ nodes: [historicalBlocked] }))).toEqual([]);
+  });
+
+  it("leaves P0, draft plan, actionable blocked members, other member kinds, topology/logs and dismiss behavior unchanged", () => {
     const ghost = p3Node();
-    const blockedExternal = p3Node({ id: "ext:stuck", label: "Stuck", state: "blocked", block_reason: "budget_limit_reached" });
+    const blockedExternal = p3Node({ id: "ext:stuck", label: "Stuck", state: "blocked", block_reason: "budget_limit_reached", can_continue: true });
     const nativeError = p3Node({ id: "native:worker", label: "NativeWorker", kind: "native", can_message: false });
     const leadError = p3Node({ id: "lead", label: "Team Lead", kind: "lead", can_message: false });
     const permissionNode = makeNode({ id: "n-perm", label: "Deployer", state: "blocked", block_reason: "等待权限放行：run_command" });

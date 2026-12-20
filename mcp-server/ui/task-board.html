@@ -87,7 +87,9 @@
     <section class="view view-member" id="view-member" aria-label="成员聚焦" hidden data-i18n-aria="member.focus.title">
       <header class="member-head" id="member-head">
         <button class="icon-btn member-back" id="member-back" type="button" aria-label="返回拓扑" title="返回拓扑" data-i18n-aria="member.focus.back" data-i18n-title="member.focus.back"><svg viewBox="0 0 14 14" aria-hidden="true" focusable="false"><path d="M12 7H2m4-4L2 7l4 4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
-        <span class="avatar member-mini" id="member-mini" aria-hidden="true"></span>
+        <div class="member-art">
+          <span class="avatar member-mini" id="member-mini" aria-hidden="true"></span>
+        </div>
         <span class="member-id">
           <span class="member-name" id="member-name"></span>
           <span class="member-model" id="member-model"></span>
@@ -98,6 +100,7 @@
           <button class="member-tab" id="member-tab-overview" type="button" role="tab" aria-selected="false" aria-controls="member-body" data-member-tab="overview" data-i18n="member.focus.overview">概览与任务</button>
         </div>
         <button class="member-open" id="member-open" type="button" hidden data-i18n="member.focus.openStandalone">↗ 独立窗口打开</button>
+        <div class="member-head-meta" id="member-head-meta" hidden></div>
       </header>
       <div class="member-body" id="member-body"></div>
       <div class="member-actions" id="member-actions" hidden></div>

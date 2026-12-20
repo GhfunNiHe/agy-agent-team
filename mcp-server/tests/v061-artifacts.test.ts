@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { prepareWorkspace } from '../src/external/workspace-tools.js';
 import { createTeamTools } from '../src/external/team-tools-bridge.js';
@@ -61,6 +61,47 @@ function commitArtifact(worktreePath: string, artifact: string): void {
   git(worktreePath, 'add', '-f', '--', artifact);
   git(worktreePath, 'commit', '-m', 'handoff artifact');
 }
+
+describe('copying a board artifact path', () => {
+  it.each(['modern', 'absent', 'denied', 'legacy failure'])('returns the correct result with a %s clipboard', async mode => {
+    class ElementStub {
+      isConnected = true;
+      focus = vi.fn();
+    }
+    const previous = new ElementStub();
+    const area = Object.assign(new ElementStub(), { value: '', readOnly: false, tabIndex: 0, setAttribute: vi.fn(), select: vi.fn(), remove: vi.fn() });
+    const append = vi.fn((_area: typeof area) => {});
+    const execCommand = vi.fn(() => {
+      if (mode === 'legacy failure') throw new Error('copy not permitted');
+      return true;
+    });
+    const writeText = vi.fn(async (_text: string) => { if (mode !== 'modern') throw new Error('permission denied'); });
+    const path = '.agent-team/artifacts/board1/report.md';
+    vi.stubGlobal('navigator', mode === 'absent' ? {} : { clipboard: { writeText } });
+    vi.stubGlobal('document', { activeElement: previous, body: { append }, createElement: () => area, execCommand });
+    vi.stubGlobal('HTMLElement', ElementStub);
+    try {
+      const modulePath = '../ui/view-utils.ts';
+      const { copyText } = await import(modulePath) as { copyText(text: string): Promise<boolean> };
+      await expect(copyText(path)).resolves.toBe(mode !== 'legacy failure');
+      if (mode === 'absent') expect(writeText).not.toHaveBeenCalled();
+      else expect(writeText).toHaveBeenCalledWith(path);
+      if (mode === 'modern') expect(append).not.toHaveBeenCalled();
+      else {
+        expect(append.mock.calls[0]?.[0]).toBe(area);
+        expect([area.value, area.readOnly, area.tabIndex]).toEqual([path, true, -1]);
+        expect(area.setAttribute).toHaveBeenCalledWith('style', 'position: fixed; top: -9999px; left: -9999px; opacity: 0; pointer-events: none');
+        expect(area.focus).toHaveBeenCalledWith({ preventScroll: true });
+        expect(area.select).toHaveBeenCalledOnce();
+        expect(execCommand).toHaveBeenCalledWith('copy');
+        expect(area.remove).toHaveBeenCalledOnce();
+        expect(previous.focus).toHaveBeenCalledWith({ preventScroll: true });
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
 
 describe('isBoardArtifactRelativePath', () => {
   it('accepts only normal files below the current board artifact directory', () => {

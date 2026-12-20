@@ -1,5 +1,5 @@
 import { getLocale, t } from "./i18n/index.js";
-import { type ViewContext } from "./view-context.js";
+import { persistDismissedAttentionKeys, type ViewContext } from "./view-context.js";
 import { canSendHostMessage } from "./host-transport.js";
 import { togglePopover } from "./interaction-motion.js";
 import { animateSection } from "./shared-transition.js";
@@ -156,6 +156,13 @@ export function createChromeView(ctx: ViewContext, actions: {
     }
   }
 
+  function dismissAttention(signatures: Iterable<string>): void {
+    const added = [...signatures];
+    for (const signature of added) state.dismissedAttentionKeys.add(signature);
+    persistDismissedAttentionKeys({ added });
+    renderAttentionBanner();
+  }
+
   function renderAttentionBanner(): void {
     const banner = elements.attentionBanner;
     if (state.surface === "settings" || state.standaloneMember !== null) {
@@ -210,12 +217,7 @@ export function createChromeView(ctx: ViewContext, actions: {
     actions.append(actionButton(top.actionLabel, () => handleAttentionAction(top), "btn btn-gold"));
     const dismissMainBtn = actionButton(
       items.length > 1 && !state.attentionExpanded ? t("attention.dismissAll") : t("attention.dismiss"),
-      () => {
-        for (const sig of collectDismissSignatures(items, state.attentionExpanded, top.signature)) {
-          state.dismissedAttentionKeys.add(sig);
-        }
-        renderAttentionBanner();
-      },
+      () => dismissAttention(collectDismissSignatures(items, state.attentionExpanded, top.signature)),
       "attention-dismiss-btn",
     );
     if (!state.attentionExpanded && items.length > 1) {
@@ -241,10 +243,7 @@ export function createChromeView(ctx: ViewContext, actions: {
         const itemActions = el("div", "attention-actions");
         itemActions.append(
           actionButton(item.actionLabel, () => handleAttentionAction(item), "btn btn-ghost"),
-          actionButton(t("attention.dismiss"), () => {
-            state.dismissedAttentionKeys.add(item.signature);
-            renderAttentionBanner();
-          }, "attention-dismiss-btn"),
+          actionButton(t("attention.dismiss"), () => dismissAttention([item.signature]), "attention-dismiss-btn"),
         );
         row.append(b, c, itemActions);
         list.append(row);
@@ -355,6 +354,24 @@ export function createChromeView(ctx: ViewContext, actions: {
     if (!open) { togglePopover(elements.boardMenu, elements.boardTrigger, false); return; }
     setWorkspaceMenu(false);
     setStatsPopoverOpen(false);
+    renderBoardMenu();
+    togglePopover(elements.boardMenu, elements.boardTrigger, true);
+    if (focus) (elements.boardMenu.querySelector<HTMLElement>("[aria-current=true]")
+      ?? elements.boardMenu.querySelector<HTMLElement>(".board-option-select"))?.focus();
+  }
+
+  function renderBoardMenu(): void {
+    const menu = elements.boardMenu;
+    const scrollTop = menu.scrollTop;
+    const focused = document.activeElement;
+    const focusKey = focused && menu.contains(focused) ? focused.getAttribute("data-board-menu-focus") : null;
+    const fallbackKey = focusKey ? focused?.getAttribute("data-board-menu-fallback") : null;
+    const controls = new Map<string, HTMLButtonElement>();
+    function track(button: HTMLButtonElement, key: string, fallback?: string): void {
+      button.dataset.boardMenuFocus = key;
+      if (fallback) button.dataset.boardMenuFallback = fallback;
+      controls.set(key, button);
+    }
     const list = document.createDocumentFragment();
     const grouped = new Map<string, (typeof state.boards)[number][]>();
     for (const option of state.boards) {
@@ -390,6 +407,8 @@ export function createChromeView(ctx: ViewContext, actions: {
         const item = el("li", "board-menu-row");
         const card = el("div", "board-option");
         const button = actionButton("", () => requestBoardSelection(option), "board-option-select");
+        const rowKey = JSON.stringify([option.workspace_root, option.board_id]);
+        track(button, `select:${rowKey}`);
         const isActive = option.board_id === state.boardId && option.workspace_root === state.workspaceRoot;
         button.setAttribute("aria-current", String(isActive));
         card.dataset.active = String(isActive);
@@ -423,10 +442,9 @@ export function createChromeView(ctx: ViewContext, actions: {
           path.setAttribute("stroke-linejoin", "round");
           svg.append(path);
           archiveIconBtn.append(svg);
+          track(archiveIconBtn, `archive:${rowKey}`, `select:${rowKey}`);
           archiveIconBtn.addEventListener("click", (event) => {
             event.stopPropagation();
-            setBoardMenu(false);
-            elements.boardTrigger.focus();
             void archiveBoardWithUndo(option);
           });
           card.append(archiveIconBtn);
@@ -441,19 +459,25 @@ export function createChromeView(ctx: ViewContext, actions: {
     }
     const footer = el("li", "board-menu-footer");
 
-    const cleanBtn = actionButton(t("chrome.board.cleanup"), () => { setBoardMenu(false); void cleanupFinishedBoards(); }, "btn btn-ghost");
+    const cleanBtn = actionButton(t("chrome.board.cleanup"), () => void cleanupFinishedBoards(), "btn btn-ghost");
     const toggleArch = actionButton(state.includeArchived ? t("chrome.board.hideArchived") : t("chrome.board.showArchived"), () => {
       state.includeArchived = !state.includeArchived;
       elements.includeArchived.checked = state.includeArchived;
-      setBoardMenu(false);
+      renderBoardMenu();
       void recoverBoard(state.token ?? undefined);
     }, "btn btn-ghost");
+    track(cleanBtn, "cleanup");
+    track(toggleArch, "toggle-archived");
     footer.append(cleanBtn, toggleArch);
     list.append(footer);
-    elements.boardMenu.replaceChildren(list);
-    togglePopover(elements.boardMenu, elements.boardTrigger, true);
-    if (focus) (elements.boardMenu.querySelector<HTMLElement>("[aria-current=true]")
-      ?? elements.boardMenu.querySelector<HTMLElement>(".board-option-select"))?.focus();
+    menu.replaceChildren(list);
+    if (focusKey) {
+      const next = controls.get(focusKey) ?? (fallbackKey ? controls.get(fallbackKey) : undefined)
+        ?? menu.querySelector<HTMLElement>("[aria-current=true]")
+        ?? menu.querySelector<HTMLElement>(".board-option-select") ?? cleanBtn;
+      next.focus({ preventScroll: true });
+    }
+    menu.scrollTop = scrollTop;
   }
 
   async function archiveBoardWithUndo(option: BoardSummary): Promise<void> {
@@ -572,7 +596,7 @@ export function createChromeView(ctx: ViewContext, actions: {
   });
 
   return {
-    renderAttentionBanner, renderStatus, updateHeader, setStatsPopoverOpen, setBoardMenu, setWorkspaceMenu, cleanupFinishedBoards,
+    renderAttentionBanner, renderStatus, updateHeader, setStatsPopoverOpen, setBoardMenu, renderBoardMenu, setWorkspaceMenu, cleanupFinishedBoards,
   };
 }
 

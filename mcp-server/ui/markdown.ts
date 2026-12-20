@@ -1,4 +1,5 @@
 import { setReaderCopy } from "./reading-mode.js";
+import { copyText } from "./view-utils.js";
 import { t } from "./i18n/index.js";
 /*
  * Shared safe Markdown renderer (v0.7.0 M2).
@@ -386,48 +387,6 @@ function icon(pathData: string): SVGSVGElement {
 }
 
 const ICON_COPY = "M6 3h6.5A1.5 1.5 0 0 1 14 4.5V11M10 5H3.5A1.5 1.5 0 0 0 2 6.5V13";
-
-// ── Clipboard: async API first, a hidden textarea only when it is unavailable.
-
-async function copyText(text: string): Promise<boolean> {
-  const clipboard = typeof navigator === "undefined" ? undefined : navigator.clipboard;
-  if (clipboard && typeof clipboard.writeText === "function") {
-    try {
-      await clipboard.writeText(text);
-      return true;
-    } catch {
-      // Permission, insecure origin or a sandboxed frame: fall through.
-    }
-  }
-  // Reuse the transcript's visually-hidden helper: position:fixed keeps this
-  // textarea out of layout, so selecting it cannot shift or scroll the page.
-  const area = el("textarea", "tr-visually-hidden");
-  area.value = text;
-  area.setAttribute("readonly", "");
-  area.setAttribute("tabindex", "-1");
-  const host = document.body;
-  if (!host) return false;
-  const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-  host.append(area);
-  // Focus without scrolling before selecting; some engines scroll a focused
-  // off-screen field into view otherwise.
-  if (typeof area.focus === "function") {
-    try { area.focus({ preventScroll: true }); } catch { /* older browsers: ignore options */ }
-  }
-  if (typeof area.select === "function") area.select();
-  let copied = false;
-  try {
-    copied = typeof document.execCommand === "function" && document.execCommand("copy");
-  } catch {
-    copied = false;
-  }
-  area.remove();
-  // Return keyboard focus to the copy button (or whatever held it before).
-  if (previous !== null && previous !== area && previous.isConnected && typeof previous.focus === "function") {
-    try { previous.focus({ preventScroll: true }); } catch { /* focus may have left the document */ }
-  }
-  return copied;
-}
 
 function blockClass(base: string, compact: boolean): string {
   return compact ? base + " md-compact" : base;

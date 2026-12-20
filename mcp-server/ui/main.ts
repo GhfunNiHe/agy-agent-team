@@ -4,13 +4,13 @@ import {
 } from "./i18n/index.js";
 import { createSidecarHttpTransport, HostPostMessageTransport } from "./host-transport.js";
 import { loadAvatarPages, type LoadedAvatarPages } from "./avatar-view.js";
-import { resolveCrewCompact, budgetNotice, verifyNotice } from "./attention.js";
+import { attentionScopePrefix, collectAttentionItems, resolveCrewCompact, budgetNotice, verifyNotice } from "./attention.js";
 import { createTaskBoardView, findTaskOwner, isRunningNode } from "./board-view.js";
 import { createTopology } from "./topology.js";
 import { UI_REFRESH_MS } from "../src/ui/contract.js";
 import {
   createViewContext, store, freshApproval, MAX_TOP_SIZE, MIN_TOP_SIZE, TOP_SIZE_KEY, CREW_COMPACT_KEY,
-  VIEW_MODE_KEY, type ViewMode,
+  VIEW_MODE_KEY, persistDismissedAttentionKeys, type ViewMode,
 } from "./view-context.js";
 import { DraftStash, boardDraftKey, hasUnsentDraft } from "./draft-stash.js";
 import {
@@ -58,7 +58,7 @@ const {
   selectTask, focusTask, focusMember, restoreFocus,
 } = drawer;
 const { renderActivity, setActivityOpen } = createActivityView(ctx, { focusTask, focusMember });
-const { renderAttentionBanner, renderStatus, updateHeader, setStatsPopoverOpen, setBoardMenu, setWorkspaceMenu, cleanupFinishedBoards } = createChromeView(ctx, {
+const { renderAttentionBanner, renderStatus, updateHeader, setStatsPopoverOpen, setBoardMenu, renderBoardMenu, setWorkspaceMenu, cleanupFinishedBoards } = createChromeView(ctx, {
   openDrawer, closeDrawer, focusMember, focusTask, connectionLocked: () => settings.connectionLocked(),
   requestBoardSelection, requestWorkspaceSelection, refreshBoardsForAutoFollow, recoverBoard, runPoll,
 });
@@ -362,7 +362,7 @@ function refreshLocale(): void {
   const focused = document.activeElement;
   const controls = "button, a[href], [tabindex]";
   const repaintRoots = [elements.attentionBanner, elements.statsPopover, elements.statusLayer,
-    elements.approvalBlock, elements.approvalNote, elements.boardMenu, elements.workspaceMenu];
+    elements.approvalBlock, elements.approvalNote, elements.workspaceMenu];
   const focusRoot = repaintRoots.find(root => root.contains(focused));
   const focusIndex = focusRoot ? [...focusRoot.querySelectorAll(controls)].indexOf(focused!) : -1;
   const scrollNodes = new Set<HTMLElement>([elements.stage, elements.board, ...repaintRoots]);
@@ -379,7 +379,7 @@ function refreshLocale(): void {
   refreshMemberLocale();
   renderStatus();
   updateHeader();
-  if (elements.boardSwitcher.dataset.open === "true") setBoardMenu(true);
+  if (elements.boardSwitcher.dataset.open === "true") renderBoardMenu();
   else if (elements.workspaceSwitcher.dataset.open === "true") setWorkspaceMenu(true);
   if (focused instanceof HTMLElement && document.activeElement !== focused) {
     const next = focused.isConnected ? focused : focusRoot?.querySelectorAll<HTMLElement>(controls)[focusIndex];
@@ -432,16 +432,16 @@ function updateBoardDirectory(payload: ReturnType<typeof payloadOf>): BoardSumma
   const boards = readBoards(payload.boards);
   // A board list is authoritative. The server omits workspaces with fewer than two roots.
   const workspaces = readWorkspaces(payload.workspaces);
-  if (elements.boardSwitcher.dataset.open === "true" && state.boards.some(old =>
-    !boards.some(next => next.board_id === old.board_id && next.workspace_root === old.workspace_root))) setBoardMenu(false);
-  if (elements.workspaceSwitcher.dataset.open === "true" && state.workspaces.some(old =>
-    !workspaces.some(next => next.workspace_root === old.workspace_root))) setWorkspaceMenu(false);
+  const previousWorkspaces = state.workspaces;
   state.boards = boards;
   state.workspaces = workspaces;
+  if (elements.boardSwitcher.dataset.open === "true") renderBoardMenu();
+  if (elements.workspaceSwitcher.dataset.open === "true" && previousWorkspaces.some(old =>
+    !workspaces.some(next => next.workspace_root === old.workspace_root))) setWorkspaceMenu(false);
   return boards;
 }
 
-function installBoardResult(result: unknown): boolean {
+function installBoardResult(result: unknown, ownership?: { explicitOpen?: boolean; manualWorkspaceRoot?: string }): boolean {
   const record = readRecord(result);
   if (!record || record.isError === true) return false;
   const payload = payloadOf(result);
@@ -453,6 +453,8 @@ function installBoardResult(result: unknown): boolean {
   if (!open || (!(token && open.board_id) && !open.needs_selection)) return false;
   updateBoardDirectory(payload);
   if (token && open.board_id) {
+    if (ownership?.explicitOpen && rawToken) state.openedExplicitly = true;
+    if (ownership?.manualWorkspaceRoot) state.pinnedWorkspaceRoot = workspaceRoot || ownership.manualWorkspaceRoot;
     const sameBinding = token === state.token && open.board_id === state.boardId;
     if (sameBinding && rawToken && state.sidecarBridge === null && !state.workspaceRoot && workspaceRoot) {
       // The compact open already started this view. A bound reply can confirm
@@ -488,6 +490,7 @@ function installBoardResult(result: unknown): boolean {
   if (open.needs_selection) {
     const switchedWorkspace = payload?.workspace_changed === true;
     const activeRoot = readString(payload?.active_workspace_root);
+    if (switchedWorkspace && ownership?.manualWorkspaceRoot) state.pinnedWorkspaceRoot = activeRoot || ownership.manualWorkspaceRoot;
     if (state.sidecarBridge !== null || switchedWorkspace) clearSessionState();
     if (switchedWorkspace && activeRoot) state.workspaceRoot = activeRoot;
     if (!state.token || switchedWorkspace) {
@@ -552,6 +555,26 @@ function startLiveSync(): void {
 function hasCurrentRunningMembers(): boolean {
   const nodes = state.snapshot?.nodes ?? [];
   return nodes.some((node) => isRunningNode(node));
+}
+
+function protectsCurrentWorkspace(): boolean {
+  return Boolean(state.token && state.workspaceRoot && (state.openedExplicitly
+    || state.pinnedWorkspaceRoot?.toLowerCase() === state.workspaceRoot.toLowerCase()
+    || hasCurrentRunningMembers()));
+}
+
+function discoveredWorkspaceChange(payload: NonNullable<ReturnType<typeof payloadOf>>): { workspaceChanged: boolean; activeRoot?: string } {
+  const activeRoot = readString(payload.active_workspace_root).trim() || undefined;
+  const workspaceChanged = payload.workspace_changed === true
+    || Boolean(activeRoot && state.workspaceRoot && activeRoot.toLowerCase() !== state.workspaceRoot.toLowerCase());
+  return { workspaceChanged, ...(activeRoot ? { activeRoot } : {}) };
+}
+
+function syncWorkspaceOptions(payload: NonNullable<ReturnType<typeof payloadOf>>): void {
+  // This reply belongs to a different project. Its board list (including an empty
+  // list) says nothing about this panel's board directory.
+  if (Array.isArray(payload.workspaces)) state.workspaces = readWorkspaces(payload.workspaces);
+  updateHeader();
 }
 
 // Settings drafts are not the only unsent text: member and relay composers keep
@@ -620,7 +643,7 @@ function bootstrapReply(request: ReturnType<typeof beginBoardBootstrap>, result:
   const directoryOnly = bound && request.args.view_token === request.token && credential === undefined
     && open?.needs_selection === true && !open.board_id;
   if (!request.current() || (bound && !matchesBinding && !directoryOnly)) return null;
-  return { payload, bound, directoryOnly };
+  return { payload, directoryOnly };
 }
 
 async function refreshBoardsForAutoFollow(allowSelection = true): Promise<void> {
@@ -631,15 +654,16 @@ async function refreshBoardsForAutoFollow(allowSelection = true): Promise<void> 
     const reply = bootstrapReply(request, result);
     if (!reply) return;
     const { payload } = reply;
-    const nextBoards = updateBoardDirectory(payload);
+    const { workspaceChanged, activeRoot } = discoveredWorkspaceChange(payload);
+    if (workspaceChanged) {
+      syncWorkspaceOptions(payload);
+      if (protectsCurrentWorkspace() || !Array.isArray(payload.boards)) return;
+    }
+    // Use the other project's directory to find a candidate, but install it only on a switch.
+    const nextBoards = workspaceChanged ? readBoards(payload.boards) : updateBoardDirectory(payload);
     if (!nextBoards) return;
-    updateHeader();
+    if (!workspaceChanged) updateHeader();
     if (reply.directoryOnly) return; // A scope refusal can update menus, not navigate the bound view.
-    const rawActiveRoot = payload.active_workspace_root;
-    const activeRoot = typeof rawActiveRoot === "string" && rawActiveRoot.trim().length > 0 ? rawActiveRoot.trim() : undefined;
-    const workspaceChanged = payload.workspace_changed === true
-      || (activeRoot !== undefined && typeof state.workspaceRoot === "string" && state.workspaceRoot.length > 0
-        && activeRoot.toLowerCase() !== state.workspaceRoot.toLowerCase());
     if (!allowSelection || (!state.autoFollowLatestBoard && !workspaceChanged) || hasUnsavedDraft()) return;
     const rawRecId = payload.recommended_board_id ?? payload.board_id;
     const rawRecRoot = payload.recommended_workspace_root ?? payload.workspace_root;
@@ -655,6 +679,8 @@ async function refreshBoardsForAutoFollow(allowSelection = true): Promise<void> 
           structuredContent: {
             needs_selection: true,
             workspace_changed: true,
+            boards: payload.boards,
+            workspaces: payload.workspaces,
             ...(activeRoot ? { active_workspace_root: activeRoot } : {}),
           },
         });
@@ -688,8 +714,12 @@ async function recoverBoard(boundToken?: string): Promise<void> {
   try {
     const result = await callServerTool("team_ui_bootstrap", request.args);
     const reply = bootstrapReply(request, result);
-    if (reply?.bound) {
-      // A bound recovery can confirm a root or shrink the menus, not replace the view.
+    if (reply && boundToken) {
+      // A bound refresh never switches projects, even on Sidecar (no MCP token).
+      if (discoveredWorkspaceChange(reply.payload).workspaceChanged) {
+        syncWorkspaceOptions(reply.payload);
+        return;
+      }
       const boards = updateBoardDirectory(reply.payload);
       if (boards || !reply.directoryOnly) updateHeader();
       return;
@@ -727,7 +757,7 @@ async function switchWorkspace(workspaceRoot: string): Promise<void> {
     };
     const result = await callServerTool("team_ui_bootstrap", args);
     if (state.destroyed || version !== navigationVersion) return;
-    if (installBoardResult(result)) return;
+    if (installBoardResult(result, { manualWorkspaceRoot: workspaceRoot })) return;
   } catch { /* Retain the current view if workspace switch fails. */ }
   finally {
     finishBoardSelection(version);
@@ -751,9 +781,17 @@ async function selectBoard(option: BoardSummary, opts: { manual?: boolean } = {}
       workspace_root: option.workspace_root, board_id: option.board_id, ...(token && state.sidecarBridge === null ? { view_token: token } : {}),
     });
     if (state.destroyed || version !== navigationVersion) return;
-    // An edit may have started while the automatic selection was in flight.
-    if (opts.manual === false && hasUnsavedDraft()) return;
-    if (installBoardResult(result)) return;
+    // A poll can make the current board active without changing the navigation version.
+    if (opts.manual === false) {
+      if (hasUnsavedDraft()) return;
+      if (option.workspace_root.toLowerCase() !== state.workspaceRoot.toLowerCase()) {
+        if (protectsCurrentWorkspace()) return;
+      } else if (hasCurrentRunningMembers()) {
+        const conv = (state.conversationId ?? state.sidecarBridge?.getConversationId())?.toLowerCase();
+        if (conv === undefined || option.lead_conversation_id?.toLowerCase() !== conv) return;
+      }
+    }
+    if (installBoardResult(result, opts.manual ? { manualWorkspaceRoot: option.workspace_root } : undefined)) return;
   } catch { /* Retain the current view if selection fails. */ }
   finally {
     finishBoardSelection(version);
@@ -774,7 +812,7 @@ function handleToolResult(result: unknown): void {
     }
     return;
   }
-  if (!installBoardResult(result)) return;
+  if (!installBoardResult(result, { explicitOpen: true })) return;
   cancelBootstrap();
   void recoverBoard(token);
 }
@@ -798,7 +836,6 @@ function clearSessionState(): void {
   state.sessionGeneration = (state.sessionGeneration ?? 0) + 1;
   finishConnectionNavigation(false);
   updateSettingsPanels();
-  state.dismissedAttentionKeys?.clear();
   state.attentionExpanded = false;
   state.snapshot = null;
   state.boardId = "";
@@ -850,8 +887,21 @@ function applySnapshot(snapshot: UiSnapshotView, initial: boolean): void {
     // A board switch can reuse the workspace, board-scoped IDs and Sidecar view token;
     // advance the generation so the newly installed board never inherits old state.
     state.sessionGeneration = (state.sessionGeneration ?? 0) + 1;
-    state.dismissedAttentionKeys?.clear();
     state.attentionExpanded = false;
+  }
+  const { workspaceRoot, dismissedAttentionKeys } = state;
+  const boardId = snapshot.board_id;
+  if (workspaceRoot && boardId && dismissedAttentionKeys.size > 0) {
+    const prefix = attentionScopePrefix(workspaceRoot, boardId);
+    const activeSignatures = new Set(collectAttentionItems(snapshot, { workspaceRoot, boardId }).map(item => item.signature));
+    const removed: string[] = [];
+    for (const signature of dismissedAttentionKeys) {
+      if (signature.startsWith(prefix) && !activeSignatures.has(signature)) {
+        dismissedAttentionKeys.delete(signature);
+        removed.push(signature);
+      }
+    }
+    if (removed.length > 0) persistDismissedAttentionKeys({ removed });
   }
   const plan = snapshot.plan;
   if (prior && plan?.status === "approved" && (prior.status !== "approved" || prior.revision < plan.revision)) {
@@ -892,7 +942,9 @@ function applySnapshot(snapshot: UiSnapshotView, initial: boolean): void {
   void ensureAvatars();
   autoFollowPollTick += 1;
   if (snapshot.workspace_changed === true && state.surface !== "settings") {
-    void refreshBoardsForAutoFollow();
+    const protectedWorkspace = protectsCurrentWorkspace();
+    // Still keep the manual project switcher current, without following the other project.
+    if (!protectedWorkspace || autoFollowPollTick % 3 === 0) void refreshBoardsForAutoFollow(!protectedWorkspace);
   } else if (state.autoFollowLatestBoard && !hasCurrentRunningMembers() && state.surface !== "settings" && autoFollowPollTick % 3 === 0) {
     void refreshBoardsForAutoFollow();
   }
@@ -1196,10 +1248,14 @@ async function boot(): Promise<void> {
       onWorkspaceChange: (roots) => {
         // Bump generation so any in-flight auto-follow reply from the old workspace is discarded.
         workspaceGeneration += 1;
+        state.sidecarBridge?.setWorkspaceRoots(roots);
+        if (protectsCurrentWorkspace()) {
+          void refreshBoardsForAutoFollow(false);
+          return;
+        }
         clearSessionState();
         state.boards = [];
         state.autoFollowLatestBoard = true;
-        state.sidecarBridge?.setWorkspaceRoots(roots);
         void recoverBoard();
       },
     });

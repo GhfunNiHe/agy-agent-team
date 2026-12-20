@@ -167,11 +167,7 @@ describe("team wake Sidecar", () => {
     expect(manifest).toEqual({ display_name: "Agent Team Lead Wake",
       description: "Delivers external teammate completion and message notifications to the Lead conversation via agentapi.",
       command: "node", args: ["index.mjs"], restart_policy: "always",
-      has_web_ui: true,
-      ui_config: {
-        display_name: "Agent Team",
-        views: [{ path: "/", entrypoint: "SIDECAR_UI_ENTRYPOINT_AUX_PANE", title: "Agent Team" }],
-      } });
+      has_web_ui: false });
     const source = await readFile(ENTRY, "utf8");
     const imports = [...source.matchAll(/from\s+"([^"]+)"/gu)];
     expect(imports.length).toBeGreaterThan(0);

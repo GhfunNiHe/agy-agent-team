@@ -14,7 +14,7 @@ import { retrySectionTitle, retryAcceptedMessage, retryButtonLabel, retryRejecte
 import { appendTaskListPages } from "./task-lists.js";
 import { findTaskOwner, isExternalOwnerNode } from "./board-view.js";
 import { payloadOf, readRecord, readString } from "./snapshot-reader.js";
-import { actionButton, chip, el, note, section, shortId, TASK_STATUS_LABEL, PLAN_STATUS_LABEL } from "./view-utils.js";
+import { actionButton, chip, copyText, el, note, section, shortId, TASK_STATUS_LABEL, PLAN_STATUS_LABEL } from "./view-utils.js";
 
 
 type DrawerMode = "node" | "task" | "plan";
@@ -445,12 +445,8 @@ export function createDrawerView(ctx: ViewContext, actions: {
       const paths = el("div", "task-chips");
       for (const path of unique) {
         const button = actionButton(path, async () => {
-          try {
-            await navigator.clipboard.writeText(path);
-            showToast(t("drawer.renderArtifacts.button"), "ok");
-          } catch {
-            showToast(t("drawer.renderArtifacts.button2"), "error");
-          }
+          if (await copyText(path)) showToast(t("drawer.renderArtifacts.button"), "ok");
+          else showToast(t("drawer.renderArtifacts.button2"), "error");
         }, "meta-chip artifact-path");
         setReaderCopy(button, "aria-label", () => t("drawer.renderArtifacts.setAttribute", { path }));
         paths.append(button);
@@ -669,16 +665,24 @@ export function createDrawerView(ctx: ViewContext, actions: {
         throw new Error("diff source changed");
       });
     };
-    function openFile(root: string, relPath: string): void {
-      if (!root) return;
+    async function openFile(root: string, relPath: string): Promise<void> {
+      if (!root.trim() || root.includes("[redacted]")) return;
       const sep = root.includes("\\") ? "\\" : "/";
       const full = root.replace(/[\\/]+$/u, "") + sep + relPath.replace(/[\\/]/gu, sep);
       const slashPath = full.replace(/\\/gu, "/").replace(/^\//u, "");
       const encodedPath = slashPath.split("/").map((segment, index) =>
         index === 0 && /^[A-Za-z]:$/u.test(segment) ? segment : encodeURIComponent(segment)).join("/");
       const uri = "file:///" + encodedPath;
-      if (state.sidecarBridge) state.sidecarBridge.openDeepLink(uri);
-      else window.parent?.postMessage({ type: "open-uri", uri }, "*");
+      try {
+        if (state.sidecarBridge) {
+          if ((await state.sidecarBridge.openDeepLink(uri)) !== false) return;
+        } else if (app?.getHostCapabilities?.()?.openLinks && typeof app.openLink === "function") {
+          const result = await app.openLink({ url: uri });
+          if (result?.isError !== true) return;
+        }
+      } catch { /* an unavailable host action should still offer the path */ }
+      if (await copyText(full)) showToast(t("drawer.openFile.pathCopied", { path: full }), "ok");
+      else showToast(t("drawer.openFile.copyFailed"), "error");
     }
     function mountDiff(): void {
       if (!summary) return;
@@ -688,9 +692,9 @@ export function createDrawerView(ctx: ViewContext, actions: {
       const canOpen = root.trim() !== "" && !root.includes("[redacted]");
       const existing = compact ? overview : reader;
       const view = existing ?? createDiffView(summary, {
-        compact, requestKey: diffCacheKey(task, usingWorkspace, scope),
+        compact, hideTitle: true, requestKey: diffCacheKey(task, usingWorkspace, scope),
         isRequestCurrent: key => current(key),
-        openFile: canOpen ? path => openFile(root, path) : undefined,
+        openFile: canOpen ? path => { void openFile(root, path); } : undefined,
         loadFile: path => fetchDiff(path),
         onSelectFile: path => {
           selectTab(true);

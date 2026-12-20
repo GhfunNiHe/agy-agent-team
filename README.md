@@ -109,7 +109,7 @@ Key operating boundaries during collaboration:
 
 ## Dashboard and settings
 
-**Entry points**: open the standalone full page from **Plugins → Agent Team** in the left sidebar, open the same-name panel from the right-side **Aux Pane** menu (an enabled `team-wake` Sidecar also lives in the Aux Pane), or have the Lead call `team_ui_open` with the project's absolute path (`workspace_root`) and `board_id`.
+**Entry points**: the MCP App provides both the standalone full page under **Plugins → Agent Team** in the left sidebar and the **Agent Team** panel in the right-side **Aux Pane**. The Lead can also call `team_ui_open` with the project's absolute path (`workspace_root`) and `board_id`. When enabled, the `team-wake` Sidecar runs headlessly (`has_web_ui: false`) for automatic wakeups and adds no duplicate **Agent Team** menu entry.
 
 Opening the board manually only restores already discovered boards—it never auto-creates or remembers a default board. Use the top bar to switch projects/boards, toggle **Show Archived**, or click **Retry**; if no board exists yet, specify the project and `board_id` in chat first. The standalone full page is not bound to a conversation and cannot send quick messages or relay requests, though unsent drafts stay intact so you can copy them back into chat. Live external-member actions remain governed by runtime permissions.
 
@@ -146,7 +146,7 @@ Skip this section if you only use native members. When bringing external models 
 - **Project-level boundaries**: `.agent-team/models.json` can add aliases or tune parameters, but cannot override `baseUrl`, `apiKeyEnv`, or `apiKey` on an existing global alias; new aliases may reference only environment variables already paired with the target origin (scheme, host, port). Invalid configs are rejected outright rather than falling back silently. New models enable all tools by default—tighten the list before saving as needed; existing models keep their prior selection.
 - **Authorization and least privilege**: Before dispatch, verify aliases and origins with `team_external_list_models` and get explicit user approval for the **specific project, model alias, and endpoint**. External providers receive prompts, tasks, messages, and tool outputs. Restrict `allowed_tools` to least privilege, set `read_only: true` for read-only or review roles, and allow `run_command` only explicitly in trusted projects. Workspace tools constrain paths—they are **not an OS sandbox**. Hooks provide advisory audits only and do not replace host permissions.
 - **Budgets**: Set `max_turns`, `max_total_tokens`, and `max_cost_usd` (cost caps require configured model pricing). Inspect `prompt_usage` (current request), `usage` (cumulative), and `budget.exhausted` via `team_external_status`. Extend turns with `continue_turns`; `continue_tokens` and `continue_cost_usd` require explicit authorization. Adding turns cannot clear token, cost, verification, or review blocks; unreported cost does not mean free.
-- **Local data**: Board state lives in `.agent-team/` within the project and global config in `~/.gemini/config/agent-team/`; when enabled, the `team-wake` Sidecar serves the UI over local loopback. Never hand-edit or delete logs or state files; on `TEAM_STATE_CORRUPT`, stop writing immediately and preserve `journal.jsonl` and diagnostics.
+- **Local data**: Board state lives in `.agent-team/` within the project and global config in `~/.gemini/config/agent-team/`. Never hand-edit or delete logs or state files; on `TEAM_STATE_CORRUPT`, stop writing immediately and preserve `journal.jsonl` and diagnostics.
 
 ## Advanced contracts
 
@@ -182,7 +182,7 @@ For day-to-day use, the example and settings above are enough. Expand below when
 | Symptom | What to do first |
 | --- | --- |
 | Tools or pages unchanged after an update | Restart MCP and start a new conversation. Only four task tools stay loaded at all times: `team_task_create`, `team_task_get`, `team_task_list`, `team_task_update`; the rest load on demand. |
-| Right-side Aux Pane missing | Official CLI 1.5.32 ignores the old top-level Sidecar `entrypoint`; 1.0.0 declares the entry under `ui_config.views` in `sidecars/team-wake/sidecar.json`. Confirm you are using the 1.0.2 package, then restart MCP and start a new conversation. |
+| Right-side Aux Pane missing | The MCP App provides this entry, not the `team-wake` Sidecar. Confirm you are using the 1.0.2 package, then restart MCP and start a new conversation. |
 | Member paused or interrupted | Check `prompt_usage`, `usage`, and `budget.exhausted` via `team_external_status`; adding turns cannot clear token, cost, verification, or review blocks; add `continue_tokens` / `continue_cost_usd` only with authorization. |
 | Automatic compaction failed | `compaction_failed` is not turn exhaustion; retry with `retry_compaction: true` + `continue_turns` as described above. |
 | Automatic wakeup unavailable | End your turn to wait for wakeup only when the consumer is healthy, the Lead is bound, and alerts/gaps are handled with only waiting left; otherwise call `team_external_wait` and do not poll. |

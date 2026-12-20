@@ -109,7 +109,7 @@ npm run build
 
 ## 看板与设置
 
-**打开方式**：从左侧栏 **Plugins → Agent Team** 进入独立全页；从右侧 **Aux Pane** 菜单打开同名面板（已启用的 `team-wake` Sidecar 也位于 Aux Pane）；或让 Lead 调用 `team_ui_open` 并传入项目绝对路径 `workspace_root` 与 `board_id`。
+**打开方式**：左侧栏 **Plugins → Agent Team** 的独立全页和右侧 **Aux Pane** 的 **Agent Team** 面板均由 MCP App 提供。Lead 也可调用 `team_ui_open`，传入项目绝对路径 `workspace_root` 与 `board_id`。启用后，`team-wake` Sidecar 仅以无头模式（`has_web_ui: false`）负责自动唤醒，不会在插件菜单中添加重复的 **Agent Team** 入口。
 
 手动打开只恢复已发现的看板，不会自动新建或记住默认看板。可通过顶栏切换项目/看板、点击「显示归档」或「重试」；尚未建板时，先在对话里指定项目与 `board_id`。独立全页不绑定当前对话，无法发快捷消息或请求转达，但未发送的草稿会保留并支持复制回对话。外部成员的实时操作仍受运行时权限约束。
 
@@ -145,7 +145,7 @@ npm run build
 - **项目级覆盖限制**：`.agent-team/models.json` 可新增别名或调整参数，但不能覆盖已有全局别名的 `baseUrl` / `apiKeyEnv` / `apiKey`；新别名只能引用已与目标 origin（协议、主机、端口）配对的环境变量。错误配置会被直接拒绝，不会静默回退。新增模型默认勾选全部工具，保存前请按需收紧；已有模型保留原配置。
 - **派发授权与最小权限**：派发前先用 `team_external_list_models` 核对别名与 origin，并取得用户对**具体项目、模型别名与端点**的明确许可。外部供应商会收到提示词、任务、消息和工具返回结果。请按最小权限配置 `allowed_tools`，只读/审阅成员设为 `read_only: true`，仅在可信项目中显式开放 `run_command`。工作区工具只约束路径，**不是操作系统沙箱**；Hooks 仅做辅助审计，不能替代宿主权限控制。
 - **预算控制**：可配置 `max_turns`、`max_total_tokens`、`max_cost_usd`（费用上限需配置模型单价）。用 `team_external_status` 查看 `prompt_usage`（本次）、`usage`（累计）与 `budget.exhausted`。加轮使用 `continue_turns`；追加 `continue_tokens` / `continue_cost_usd` 须经明确授权。加轮无法解除 Token、费用、验证或审阅阻塞；未报告费用不等于免费。
-- **本机数据位置**：任务板状态存于项目 `.agent-team/`，全局配置存于 `~/.gemini/config/agent-team/`；启用 `team-wake` Sidecar 后通过本机回环地址提供界面。不要手改或删除日志与状态文件；触发 `TEAM_STATE_CORRUPT` 时立即停止写入，并保留 `journal.jsonl` 与诊断信息。
+- **本机数据位置**：任务板状态存于项目 `.agent-team/`，全局配置存于 `~/.gemini/config/agent-team/`。不要手改或删除日志与状态文件；触发 `TEAM_STATE_CORRUPT` 时立即停止写入，并保留 `journal.jsonl` 与诊断信息。
 
 ## 进阶契约
 
@@ -181,7 +181,7 @@ npm run build
 | 现象 | 优先排查步骤 |
 | --- | --- |
 | 更新后工具或页面没变 | 重启 MCP 并新开对话。只有 4 个任务工具常驻：`team_task_create`、`team_task_get`、`team_task_list`、`team_task_update`，其余按需加载。 |
-| 右侧 Aux Pane 不显示 | 官方 CLI 1.5.32 会忽略旧的顶层 Sidecar `entrypoint`；1.0.0 已将入口声明改为 `sidecars/team-wake/sidecar.json` 的 `ui_config.views`。确认使用 1.0.2 包，重启 MCP 并新开对话。 |
+| 右侧 Aux Pane 不显示 | 此入口由 MCP App 提供，不由 `team-wake` Sidecar 提供。确认使用 1.0.2 包，重启 MCP 并新开对话。 |
 | 成员暂停或中断 | 用 `team_external_status` 检查 `prompt_usage`、`usage`、`budget.exhausted`；追加轮数不能解除 Token、费用、验证或审阅阻塞；经授权才追加 `continue_tokens` / `continue_cost_usd`。 |
 | 自动摘要失败 | `compaction_failed` 不等于轮数耗尽；按上文传 `retry_compaction: true` + `continue_turns` 重试。 |
 | 自动唤醒不可用 | 仅在消费者健康、Lead 已绑定、提醒/缺口已处理且只剩等待时才结束回合等唤醒；否则改用 `team_external_wait`，不要轮询。 |

@@ -87,7 +87,7 @@ interface Views {
   continuationExplanation(node: unknown, connected: boolean): string[];
   buildRuntimePolicyPreview(scope: string, draft: unknown): { heading: string; roles: Array<{ key: string; text: string }> };
   createTranscriptView(options: unknown): Reader & { setTab(tab: string): void };
-  createDiffView(options: unknown): Reader & { setPayload(payload: unknown): void };
+  createDiffView(payload: unknown, options?: unknown): Reader & { setPayload(payload: unknown): void };
   createDrawerView(ctx: unknown, actions: unknown): { renderDrawer(): void; refreshDrawerLocale(): void };
   createMemberView(ctx: unknown, actions: unknown): { renderMemberView(): void; refreshMemberLocale(): void };
   createManualWorktreeControls(ctx: unknown, task: unknown): ElementStub;
@@ -248,6 +248,8 @@ describe("Phase 2 UI localization", () => {
     const input = actions.querySelector("textarea")!;
     input.value = "unsent draft";
     const zhActions = actions.textContent;
+    const meta = control("viewMember").querySelector(".member-head-meta")!;
+    expect(meta.querySelector(".member-turns")!.textContent).toContain("当前窗口");
     ui.setLocale("en");
     member.refreshMemberLocale();
     expect(actions.querySelector("textarea")).toBe(input);
@@ -255,6 +257,8 @@ describe("Phase 2 UI localization", () => {
     expect(actions.textContent).toContain("Follow up after turn");
     expect(actions.textContent).toContain("Steer now");
     expect(actions.textContent).toContain("Send");
+    expect(control("viewMember").querySelector(".member-head-meta")).toBe(meta);
+    expect(meta.querySelector(".member-turns")!.textContent).toContain("Window");
     expect(actions.textContent).not.toBe(zhActions);
     ui.setLocale("zh-CN");
     member.refreshMemberLocale();
@@ -263,7 +267,7 @@ describe("Phase 2 UI localization", () => {
 
   it("refreshes the mounted Diff without changing its case-sensitive patch contents", () => {
     const ui = setup();
-    const diff = ui.createDiffView({ compact: true });
+    const diff = ui.createDiffView({}, { compact: true });
     diff.setPayload({ patch: "diff --git a/Case.ts b/Case.ts\n--- a/Case.ts\n+++ b/Case.ts\n@@ -1 +1 @@\n-old\n+new\n", files_omitted: true });
     const heading = diff.element.querySelector(".diff-overview-title")!;
     const zh = heading.textContent;
@@ -275,6 +279,22 @@ describe("Phase 2 UI localization", () => {
     ui.setLocale("zh-CN");
     diff.refreshLocale();
     expect(heading.textContent).toBe(zh);
+    diff.destroy();
+  });
+
+  it("refreshes the directory disclosure and filter without losing the search value", () => {
+    const ui = setup();
+    const diff = ui.createDiffView({ files: Array.from({ length: 8 }, (_, i) => ({ path: `src/Case${i}.ts` })) }, { hideTitle: true });
+    const summary = diff.element.querySelector(".diff-file-nav-summary")!;
+    const filter = diff.element.querySelector(".diff-file-nav-filter")!;
+    filter.value = "Case";
+    expect(summary.textContent).toBe("变更文件目录 (8)");
+    expect(filter.getAttribute("aria-label")).toBe("按路径筛选文件");
+    ui.setLocale("en");
+    diff.refreshLocale();
+    expect(summary.textContent).toBe("Changed files (8)");
+    expect(filter.getAttribute("aria-label")).toBe("Filter files by path");
+    expect(filter.value).toBe("Case");
     diff.destroy();
   });
 

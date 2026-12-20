@@ -37,6 +37,7 @@ import { formatDateTime, formatNumber, getLocale, t, type I18nKey } from "./i18n
  */
 
 import { createMarkdownElement, renderMarkdown } from "./markdown.js";
+import { copyText } from "./view-utils.js";
 
 export interface TranscriptLoadRequest {
   /** `tail` reads the newest window, `before` walks back from `beforeIndex`, `after` advances past `afterIndex`. */
@@ -297,36 +298,6 @@ function icon(pathData: string): SVGSVGElement {
 
 const ICON_CHEVRON = "M4 6l4 4 4-4";
 const ICON_COPY = "M6 3h6.5A1.5 1.5 0 0 1 14 4.5V11M10 5H3.5A1.5 1.5 0 0 0 2 6.5V13";
-
-// ── Clipboard: async API first, a hidden textarea only when it is unavailable.
-
-async function copyText(text: string): Promise<boolean> {
-  const clipboard = typeof navigator === "undefined" ? undefined : navigator.clipboard;
-  if (clipboard && typeof clipboard.writeText === "function") {
-    try {
-      await clipboard.writeText(text);
-      return true;
-    } catch {
-      // Permission, insecure origin or a sandboxed frame: fall through.
-    }
-  }
-  const area = el("textarea", "tr-visually-hidden");
-  area.value = text;
-  area.setAttribute("readonly", "");
-  area.setAttribute("tabindex", "-1");
-  const host = document.body;
-  if (!host) return false;
-  host.append(area);
-  area.select();
-  let copied = false;
-  try {
-    copied = typeof document.execCommand === "function" && document.execCommand("copy");
-  } catch {
-    copied = false;
-  }
-  area.remove();
-  return copied;
-}
 
 function truncatedNote(text: string): HTMLElement {
   const note = el("div", "tr-truncated");

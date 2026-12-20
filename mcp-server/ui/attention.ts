@@ -218,14 +218,14 @@ const KNOWN_TASK_STATUSES: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * True only when the snapshot proves a historical external error node has no real
+ * True only when the snapshot proves a historical external error or blocked node has no real
  * action left and no unfinished linked task, so its node-level P2 would only
  * repeat a dead "立即介入" call to action. Any missing or unverifiable evidence
  * (runtime disconnected, missing capability, truncated task list, unknown
  * association) conservatively keeps the node-level P2.
  */
 function isInactiveHistoricalErrorNode(node: UiNode, snapshot: UiSnapshot): boolean {
-  if (node.kind !== "external" || node.state !== "error") return false;
+  if (node.kind !== "external" || (node.state !== "error" && node.state !== "blocked")) return false;
   // Capability flags are only authoritative when the runtime channel explicitly reported connected.
   if (snapshot.runtime_connected !== true) return false;
   // Missing can_message is unknown, not proof that the member cannot be messaged.
@@ -284,6 +284,10 @@ function isInactiveHistoricalErrorNode(node: UiNode, snapshot: UiSnapshot): bool
   return true;
 }
 
+export function attentionScopePrefix(workspaceRoot: string, boardId: string): string {
+  return JSON.stringify([workspaceRoot, boardId]) + "|";
+}
+
 /**
  * Aggregate prioritized Human-on-the-Loop interrupt items from the current snapshot.
  * Ordering: P0 (permission/high-risk) > P1 (draft plan) > P2 (blocked/interrupted/error).
@@ -292,7 +296,7 @@ export function collectAttentionItems(snapshot: UiSnapshot | null, scope?: Atten
   if (!snapshot) return [];
   // Scope every signature by project + board so dismissing an alert in one project
   // can never hide the same node/task ID in another project or board.
-  const prefix = JSON.stringify([scope?.workspaceRoot ?? "", scope?.boardId || snapshot.board_id || ""]) + "|";
+  const prefix = attentionScopePrefix(scope?.workspaceRoot ?? "", scope?.boardId || snapshot.board_id || "");
   const items: AttentionItem[] = [];
   const seenNodes = new Set<string>();
   const seenTasks = new Set<string>();
@@ -304,7 +308,7 @@ export function collectAttentionItems(snapshot: UiSnapshot | null, scope?: Atten
       const detail = withConfirmHint(displayBlockReason(node) || t("attention.confirm.memberReason"));
       items.push({
         id: `p0:node:${node.id}`,
-        signature: `${prefix}p0:node:${node.id}:${node.updated_at ?? ""}:${node.block_reason ?? ""}`,
+        signature: `${prefix}p0:node:${node.id}:${node.block_reason ?? ""}`,
         priority: 0,
         priorityLabel: "P0",
         tone: "rose",
@@ -389,14 +393,14 @@ export function collectAttentionItems(snapshot: UiSnapshot | null, scope?: Atten
   for (const node of snapshot.nodes) {
     if (seenNodes.has(node.id)) continue;
     if (node.state !== "blocked" && node.state !== "error") continue;
-    // P-3: a historical external error node with no action and no unfinished linked task
+    // A historical external error or block with no action and no unfinished linked task
     // keeps its record/logs but no longer raises a dead "立即介入" P2.
     if (isInactiveHistoricalErrorNode(node, snapshot)) continue;
     seenNodes.add(node.id);
     const detail = extractNodeErrorSummary(node);
     items.push({
       id: `p2:node:${node.id}`,
-      signature: `${prefix}p2:node:${node.id}:${node.state}:${node.updated_at ?? ""}:${JSON.stringify([nodeErrorDetail(node), node.can_continue])}`,
+      signature: `${prefix}p2:node:${node.id}:${node.state}:${JSON.stringify([nodeErrorDetail(node), node.can_continue])}`,
       priority: 2,
       priorityLabel: "P2",
       tone: "amber",

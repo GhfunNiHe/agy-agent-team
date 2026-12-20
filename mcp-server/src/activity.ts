@@ -345,7 +345,7 @@ export async function readBoardActivity(
  */
 export async function updateBoardActivity(
   scope: ActivityScope,
-  mutator: (document: ActivityDocument) => void,
+  mutator: (document: ActivityDocument) => void | Promise<void>,
   options: ActivityWriteOptions = {},
 ): Promise<void> {
   if (!isRecord(scope)) throw invalidArgument("the activity scope is invalid");
@@ -355,24 +355,44 @@ export async function updateBoardActivity(
       (await readActivityFile(resolved.activityPath, resolved.boardId, options.redact)) ??
       emptyDocument(resolved.boardId);
     const priorUpdatedAt = previous.updated_at;
-    mutator(previous);
+    await mutator(previous);
     if (previous.updated_at === priorUpdatedAt) {
       previous.updated_at = nowIso();
     }
     previous.board_id = resolved.boardId;
-    const next = fitDocument(
-      finalizeDocument(previous, options.redact),
-      resolved.activityPath,
-    );
-    await atomicWriteFile(resolved.activityPath, JSON.stringify(next) + "\n");
+    await writeActivityDocument(resolved.activityPath, previous, options.redact);
+  });
+}
+
+async function writeActivityDocument(activityPath: string, document: ActivityDocument, redact?: (text: string) => string): Promise<void> {
+  const next = fitDocument(finalizeDocument(document, redact), activityPath);
+  await atomicWriteFile(activityPath, JSON.stringify(next) + "\n");
+}
+
+/** Clears routing on an existing source board without creating missing state. */
+async function clearMovedLeadConversation(stateDir: string, boardId: string, conversationId: string): Promise<void> {
+  const boardDir = path.join(stateDir, boardId);
+  if (!(await verifyStateDirectory(stateDir, boardDir, false))) return;
+  const activityPath = path.join(boardDir, ACTIVITY_FILE_NAME);
+  const stats = await nodeFsp.lstat(activityPath).catch(() => null);
+  if (stats === null || !stats.isFile() || stats.isSymbolicLink() || stats.nlink > 1) return;
+  // Check the Lead field under the lock: a hook that validated just before the
+  // binding index changed may still be about to publish it.
+  await withLock(activityPath, async () => {
+    const document = await readActivityFile(activityPath, boardId);
+    if (document?.lead_conversation_id !== conversationId) return;
+    delete document.lead_conversation_id;
+    document.updated_at = nowIso();
+    await writeActivityDocument(activityPath, document);
   });
 }
 
 /**
- * Trusted registration entry used by team_native_bind (Lead only). A conversation
- * keeps one identity: it cannot be silently rebound to another native member or
- * board. Rebinding the same member identity to a new conversation replaces the
- * stale binding, which is what an Antigravity restart produces.
+ * Trusted registration entry used by team_native_bind (Lead only). A Lead may
+ * move between boards with the same conversation and member id. Otherwise a
+ * bound conversation keeps its board, member id and role.
+ * Rebinding a member to a new conversation replaces the stale binding, as when
+ * Antigravity restarts.
  */
 export async function bindNativeMember(board: TaskBoard, input: BindNativeMemberInput): Promise<void> {
   if (!isRecord(board)) throw invalidArgument("the task board is invalid");
@@ -386,8 +406,9 @@ export async function bindNativeMember(board: TaskBoard, input: BindNativeMember
   const bindingPath = path.join(stateDir, NATIVE_BINDINGS_FILE_NAME);
   await ensureRegularFile(bindingPath);
   const at = nowIso();
-  const createdAt = await withLock(bindingPath, async () => {
+  await withLock(bindingPath, async () => {
     const previous = await readBindingIndex(bindingPath);
+    const previousBoardId = previous.bindings.find((binding) => binding.conversation_id === conversationId)?.board_id;
     const next = upsertNativeBinding(previous, {
       conversation_id: conversationId,
       member_id: memberId,
@@ -396,39 +417,43 @@ export async function bindNativeMember(board: TaskBoard, input: BindNativeMember
       created_at: at,
       updated_at: at,
     });
+    const createdAt = next.bindings.find((binding) => binding.conversation_id === conversationId)?.created_at ?? at;
+    // Leave the index and source activity intact if the destination rejects the binding.
+    await updateBoardActivity({ workspaceRoot, stateDir, boardId }, (document) => {
+      if (role === "lead") document.lead_conversation_id = conversationId;
+      else if (document.lead_conversation_id === conversationId) delete document.lead_conversation_id;
+      const existing = document.members.find((member) => member.member_id === memberId);
+      const kind: ActivityKind = role === "lead" ? "lead" : "native";
+      if (existing === undefined) {
+        document.members.push({
+          member_id: memberId,
+          label: memberId,
+          kind,
+          role,
+          state: "idle",
+          state_at: at,
+          created_at: createdAt,
+          updated_at: at,
+          logs: [{ at, state: "idle", label: "joined" }],
+        });
+        return;
+      }
+      if (existing.kind === "external") {
+        throw invalidArgument("an external member already owns the native member id", {
+          member_id: memberId,
+        });
+      }
+      existing.label = memberId;
+      existing.kind = kind;
+      existing.role = role;
+      existing.created_at ??= createdAt;
+      existing.updated_at = at;
+      existing.logs = boundLogs(existing.logs.concat([{ at, state: existing.state, label: "joined" }]));
+    });
     await atomicWriteFile(bindingPath, JSON.stringify(next) + "\n");
-    return next.bindings.find((binding) => binding.conversation_id === conversationId)?.created_at ?? at;
-  });
-  await updateBoardActivity({ workspaceRoot, stateDir, boardId }, (document) => {
-    if (role === "lead") document.lead_conversation_id = conversationId;
-    else if (document.lead_conversation_id === conversationId) delete document.lead_conversation_id;
-    const existing = document.members.find((member) => member.member_id === memberId);
-    const kind: ActivityKind = role === "lead" ? "lead" : "native";
-    if (existing === undefined) {
-      document.members.push({
-        member_id: memberId,
-        label: memberId,
-        kind,
-        role,
-        state: "idle",
-        state_at: at,
-        created_at: createdAt,
-        updated_at: at,
-        logs: [{ at, state: "idle", label: "joined" }],
-      });
-      return;
+    if (previousBoardId !== undefined && previousBoardId !== boardId) {
+      await clearMovedLeadConversation(stateDir, previousBoardId, conversationId);
     }
-    if (existing.kind === "external") {
-      throw invalidArgument("an external member already owns the native member id", {
-        member_id: memberId,
-      });
-    }
-    existing.label = memberId;
-    existing.kind = kind;
-    existing.role = role;
-    existing.created_at ??= createdAt;
-    existing.updated_at = at;
-    existing.logs = boundLogs(existing.logs.concat([{ at, state: existing.state, label: "joined" }]));
   });
 }
 
@@ -465,6 +490,7 @@ export async function resolveHookWorkspaceRoot(
 export async function resolveHookWorkspace(
   input: { cwd?: unknown; workspacePaths?: unknown },
   env: NodeJS.ProcessEnv = process.env,
+  { requireExistingStateDir = false }: { requireExistingStateDir?: boolean } = {},
 ): Promise<HookWorkspace | null> {
   try {
     const workspaceRoot = await resolveHookWorkspaceRoot(input);
@@ -475,7 +501,7 @@ export async function resolveHookWorkspace(
         : DEFAULT_STATE_DIR;
     const stateDir = resolveStateDirSafe(workspaceRoot, rawStateDir);
     if (stateDir === null) return null;
-    if (!(await verifyStateDirectory(workspaceRoot, stateDir))) return null;
+    if (!(await verifyStateDirectory(workspaceRoot, stateDir, !requireExistingStateDir))) return null;
     return { workspaceRoot, stateDir };
   } catch {
     return null;
@@ -527,11 +553,15 @@ export async function recordNativeActivity(
         : null;
     await updateBoardActivity(
       { workspaceRoot: String(workspaceRoot), stateDir: String(stateDir), boardId: binding.board_id },
-      (document) => {
-        // Only a conversation already bound as Lead may provide this routing metadata.
-        // An in-flight hook from an older Lead cannot replace a newer binding.
-        if (binding.role === "lead" && document.lead_conversation_id === undefined) {
-          document.lead_conversation_id = binding.conversation_id;
+      async (document) => {
+        if (binding.role === "lead") {
+          // Recheck while holding the activity lock, without taking the binding
+          // lock: a move holds that lock while clearing the source document.
+          const current = await findNativeBinding(workspaceRoot, stateDir, conversationId);
+          if (current?.role !== "lead" || current.board_id !== binding.board_id || current.member_id !== binding.member_id) {
+            throw invalidArgument("the Lead conversation binding changed while recording activity");
+          }
+          document.lead_conversation_id ??= binding.conversation_id;
         }
         const existing = document.members.find((member) => member.member_id === binding.member_id);
         if (existing === undefined) {
@@ -1093,7 +1123,9 @@ function upsertNativeBinding(index: NativeBindingIndex, next: NativeMemberBindin
   const byConversation = bindings.findIndex((binding) => binding.conversation_id === next.conversation_id);
   if (byConversation >= 0) {
     const existing = bindings[byConversation] as NativeMemberBinding;
-    if (existing.member_id !== next.member_id || existing.board_id !== next.board_id) {
+    const movesBoard = existing.board_id !== next.board_id;
+    const isSameLead = existing.role === "lead" && next.role === "lead" && existing.member_id === next.member_id;
+    if (existing.member_id !== next.member_id || existing.role !== next.role || (movesBoard && !isSameLead)) {
       throw invalidArgument("the conversation is already bound to another native member", {
         reason: "conversation-already-bound",
         member_id: existing.member_id,
@@ -1102,10 +1134,15 @@ function upsertNativeBinding(index: NativeBindingIndex, next: NativeMemberBindin
     }
     bindings[byConversation] = {
       ...existing,
+      board_id: next.board_id,
       role: next.role,
       updated_at: next.updated_at,
     };
-    return { version: 1, bindings: sortBindings(bindings) };
+    const retained = movesBoard ? bindings.filter((binding) =>
+      binding.conversation_id === next.conversation_id ||
+      binding.board_id !== next.board_id || binding.member_id !== next.member_id,
+    ) : bindings;
+    return { version: 1, bindings: sortBindings(retained) };
   }
   const byMember = bindings.findIndex(
     (binding) => binding.board_id === next.board_id && binding.member_id === next.member_id,
@@ -1231,8 +1268,8 @@ function resolveStateDirSafe(root: string, value: string): string | null {
   }
 }
 
-/** Verifies that every existing component of the state directory is a real directory. */
-async function verifyStateDirectory(root: string, directory: string): Promise<boolean> {
+/** Verifies the directory chain, optionally requiring every component to exist. */
+async function verifyStateDirectory(root: string, directory: string, allowMissing = true): Promise<boolean> {
   const relative = path.relative(root, directory);
   if (relative.startsWith("..") || path.isAbsolute(relative)) return false;
   if (relative === "") return false;
@@ -1244,7 +1281,7 @@ async function verifyStateDirectory(root: string, directory: string): Promise<bo
     try {
       stats = await nodeFsp.lstat(current);
     } catch (error) {
-      return errorCodeOf(error) === "ENOENT";
+      return allowMissing && errorCodeOf(error) === "ENOENT";
     }
     if (stats.isSymbolicLink() || !stats.isDirectory()) return false;
     try {

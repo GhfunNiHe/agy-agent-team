@@ -235,7 +235,7 @@ beforeAll(async () => {
   const { outputFiles } = await build({
     stdin: {
       resolveDir: resolve(import.meta.dirname, "../ui"),
-      contents: ["snapshot-reader", "runtime-policy-view", "settings-view", "member-view", "avatar-settings", "appearance-view", "draft-stash", "surface-style-sync", "chrome-view"]
+      contents: ["snapshot-reader", "runtime-policy-view", "settings-view", "member-view", "avatar-settings", "appearance-view", "draft-stash", "surface-style-sync", "chrome-view", "board-view", "attention", "view-context"]
         .map(name => `export * from "./${name}.ts";`).join("\n"),
     },
     platform: "browser", target: "es2022", bundle: true, globalName: "SettingsViews", format: "iife", write: false,
@@ -603,6 +603,7 @@ type SettingsViews = {
   createChromeView: (ctx: unknown, actions: unknown) => {
     updateHeader(): void;
     setBoardMenu(open: boolean): void;
+    renderBoardMenu(): void;
     setWorkspaceMenu(open: boolean): void;
   };
   readSnapshot(data: unknown): { nodes: Array<Record<string, unknown>>; tasks: Array<Record<string, unknown>>; continue_turn_increment?: number };
@@ -886,7 +887,7 @@ describe("board installs stash and restore unsent drafts per board", () => {
       standaloneMember: null, availableModelAliases: [] as string[],
     };
     const context: Record<string, unknown> = {
-      ...views, elements: ctx.elements, setBoardMenu: vi.fn(), setWorkspaceMenu: vi.fn(),
+      ...views, elements: ctx.elements, renderBoardMenu: vi.fn(), setWorkspaceMenu: vi.fn(),
       state, draftStash: stash, boardDraftKey: views.boardDraftKey,
       hasUnsavedSettingsDraft: hasSettingsDraft, hasUnsentDraft: views.hasUnsentDraft,
       readRecord: (value: unknown) => value && typeof value === "object" ? value as Record<string, unknown> : null,
@@ -1166,10 +1167,10 @@ describe("avatar pack switch reports a committed global step and retries only th
     const tool = vi.fn(async (name: string) => name === "team_ui_bootstrap" ? { boards: [board] } : selection.promise);
     const hasSettingsDraft = vi.fn(() => false);
     const code = mainFunctionSource(["refreshBoardsForAutoFollow", "beginBoardBootstrap", "bootstrapReply", "updateBoardDirectory",
-      "selectBoard", "finishBoardSelection", "hasUnsavedDraft"])
+      "selectBoard", "finishBoardSelection", "hasUnsavedDraft", "discoveredWorkspaceChange", "protectsCurrentWorkspace", "syncWorkspaceOptions"])
       + "\nrefreshBoardsForAutoFollow;";
     const refresh = new Script(transformSync(code, { loader: "ts" }).code).runInNewContext({
-      ...views, elements: ctx.elements, setBoardMenu: vi.fn(), setWorkspaceMenu: vi.fn(),
+      ...views, elements: ctx.elements, renderBoardMenu: vi.fn(), setWorkspaceMenu: vi.fn(),
       state, workspaceGeneration: 0, navigationVersion: 0, directoryVersion: 0, callServerTool: tool, installBoardResult,
       bootstrapArgs: () => ({}), payloadOf: (value: unknown) => value, readBoards: (value: unknown) => value,
       pickAutoFollowCandidate: () => board, hasCurrentRunningMembers: () => false, isRunningNode: () => false,
@@ -1254,7 +1255,8 @@ describe("P1-08 a sent or cleared last draft never resurrects after a board roun
       runPoll, startLiveSync, ensureModelAliases: noop, stopLiveSync: vi.fn(),
       syncComposerDraft: member.syncComposerDraft, callServerTool, navigationVersion: 0, directoryVersion: 0, workspaceGeneration: 0, bootTimer: undefined,
       renderStatus: vi.fn(), updateHeader, updateSettingsPanels,
-      setBoardMenu: chrome?.setBoardMenu ?? noop, setWorkspaceMenu: chrome?.setWorkspaceMenu ?? noop, elements: ctx.elements,
+      setBoardMenu: chrome?.setBoardMenu ?? noop, renderBoardMenu: chrome?.renderBoardMenu ?? noop,
+      setWorkspaceMenu: chrome?.setWorkspaceMenu ?? noop, elements: ctx.elements,
       connectionShown: () => false, updateAvatarSettings: vi.fn(),
       autoFollowPollTick: 0, announce: vi.fn(), ensureAvatars: noop,
       findNode: ctx.findNode, findTask: ctx.findTask, renderMemberView: member.renderMemberView,
@@ -1271,6 +1273,7 @@ describe("P1-08 a sent or cleared last draft never resurrects after a board roun
       "handleToolResult", "cancelBootstrap", "recoverBoard", "bootstrapArgs", "finishBoardSelection",
       "beginBoardBootstrap", "bootstrapReply", "updateBoardDirectory",
       "applySnapshot", "selectBoard", "switchWorkspace", "refreshBoardsForAutoFollow", "pickAutoFollowCandidate", "hasCurrentRunningMembers",
+      "discoveredWorkspaceChange", "protectsCurrentWorkspace", "syncWorkspaceOptions",
     ]) + "\n({ installBoardResult, clearSessionState, hasUnsavedDraft, handleToolResult, recoverBoard, applySnapshot, selectBoard, switchWorkspace, refreshBoardsForAutoFollow });";
     const api = new Script(transformSync(code, { loader: "ts" }).code).runInNewContext(context) as {
       installBoardResult(result: unknown): boolean;
@@ -1322,7 +1325,7 @@ describe("P1-08 a sent or cleared last draft never resurrects after a board roun
       expect(callServerTool).toHaveBeenCalledTimes(before + 1);
       return request;
     };
-    return { state, api, stash, callServerTool, showBoard, showSnapshot, openCompact, boardResult, control, doc,
+    return { state, views, api, stash, callServerTool, showBoard, showSnapshot, openCompact, boardResult, control, doc,
       startLiveSync, runPoll, composer, typeInto, clickAction, startPending, hasSettingsDraft,
       updateHeader, updateSettingsPanels, showToast: ctx.showToast, setWindowTimeout };
   }
@@ -1490,6 +1493,156 @@ describe("P1-08 a sent or cleared last draft never resurrects after a board roun
       }
       expect(f.state).toMatchObject({ token: tokenA, boardId: a.board_id, workspaceRoot: a.workspace_root });
       expect(f.composer().value).toBe("keep current draft");
+    });
+  });
+
+  describe("workspace follow ownership", () => {
+    const a = { board_id: "board-a", workspace_root: "/project-a", task_count: 1 };
+    const b = { board_id: "board-b", workspace_root: "/project-b", task_count: 1 };
+    const scopes = [a, b].map(({ workspace_root }) => ({ workspace_root }));
+    const tokenA = "A".repeat(43), tokenB = "B".repeat(43);
+    const reply = (board: typeof a, viewToken: string, extra: Record<string, unknown> = {}) => ({
+      structuredContent: { ...board, boards: [board], ...extra }, _meta: { view_token: viewToken },
+    });
+    const idle = { ...ALICE, state: "idle" };
+
+    it.each(["running members", "explicit tool result", "manual board selection", "manual workspace switch"] as const)(
+      "keeps the session and board directory after a background project changes with %s", async ownership => {
+        const f = draftFixture({ useRealReaders: true });
+        if (ownership === "explicit tool result") {
+          f.callServerTool.mockResolvedValueOnce(reply(a, tokenA));
+          f.api.handleToolResult(reply(a, tokenA));
+          await flush();
+          expect(f.state.openedExplicitly).toBe(true);
+        } else if (ownership === "manual board selection") {
+          f.callServerTool.mockResolvedValueOnce(reply(a, tokenA));
+          await f.api.selectBoard(a, { manual: true });
+          expect(f.state.pinnedWorkspaceRoot).toBe(a.workspace_root);
+        } else if (ownership === "manual workspace switch") {
+          expect(f.api.installBoardResult(reply(b, tokenB))).toBe(true);
+          f.callServerTool.mockResolvedValueOnce(reply(a, tokenA));
+          await f.api.switchWorkspace(a.workspace_root);
+          expect(f.state.pinnedWorkspaceRoot).toBe(a.workspace_root);
+        } else {
+          expect(f.api.installBoardResult(reply(a, tokenA))).toBe(true);
+        }
+        const snapshot = f.views.readSnapshot({
+          board_id: a.board_id, nodes: [ownership === "running members" ? { ...ALICE, state: "coding" } : idle],
+          workspace_changed: true,
+        });
+        const { boards } = f.state;
+        f.state.autoFollowLatestBoard = true;
+        f.control("boardTrigger").click();
+        const openMenu = f.control("boardMenu");
+        f.callServerTool.mockClear();
+        f.api.applySnapshot(snapshot, true);
+        expect(f.callServerTool).not.toHaveBeenCalled(); // No immediate forced switch by the snapshot.
+        const generation = f.state.sessionGeneration;
+        f.callServerTool.mockResolvedValueOnce(reply(a, tokenA, {
+          workspace_changed: true, active_workspace_root: b.workspace_root, boards: [], workspaces: scopes,
+        }));
+        await f.api.refreshBoardsForAutoFollow();
+        expect(f.state).toMatchObject({ boardId: a.board_id, workspaceRoot: a.workspace_root, sessionGeneration: generation });
+        expect(f.state.token).toBe(tokenA);
+        expect(f.state.snapshot).toBe(snapshot);
+        expect(f.state.boards).toBe(boards);
+        expect(f.state.workspaces).toEqual(scopes.map(scope => expect.objectContaining(scope)));
+        expect(f.control("boardSwitcher").dataset.open).toBe("true");
+        expect(openMenu.text).toContain(a.board_id);
+        expect(f.callServerTool.mock.calls.map(([tool]) => tool)).toEqual(["team_ui_bootstrap"]);
+
+        // A user selection still wins, and pins the new workspace instead.
+        f.callServerTool.mockResolvedValueOnce(reply(b, tokenB));
+        await f.api.switchWorkspace(b.workspace_root);
+        expect(f.callServerTool).toHaveBeenLastCalledWith("team_ui_bootstrap", { view_token: tokenA, switch_workspace_root: b.workspace_root });
+        expect(f.state).toMatchObject({ boardId: b.board_id, workspaceRoot: b.workspace_root, pinnedWorkspaceRoot: b.workspace_root });
+      },
+    );
+
+    it.each([
+      { directory: "empty", incomingBoards: [] },
+      { directory: "non-empty", incomingBoards: [b] },
+    ])("ignores an $directory foreign board directory during an idle bound refresh", async ({ incomingBoards }) => {
+      const f = draftFixture({ useRealReaders: true });
+      expect(f.api.installBoardResult(reply(a, tokenA))).toBe(true);
+      const snapshot = f.views.readSnapshot({ board_id: a.board_id, nodes: [idle] });
+      f.api.applySnapshot(snapshot, true);
+      f.typeInto("keep the unsent draft on A");
+      const input = f.composer();
+      const { boards, drafts, sessionGeneration } = f.state;
+      expect(f.api.hasUnsavedDraft()).toBe(true);
+      expect(f.state.openedExplicitly).toBeFalsy();
+      expect(f.state.pinnedWorkspaceRoot).toBeFalsy();
+      f.updateHeader.mockClear();
+      f.callServerTool.mockResolvedValueOnce(reply(a, tokenA, {
+        workspace_changed: true, active_workspace_root: b.workspace_root, boards: incomingBoards, workspaces: scopes,
+      }));
+
+      await f.api.recoverBoard(tokenA);
+
+      expect(f.callServerTool).toHaveBeenLastCalledWith("team_ui_bootstrap", { view_token: tokenA });
+      expect(f.state.boards).toBe(boards);
+      expect(f.state.workspaces).toEqual(scopes.map(scope => expect.objectContaining(scope)));
+      expect(f.updateHeader).toHaveBeenCalledTimes(1);
+      expect(f.state).toMatchObject({ boardId: a.board_id, workspaceRoot: a.workspace_root, sessionGeneration });
+      expect(f.state.token).toBe(tokenA);
+      expect(f.state.snapshot).toBe(snapshot);
+      expect(f.state.drafts).toBe(drafts);
+      expect(f.state.drafts[ALICE.id]).toBe("keep the unsent draft on A");
+      expect(f.composer()).toBe(input);
+      expect(input.value).toBe("keep the unsent draft on A");
+    });
+
+    it.each([true, false])("rechecks for running members during an automatic selection (cross-project: %s)", async workspaceChanged => {
+      const f = draftFixture({ useRealReaders: true });
+      const target = workspaceChanged ? b : { ...b, workspace_root: a.workspace_root };
+      expect(f.api.installBoardResult(reply(a, tokenA))).toBe(true);
+      f.api.applySnapshot(f.views.readSnapshot({ board_id: a.board_id, nodes: [idle] }), true);
+      f.state.autoFollowLatestBoard = true;
+      const { boards, sessionGeneration } = f.state;
+      const stow = vi.spyOn(f.stash, "stow"); // clearSessionState starts by stowing the current drafts.
+      const selection = deferred();
+      f.callServerTool.mockResolvedValueOnce(reply(a, tokenA, {
+        workspace_changed: workspaceChanged, active_workspace_root: target.workspace_root,
+        boards: workspaceChanged ? [target] : [a, target], workspaces: scopes,
+        recommended_board_id: target.board_id, recommended_workspace_root: target.workspace_root,
+      })).mockReturnValueOnce(selection.promise);
+
+      const following = f.api.refreshBoardsForAutoFollow();
+      await flush();
+      expect(f.callServerTool).toHaveBeenLastCalledWith("team_ui_select_board", {
+        workspace_root: target.workspace_root, board_id: target.board_id, view_token: tokenA,
+      });
+      if (workspaceChanged) expect.soft(f.state.boards).toBe(boards);
+      expect(f.state.workspaces).toEqual(scopes.map(scope => expect.objectContaining(scope)));
+      const inFlightBoards = f.state.boards;
+
+      const running = f.views.readSnapshot({ board_id: a.board_id, nodes: [{ ...ALICE, state: "coding" }] });
+      f.api.applySnapshot(running, false);
+      selection.resolve(reply(target, tokenB));
+      await following;
+
+      expect(stow).not.toHaveBeenCalled();
+      expect(f.state).toMatchObject({
+        boardId: a.board_id, workspaceRoot: a.workspace_root, sessionGeneration, selectingBoardVersion: undefined,
+      });
+      expect(f.state.token).toBe(tokenA);
+      expect(f.state.snapshot).toBe(running);
+      expect(f.state.boards).toBe(inFlightBoards);
+      if (workspaceChanged) expect(f.state.boards).toBe(boards);
+    });
+
+    it("still follows a background workspace change in an idle default-opened panel", async () => {
+      const f = draftFixture({ useRealReaders: true });
+      expect(f.api.installBoardResult(reply(a, tokenA))).toBe(true);
+      f.api.applySnapshot(f.views.readSnapshot({ board_id: a.board_id, nodes: [idle] }), true);
+      f.callServerTool.mockResolvedValueOnce(reply(a, tokenA, {
+        workspace_changed: true, active_workspace_root: b.workspace_root, boards: [], workspaces: scopes,
+      }));
+      await f.api.refreshBoardsForAutoFollow();
+      expect(f.state.token).toBeNull();
+      expect(f.state.workspaceRoot).toBe(b.workspace_root);
+      expect(f.state.boards).toEqual([]);
     });
   });
 
@@ -3422,12 +3575,13 @@ describe("OBS-03a settings reentry and shared approval writes", () => {
       "handleToolResult", "cancelBootstrap", "recoverBoard", "bootstrapArgs", "installBoardResult", "confirmWorkspaceRoot", "clearSessionState",
       "requestBoardSelection", "selectBoard", "finishBoardSelection", "pickAutoFollowCandidate", "hasUnsavedDraft",
       "refreshBoardsForAutoFollow", "hasCurrentRunningMembers", "beginBoardBootstrap", "bootstrapReply", "updateBoardDirectory",
+      "discoveredWorkspaceChange", "protectsCurrentWorkspace", "syncWorkspaceOptions",
     ]) + "\n({ installBoardResult, clearSessionState, handleToolResult, requestBoardSelection, refreshBoardsForAutoFollow });";
     const coordinator = new Script(transformSync(source, { loader: "ts" }).code).runInNewContext({
       ...f.views, ...f.view, state: f.state, freshApproval, draftStash: new f.views.DraftStash(),
       elements: f.ctx.elements, callServerTool: f.callServerTool, showToast: f.ctx.showToast,
       navigationVersion: 0, directoryVersion: 0, workspaceGeneration: 0, bootTimer: undefined,
-      setBoardMenu() {}, setWorkspaceMenu() {}, showNeedsSelection() {},
+      setBoardMenu() {}, renderBoardMenu() {}, setWorkspaceMenu() {}, showNeedsSelection() {},
       runPoll: noop, ensureModelAliases: noop, startLiveSync() {}, stopLiveSync() {}, calibrateSurfaceStyle: noop, calibrateLocale: noop, saveLocalePreference: noop, t,
       syncComposerDraft() {},
       resetSharedTransition() {}, renderStatus() {}, updateHeader() {}, closeMember() {}, setActivityOpen() {},

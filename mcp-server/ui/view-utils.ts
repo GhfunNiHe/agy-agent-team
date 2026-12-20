@@ -7,6 +7,37 @@ export function el<K extends keyof HTMLElementTagNameMap>(tag: K, className?: st
   return node;
 }
 
+export async function copyText(text: string): Promise<boolean> {
+  try {
+    const clipboard = globalThis.navigator?.clipboard;
+    if (typeof clipboard?.writeText === "function") {
+      await clipboard.writeText(text);
+      return true;
+    }
+  } catch { /* a denied or sandboxed clipboard can still support legacy copy */ }
+
+  if (typeof document === "undefined" || !document.body) return false;
+  const area = el("textarea", "tr-visually-hidden");
+  area.value = text;
+  area.readOnly = true;
+  area.tabIndex = -1;
+  area.setAttribute("style", "position: fixed; top: -9999px; left: -9999px; opacity: 0; pointer-events: none");
+  const previous = document.activeElement;
+  try {
+    document.body.append(area);
+    area.focus({ preventScroll: true });
+    area.select();
+    return typeof document.execCommand === "function" && document.execCommand("copy");
+  } catch {
+    return false;
+  } finally {
+    area.remove();
+    if (previous instanceof HTMLElement && previous.isConnected) {
+      try { previous.focus({ preventScroll: true }); } catch { /* no longer focusable */ }
+    }
+  }
+}
+
 export function must<T extends Element = HTMLElement>(scope: ParentNode, selector: string): T {
   const found = scope.querySelector<T>(selector);
   if (!found) throw new Error("missing element " + selector);

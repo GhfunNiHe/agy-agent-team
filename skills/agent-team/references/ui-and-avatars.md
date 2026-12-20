@@ -1,8 +1,8 @@
-# Agent Team UI, Aux Pane Sidecar, and Pixel Avatar Reference
+# Agent Team UI, Aux Pane, and Pixel Avatar Reference
 
-Read this reference when troubleshooting or customizing the `ui://task-board` MCP App, the `team-wake` Aux Pane Web UI Sidecar, or v2 avatar packs.
+Read this reference when troubleshooting or customizing the `ui://task-board` MCP App or v2 avatar packs.
 
-## MCP App task board (`ui://task-board`) & Aux Pane Sidecar
+## MCP App task board (`ui://task-board`) & Aux Pane
 
 Resource `ui://task-board`, name `Agent Team`, MIME
 `text/html;profile=mcp-app`, served through MCP `resources/read` from
@@ -30,16 +30,10 @@ Lead contact or fallback to context updates. The relay draft stays editable
 and can be copied into a conversation manually. Live external member actions
 continue to use their existing runtime permissions.
 
-When the `agent-team/team-wake` Sidecar is enabled (`has_web_ui: true`;
-`ui_config.views[0]` declares `path: "/"`,
-`entrypoint: "SIDECAR_UI_ENTRYPOINT_AUX_PANE"` and `title: "Agent Team"`,
-with `ui_config.display_name: "Agent Team"`), the same UI runs persistently in
-the right Aux Pane over loopback HTTP + SSE
-(`127.0.0.1:$ANTIGRAVITY_SIDECAR_WEB_PORT`),
-auto-follows workspace/theme/conversation changes, and exposes read-only
-wide-screen member views (`/member/<boardId>/<memberId>`). Live runtime
-actions (`team_ui_member_action`, `team_ui_task_reassign_retry`,
-`team_ui_member_switch_model`) remain bound to the MCP process view or Lead.
+The MCP App provides both UI entrypoints. When enabled, the
+`agent-team/team-wake` Sidecar runs headlessly (`has_web_ui: false`) for
+automatic wakeups. Its manifest does not declare `ui_config`, so it adds no
+duplicate **Agent Team** menu entry.
 For the experimental install name `rein1t--agent-team`, the corresponding
 unique Sidecar key is `rein1t--agent-team/team-wake`; use it only when actually
 installed under that name and do not configure both keys. Marketplace URL
@@ -52,8 +46,9 @@ the app follows `nextCursor` to merge subsequent bounded pages. In MCP App
 mode, the view polls `team_ui_get_snapshot` every 800ms while visible, pauses
 on `document.hidden`, cancels stale responses, and backs off on failure.
 The hosted app uses MCP `tools/call`, not a CDN. It renders untrusted text as
-`textContent`. When storage is available it remembers display preferences,
-not board data or view tokens. Board selection is scoped to the listed roots.
+`textContent`. When storage is available it remembers display preferences and
+up to 200 dismissed attention signatures (scoped by workspace path, board ID,
+and alert reason), not board snapshots or view tokens. Board selection is scoped to the listed roots.
 Avatar art comes from
 `team_ui_get_avatars` on mounting, board selection or saving avatar settings;
 snapshots omit it. Message an external member only when the snapshot says

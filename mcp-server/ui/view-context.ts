@@ -15,6 +15,8 @@ export const SURFACE_STYLE_KEY = "agent-team.ui-theme-style";
 export const TOP_SIZE_KEY = "agent-team.top-size";
 export const VIEW_MODE_KEY = "agent-team.view-mode";
 export const CREW_COMPACT_KEY = "agent-team.crew-compact";
+export const DISMISSED_ATTENTION_KEY = "agent-team.dismissed-attention";
+const MAX_DISMISSED_ATTENTION = 200;
 
 export const MIN_TOP_SIZE = 24;
 export const MAX_TOP_SIZE = 68;
@@ -33,6 +35,23 @@ function readStored(key: string): string | null {
 
 export function store(key: string, value: string): void {
   try { localStorage.setItem(key, value); } catch { /* Optional preference. */ }
+}
+
+export function loadDismissedAttentionKeys(): Set<string> {
+  try {
+    const items: unknown = JSON.parse(readStored(DISMISSED_ATTENTION_KEY) ?? "[]");
+    return new Set(Array.isArray(items) ? items.filter((key): key is string => typeof key === "string") : []);
+  } catch {
+    return new Set();
+  }
+}
+
+export function persistDismissedAttentionKeys(change: { added?: Iterable<string>; removed?: Iterable<string> }): void {
+  // Merge only this panel's changes: another mounted panel may have updated a different board.
+  const keys = loadDismissedAttentionKeys();
+  if (change.removed) for (const key of change.removed) keys.delete(key);
+  if (change.added) for (const key of change.added) keys.add(key);
+  store(DISMISSED_ATTENTION_KEY, JSON.stringify([...keys].slice(-MAX_DISMISSED_ATTENTION)));
 }
 
 function savedViewMode(): ViewMode {
@@ -80,6 +99,9 @@ export function createViewContext() {
     token: null as string | null,
     boardId: "",
     workspaceRoot: "",
+    // View-local ownership: a default panel may follow the host, a manually opened one may not.
+    openedExplicitly: false,
+    pinnedWorkspaceRoot: "",
     // Bumped whenever the mounted session or board is torn down so stale in-flight
     // confirmations, cached views and late replies cannot cross a board/session switch.
     sessionGeneration: 0,
@@ -91,7 +113,7 @@ export function createViewContext() {
     surfaceStyle: savedSurfaceStyle(),
     // Advanced manual Worktree merge controls stay hidden unless the user opts in locally.
     showManualWorktreeMerge: readManualWorktreePreference(),
-    dismissedAttentionKeys: new Set<string>(),
+    dismissedAttentionKeys: loadDismissedAttentionKeys(),
     settingsTab: "appearance" as SettingsTab,
     connectionScope: "global" as ConnectionScope,
     connectionTab: "model" as ConnectionTab,

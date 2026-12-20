@@ -66,6 +66,22 @@ export function createMemberView(ctx: ViewContext, actions: {
   const { setSurface, selectTask, runPoll } = actions;
   const toggle = readingToggle(state.readingExpanded, () => actions.setReadingExpanded(!state.readingExpanded));
   elements.memberBack.parentElement?.insertBefore(toggle, elements.memberBack);
+  const head = elements.viewMember.querySelector<HTMLElement>("#member-head")
+    ?? elements.memberMini.parentElement ?? elements.memberBack.parentElement ?? elements.viewMember;
+  const headMeta = elements.viewMember.querySelector<HTMLElement>("#member-head-meta") ?? el("div", "member-head-meta");
+  if (!headMeta.parentElement) {
+    headMeta.id = "member-head-meta";
+    headMeta.hidden = true;
+    head.append(headMeta);
+  }
+  const portraitToggle = el("button", "detail-portrait-toggle");
+  portraitToggle.type = "button";
+  portraitToggle.hidden = true;
+  portraitToggle.setAttribute("aria-controls", "member-mini");
+  setReaderCopy(portraitToggle, "aria-label", () => t("memberDetail.detailAvatarFor.setAttribute"));
+  (elements.memberMini.parentElement ?? head).append(portraitToggle);
+  portraitToggle.addEventListener("click", () => { if (memberAvatar) void toggleOriginal(memberAvatar); });
+
   const overview = el("div", "drawer-overview member-overview");
   const metrics = el("div", "member-metrics");
   const preview = readerSection(() => t("memberDetail.createMemberView.preview"));
@@ -76,6 +92,7 @@ export function createMemberView(ctx: ViewContext, actions: {
     actions.setReadingExpanded(true);
   }, "btn btn-ghost member-preview-open"), null, () => tCompact("memberDetail.createMemberView.full"));
   preview.append(content, full);
+  overview.append(metrics, preview);
   let previewPayload: unknown;
   let previewRequest: AbortController | null = null;
   let expanded = false;
@@ -101,38 +118,25 @@ export function createMemberView(ctx: ViewContext, actions: {
   interface DetailAvatarView {
     nodeId: string;
     token: string | null;
-    wrap: HTMLElement;
-    host: HTMLElement;
-    toggle: HTMLButtonElement;
     packId?: string;
     resolved?: ResolvedAvatar;
     originalSrc?: string;
     showingOriginal: boolean;
     request?: AbortController;
     signature: string;
-    miniSignature: string;
   }
 
   function resetDetailAvatar(): void {
     memberAvatar?.request?.abort();
     memberAvatar = null;
+    portraitToggle.hidden = true;
   }
 
   function detailAvatarFor(node: UiNode): DetailAvatarView {
     if (memberAvatar?.nodeId === node.id && memberAvatar.token === state.token) return memberAvatar;
     resetDetailAvatar();
-    const wrap = el("div", "detail-avatar detail-member-avatar");
-    const host = el("div", "avatar");
-    host.id = "detail-member-art";
-    const toggle = el("button", "detail-portrait-toggle");
-    toggle.type = "button";
-    toggle.setAttribute("aria-controls", host.id);
-    setReaderCopy(toggle, "aria-label", () => t("memberDetail.detailAvatarFor.setAttribute"));
-    const view: DetailAvatarView = { nodeId: node.id, token: state.token, wrap, host, toggle, showingOriginal: false, signature: "", miniSignature: "" };
-    toggle.addEventListener("click", () => { void toggleOriginal(view); });
-    wrap.append(host, toggle);
-    memberAvatar = view;
-    return view;
+    memberAvatar = { nodeId: node.id, token: state.token, showingOriginal: false, signature: "" };
+    return memberAvatar;
   }
 
   // The avatar plane can rehydrate the same resource into a fresh object. Only
@@ -168,32 +172,22 @@ export function createMemberView(ctx: ViewContext, actions: {
       view.originalSrc = undefined;
       view.showingOriginal = false;
       view.signature = "";
-      view.miniSignature = "";
     }
     // A rename changes copy, not the mounted sprite or its animation.
-    const miniSignature = JSON.stringify([getLocale(), node.state, node.accent, node.avatar_key]);
-    if (view.miniSignature !== miniSignature) {
-      view.miniSignature = miniSignature;
-      renderAvatar(elements.memberMini, { label: node.label, state: node.state, asset: resolved?.asset, accent: node.accent });
-    } else {
-      refreshAvatarLabel(elements.memberMini, node.label);
-    }
-    const signature = miniSignature + view.showingOriginal;
+    const signature = JSON.stringify([getLocale(), node.state, node.accent, node.avatar_key, view.showingOriginal]);
     if (signature !== view.signature) {
       view.signature = signature;
       let asset = resolved?.asset;
       if (view.showingOriginal && view.originalSrc && asset) asset = { ...asset, src: view.originalSrc };
-      renderAvatar(view.host, { label: node.label, state: node.state, asset, accent: node.accent, portrait: view.showingOriginal });
+      renderAvatar(elements.memberMini, { label: node.label, state: node.state, asset, accent: node.accent, portrait: view.showingOriginal });
     } else {
-      refreshAvatarLabel(view.host, node.label, view.showingOriginal);
+      refreshAvatarLabel(elements.memberMini, node.label, view.showingOriginal);
     }
-    view.toggle.hidden = !resolved?.asset.portraitSrc || !packId;
-    view.toggle.setAttribute("aria-disabled", String(Boolean(view.request)));
-    view.toggle.setAttribute("aria-pressed", String(view.showingOriginal));
-    view.toggle.setAttribute("aria-busy", String(Boolean(view.request)));
-    setReaderCopy(view.toggle, null, () => view.request ? t("common.loading") : view.showingOriginal ? t("memberDetail.updateDetailAvatar.setText") : t("memberDetail.updateDetailAvatar.setText2"));
-    // Moving an existing sprite into a new overview also resets CSS animations.
-    if (view.wrap.parentElement !== overview) overview.replaceChildren(view.wrap, metrics, preview);
+    portraitToggle.hidden = !resolved?.asset.portraitSrc || !packId;
+    portraitToggle.setAttribute("aria-disabled", String(Boolean(view.request)));
+    portraitToggle.setAttribute("aria-pressed", String(view.showingOriginal));
+    portraitToggle.setAttribute("aria-busy", String(Boolean(view.request)));
+    setReaderCopy(portraitToggle, null, () => view.request ? t("common.loading") : view.showingOriginal ? t("memberDetail.updateDetailAvatar.setText") : t("memberDetail.updateDetailAvatar.setText2"));
   }
 
   async function toggleOriginal(view: DetailAvatarView): Promise<void> {
@@ -706,7 +700,7 @@ export function createMemberView(ctx: ViewContext, actions: {
     disposeTranscript();
     renderedActionSignature = "";
     renderedActionNodeId = "";
-    overview.replaceChildren();
+    clearHeadMeta();
     metrics.replaceChildren();
     elements.memberActions.replaceChildren();
     elements.memberBody.replaceChildren();
@@ -732,6 +726,11 @@ export function createMemberView(ctx: ViewContext, actions: {
         }).catch(() => { /* Older or disconnected hosts may not report a worktree. */ });
     }
     overview.append(worktree.label);
+  }
+
+  function clearHeadMeta(): void {
+    headMeta.replaceChildren();
+    headMeta.hidden = true;
   }
 
   function updateMetrics(node: UiNode): void {
@@ -790,14 +789,19 @@ export function createMemberView(ctx: ViewContext, actions: {
       metrics.append(recovery);
     }
     const meta = el("div", "detail-meta");
-    meta.append(chip(KIND_LABEL[node.kind]));
-    const modelName = node.model_name ?? node.model_alias;
-    if (expanded && modelName) meta.append(chip(modelName));
+    meta.append(setReaderCopy(chip(""), null, () => KIND_LABEL[node.kind]));
+    const modelName = node.model_name;
+    if (expanded && modelName && node.model_alias && modelName !== node.model_alias && modelName !== node.label) meta.append(chip(modelName));
     if (node.protocol) meta.append(chip(node.protocol));
     if (node.read_only) meta.append(setReaderCopy(chip(""), null, () => t("memberDetail.updateMetrics.chip")));
-    if (displayBlockReason(node)) meta.append(setReaderCopy(chip(""), null, () => displayBlockReason(node)));
+    if (displayBlockReason(node)) {
+      const reason = () => displayBlockReason(node);
+      const badge = setReaderCopy(chip(""), null, reason);
+      meta.append(setReaderCopy(badge, "title", reason));
+    }
     if (expanded && node.updated_at) meta.append(setReaderCopy(chip(""), null, () => t("memberDetail.updateMetrics.chip2", { time: formatLogTime(node.updated_at ?? "") })));
-    metrics.append(meta);
+    headMeta.replaceChildren(meta);
+    headMeta.hidden = false;
     appendWorktree(metrics, node);
     if (node.kind === "external") {
       const turns = el("div", "member-turns");
@@ -812,7 +816,7 @@ export function createMemberView(ctx: ViewContext, actions: {
         turns.append(progress);
       }
       turns.append(setReaderCopy(chip(""), null, () => t("memberDetail.updateMetrics.chip4", { totalTurns: runtimeConnected ? node.turn_count ?? "—" : "—" })));
-      metrics.append(turns);
+      headMeta.append(turns);
       for (const text of continuationExplanation(node, runtimeConnected)) {
         const explanation = el("div", "settings-note");
         explanation.textContent = text;
@@ -922,6 +926,7 @@ export function createMemberView(ctx: ViewContext, actions: {
     toggle.hidden = state.standaloneMember !== null;
     const node = findNode(state.selectedNodeId);
     if (!node) {
+      clearHeadMeta();
       if (state.standaloneMember !== null) {
         closeMember();
         elements.memberMini.replaceChildren();
@@ -929,6 +934,7 @@ export function createMemberView(ctx: ViewContext, actions: {
         elements.memberStatus.hidden = true;
         elements.memberTabsGroup.hidden = true;
         elements.memberModel.title = "";
+        elements.memberModel.hidden = false;
         setText(elements.memberName, state.standaloneMember.memberId);
         setReaderCopy(elements.memberModel, null, () => t("memberDetail.renderMemberView.setText"));
         elements.memberOpen.hidden = true;
@@ -952,7 +958,9 @@ export function createMemberView(ctx: ViewContext, actions: {
     updateReadingToggle(toggle, state.readingExpanded);
     setText(elements.memberName, node.label);
     const modelText = node.model_alias ?? node.model_name ?? KIND_LABEL[node.kind];
+    setReaderCopy(elements.memberModel, null, null);
     setText(elements.memberModel, modelText);
+    elements.memberModel.hidden = modelText === node.label;
     elements.memberModel.title = modelText;
     elements.memberStatus.dataset.state = node.state;
     setText(elements.memberStatusLabel, STATE_LABEL[node.state]);

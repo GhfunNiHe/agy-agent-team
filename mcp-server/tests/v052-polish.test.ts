@@ -174,7 +174,7 @@ describe("v0.5.2 Hotfix — True SVG refraction, shell radius, button contrast, 
   });
 
   it("dismisses all attention items when collapsed and only the targeted item when expanded", () => {
-    // 明确可操作条件（P-3）：运行时已连接；m-1 仍可发信保留告警，m-2 虽不可发信但处于 blocked（非 error）仍保留告警。
+    // 两条告警均可操作：运行时已连接，两个成员均可发信。
     const snap = {
       board_id: "b-1",
       title: "Test",
@@ -183,7 +183,7 @@ describe("v0.5.2 Hotfix — True SVG refraction, shell radius, button contrast, 
       task_count: 0,
       nodes: [
         makeNode({ id: "m-1", label: "A", state: "error", block_reason: "err A", can_message: true }),
-        makeNode({ id: "m-2", label: "B", state: "blocked", block_reason: "blk B", can_message: false }),
+        makeNode({ id: "m-2", label: "B", state: "blocked", block_reason: "blk B", can_message: true }),
       ],
       tasks: [],
       edges: [],

@@ -155,7 +155,7 @@ export interface SidecarHostBridge {
   /** Subscribes to `workspace-change`, `theme-change` and `conversation-change`. */
   onHostEvent(handlers: SidecarHostEventHandlers): () => void;
   /** Opens `conversation://`/`file://` links through the host, or no-ops. */
-  openDeepLink(uri: string): void;
+  openDeepLink(uri: string): Promise<boolean> | boolean | void;
   /** Sends a prompt to the host when the host exposes an agent bridge. */
   sendHostPrompt(text: string): Promise<boolean>;
   /** Relative standalone member URL served by the Sidecar. */
@@ -1020,19 +1020,16 @@ export function createSidecarHttpTransport(options: SidecarHttpTransportOptions 
     };
   }
 
-  function openDeepLink(uri: string): void {
+  async function openDeepLink(uri: string): Promise<boolean> {
     const target = typeof uri === "string" ? uri.trim() : "";
-    if (target.length === 0 || target.length > MAX_URI_CHARS) return;
+    if (target.length === 0 || target.length > MAX_URI_CHARS) return false;
     try {
       const api = sidecarHostApi();
       const openUri = api?.openUri;
-      if (typeof openUri === "function") {
-        void Promise.resolve(openUri.call(api, target)).catch(() => undefined);
-        return;
-      }
-    } catch { /* fall through to the parent frame */ }
-    try { browserWindow()?.parent?.postMessage({ type: "open-uri", uri: target }, "*"); }
-    catch { /* a cross-origin parent refuses the call; deep links simply no-op */ }
+      return typeof openUri === "function" && (await openUri.call(api, target)) !== false;
+    } catch {
+      return false;
+    }
   }
 
   async function sendHostPrompt(text: string): Promise<boolean> {

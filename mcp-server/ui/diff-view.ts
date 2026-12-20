@@ -4,6 +4,7 @@ import { t } from "./i18n/index.js";
 /** Per-file unified diff reader. Network, cache and editor URLs belong to the host. */
 export interface DiffViewOptions {
   compact?: boolean;
+  hideTitle?: boolean;
   openFile?: (filePath: string) => void;
   onSelectFile?: (filePath: string) => void;
   loadFile?: (filePath: string) => Promise<unknown>;
@@ -240,8 +241,7 @@ function summarize(payload: Payload) {
     // seen in the index diff can appear again after the summary byte limit.
     const incomplete = payload.truncated === true && !directory
       && (patch ? splitPatch || path === incompletePath : badge !== "??");
-    files.set(path, { path, status: badge, patch, directory, incomplete, counts: (!incomplete ? patch : undefined)
-      ?? stats.paths.get(path) ?? (badge === "??" ? { additions: 0, deletions: 0 } : undefined) });
+    files.set(path, { path, status: badge, patch, directory, incomplete, counts: (!incomplete ? patch : undefined) ?? stats.paths.get(path) });
   };
   if (Array.isArray(payload.files)) for (const rawFile of payload.files) {
     const file = record(rawFile);
@@ -249,11 +249,15 @@ function summarize(payload: Payload) {
   }
   for (const section of sections) add(section.path, section.status);
   const knownStats = new Set(stats.names.map(aliases => aliases.find(path => files.has(path))));
-  const unknown = [...files.values()].filter(file => file.counts === undefined);
+  // A status-only untracked entry has no line counts of its own and does not
+  // contribute to Git's patch/stat totals.
+  const entries = [...files.values()];
+  const diffFiles = entries.filter(file => file.status !== "??" || file.patch || knownStats.has(file.path) || file.counts);
+  const unknown = diffFiles.filter(file => file.counts === undefined);
   const total = !knownStats.has(undefined) && unknown.every(file => knownStats.has(file.path)) ? stats.total : undefined;
   if (total && unknown.length === 1 && unknown[0]) {
     const counts = { ...total };
-    for (const file of files.values()) {
+    for (const file of diffFiles) {
       counts.additions -= file.counts?.additions ?? 0;
       counts.deletions -= file.counts?.deletions ?? 0;
     }
@@ -263,7 +267,7 @@ function summarize(payload: Payload) {
   // Older hosts omitted the file list. Show the first Git header as a
   // diagnostic without putting the original patch in the compact overview.
   const legacyHeader = !Array.isArray(payload.files) ? sections[0]?.header : undefined;
-  return { files: [...files.values()], total, legacyHeader, splitPatch };
+  return { files: entries, diffFiles, total, legacyHeader, splitPatch };
 }
 
 function element<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, value?: string): HTMLElementTagNameMap[K] {
@@ -296,7 +300,7 @@ function signed(value: number | undefined, sign: string, partial?: number): stri
   return value !== undefined ? sign + String(value) : partial !== undefined ? sign + String(partial) + "…" : sign + "?";
 }
 
-function fileMetadata(file: FileDiff): { status: HTMLElement; counts: HTMLElement; updateCounts: () => void } {
+function fileMetadata(file: FileDiff, exactCountsOnly = false): { status: HTMLElement; counts: HTMLElement; updateCounts: () => void } {
   const status = element("span", "diff-file-status", file.status);
   status.dataset.diffStatus = file.status;
   const labels = { M: "diff.fileMetadata.m", A: "diff.fileMetadata.a", D: "diff.fileMetadata.d", R: "diff.fileMetadata.r", "??": "diff.fileMetadata.message" } as const;
@@ -305,8 +309,9 @@ function fileMetadata(file: FileDiff): { status: HTMLElement; counts: HTMLElemen
   const minus = element("span", "diff-file-deletions");
   const counts = element("span", "diff-file-counts");
   const updateCounts = (): void => {
-    plus.textContent = signed(file.counts?.additions, "+", file.patch?.additions);
-    minus.textContent = signed(file.counts?.deletions, "−", file.patch?.deletions);
+    counts.hidden = exactCountsOnly && file.counts === undefined;
+    plus.textContent = counts.hidden ? "" : signed(file.counts?.additions, "+", file.patch?.additions);
+    minus.textContent = counts.hidden ? "" : signed(file.counts?.deletions, "−", file.patch?.deletions);
   };
   updateCounts();
   counts.append(plus, minus);
@@ -323,29 +328,37 @@ export function createDiffView(initialPayload: unknown, options: DiffViewOptions
   setReaderCopy(root, "aria-label", () => options.compact ? t("diff.createDiffView.setAttribute") : t("diff.createDiffView.setAttribute2"));
   const prefix = "diff-view-" + (++nextViewId) + "-file-";
   const overview = element("div", "diff-overview");
+  const bar = element("div", "diff-overview-bar");
   const stats = element("div", "diff-overview-stats");
-  const stat = (name: string, label: string): HTMLElement => {
+  const stat = (name: string, label: () => string): HTMLElement => {
     const result = element("strong", "diff-stat-value diff-stat-" + name);
     result.dataset.diffStat = name;
     result.dataset.diffStatValue = name;
     const item = element("span", "diff-stat-item");
-    item.append(element("span", "diff-stat-label", label), result);
+    item.append(setReaderCopy(element("span", "diff-stat-label"), null, label), result);
     stats.append(item);
     return result;
   };
-  const filesStat = stat("files", t("diff.createDiffView.filesStat")), plusStat = stat("additions", t("diff.createDiffView.plusStat")), minusStat = stat("deletions", t("diff.createDiffView.minusStat"));
+  const filesStat = stat("files", () => t("diff.createDiffView.filesStat")), plusStat = stat("additions", () => t("diff.createDiffView.plusStat")), minusStat = stat("deletions", () => t("diff.createDiffView.minusStat"));
   const summaryNote = element("p", "diff-truncated-note");
   const legacyHeader = element("code", "diff-legacy-header");
-  overview.append(setReaderCopy(element("h3", "diff-overview-title", ""), null, () => t("drawer.buildTaskDetail.diffSection")), stats, summaryNote, legacyHeader);
+  if (!options.hideTitle) overview.append(setReaderCopy(element("h3", "diff-overview-title"), null, () => t("drawer.buildTaskDetail.diffSection")));
+  bar.append(stats);
+  overview.append(bar, summaryNote, legacyHeader);
   root.append(overview);
 
-  const directory = element("ul", "diff-file-nav-list");
+  const directoryDetails = element("details", "diff-file-nav-details");
+  const directorySummary = element("summary", "diff-file-nav-summary");
+  const directory = element("nav", "diff-file-nav");
+  const filter = element("input", "diff-file-nav-filter");
+  const emptyFilter = setReaderCopy(element("p", "diff-file-nav-empty"), null, () => t("diff.fileDirectory.noMatches"));
+  const groups = new Map<string, { section: HTMLElement; list: HTMLUListElement; entries: { searchPath: string; row: HTMLLIElement }[] }>();
   const list = element("div", "diff-files");
   const cards = new Map<string, FileCard>();
   const expanded = new Map<string, boolean>();
   let generation = 0, destroyed = false;
   let detachWrapPreference: (() => void) | undefined;
-  let files: FileDiff[] = [];
+  let files: FileDiff[] = [], diffFiles: FileDiff[] = [];
   let total: Counts | undefined;
   let coverageNote = "";
   const hostCurrent = (): boolean => !destroyed && (options.isRequestCurrent?.(options.requestKey ?? "") ?? true);
@@ -356,6 +369,21 @@ export function createDiffView(initialPayload: unknown, options: DiffViewOptions
     card.setOpen(true);
     card.element.scrollIntoView?.({ block: "start", behavior: "instant" });
     card.element.focus?.({ preventScroll: true });
+  }
+
+  function filterDirectory(): void {
+    const query = filter.hidden ? "" : filter.value.trim().toLowerCase();
+    let hasMatches = false;
+    for (const { section, entries } of groups.values()) {
+      let groupMatches = false;
+      for (const { row, searchPath } of entries) {
+        row.hidden = !searchPath.includes(query);
+        groupMatches ||= !row.hidden;
+      }
+      section.hidden = !groupMatches;
+      hasMatches ||= groupMatches;
+    }
+    emptyFilter.hidden = !query || hasMatches;
   }
 
   if (!options.compact) {
@@ -387,10 +415,14 @@ export function createDiffView(initialPayload: unknown, options: DiffViewOptions
     expand.addEventListener("click", () => { for (const card of cards.values()) card.setOpen(true); });
     collapse.addEventListener("click", () => { for (const card of cards.values()) card.setOpen(false); });
     controls.append(wrapButton, expand, collapse);
-    const nav = element("nav", "diff-file-nav");
-    setReaderCopy(nav, "aria-label", () => t("diff.createDiffView.setAttribute4"));
-    nav.append(directory);
-    root.append(controls, nav);
+    bar.append(controls);
+    filter.type = "search";
+    setReaderCopy(filter, "aria-label", () => t("diff.fileDirectory.filter"));
+    setReaderCopy(filter, "placeholder", () => t("diff.fileDirectory.filter"));
+    filter.addEventListener("input", filterDirectory);
+    setReaderCopy(directory, "aria-label", () => t("diff.createDiffView.setAttribute4"));
+    directoryDetails.append(directorySummary, filter, directory, emptyFilter);
+    root.append(directoryDetails);
   }
   root.append(list);
 
@@ -405,11 +437,11 @@ export function createDiffView(initialPayload: unknown, options: DiffViewOptions
     setReaderCopy(filesStat, null, null);
     filesStat.textContent = String(files.length);
     const sum = { additions: 0, deletions: 0 };
-    for (const file of files) {
+    for (const file of diffFiles) {
       sum.additions += file.counts?.additions ?? file.patch?.additions ?? 0;
       sum.deletions += file.counts?.deletions ?? file.patch?.deletions ?? 0;
     }
-    const exact = files.every(file => file.counts !== undefined) ? sum
+    const exact = diffFiles.every(file => file.counts !== undefined) ? sum
       : total && total.additions >= sum.additions && total.deletions >= sum.deletions ? total : undefined;
     plusStat.textContent = signed(exact?.additions, "+", sum.additions);
     minusStat.textContent = signed(exact?.deletions, "−", sum.deletions);
@@ -447,6 +479,7 @@ export function createDiffView(initialPayload: unknown, options: DiffViewOptions
     card.dataset.status = file.status;
     card.tabIndex = -1;
     const { status, counts, updateCounts } = fileMetadata(file);
+    const updateDirectoryCounts = appendDirectoryEntry(file, card.id);
     const heading = element("h4", "diff-file-path", file.path);
     heading.id = card.id + "-heading";
     card.setAttribute("aria-labelledby", heading.id);
@@ -523,6 +556,7 @@ export function createDiffView(initialPayload: unknown, options: DiffViewOptions
             ?? (splitPatch ? undefined : stats.paths.get(file.path)) ?? (statMatches ? stats.total : undefined) ?? file.counts;
           paint();
           updateCounts();
+          updateDirectoryCounts();
           updateStats();
           content.removeAttribute("aria-busy");
           card.dataset.diffLoadState = "loaded";
@@ -548,13 +582,36 @@ export function createDiffView(initialPayload: unknown, options: DiffViewOptions
     toggle.addEventListener("click", () => setOpen(body.hidden));
     cards.set(file.path, { element: card, setOpen });
     list.append(card);
-    const link = element("a", "diff-file-nav-link", file.status + " " + file.path);
-    link.href = "#" + card.id;
+  }
+
+  function appendDirectoryEntry(file: FileDiff, cardId: string): () => void {
+    const path = file.directory ? file.path.slice(0, -1) : file.path;
+    const separator = path.lastIndexOf("/");
+    const parent = separator < 0 ? "." : path.slice(0, separator);
+    let group = groups.get(parent);
+    if (!group) {
+      const section = element("div", "diff-file-nav-group");
+      const heading = element("p", "diff-file-nav-heading", parent);
+      heading.title = parent;
+      const list = element("ul", "diff-file-nav-list");
+      section.append(heading, list);
+      group = { section, list, entries: [] };
+      groups.set(parent, group);
+      directory.append(section);
+    }
+    const { status, counts, updateCounts } = fileMetadata(file, true);
+    const name = element("span", "diff-file-nav-name", file.path.slice(separator + 1));
+    const link = element("a", "diff-file-nav-link");
+    link.append(status, name, counts);
+    link.title = file.path;
+    link.href = "#" + cardId;
     link.dataset.diffFilePath = file.path;
     link.addEventListener("click", event => { event.preventDefault(); reveal(file.path); });
     const entry = element("li", "diff-file-nav-item");
     entry.append(link);
-    directory.append(entry);
+    group.list.append(entry);
+    group.entries.push({ searchPath: file.path.toLowerCase(), row: entry });
+    return updateCounts;
   }
 
   function setPayload(value: unknown): void {
@@ -562,15 +619,27 @@ export function createDiffView(initialPayload: unknown, options: DiffViewOptions
     generation++;
     const payload = payloadOf(value);
     const summary = summarize(payload);
+    const previousCount = files.length;
     files = summary.files;
+    diffFiles = summary.diffFiles;
     total = summary.total;
     list.replaceChildren();
     directory.replaceChildren();
+    groups.clear();
     cards.clear();
     const paths = new Set(files.map(file => file.path));
     for (const path of expanded.keys()) if (!paths.has(path)) expanded.delete(path);
     const { splitPatch } = summary;
     files.forEach((file, index) => options.compact ? appendCompact(file) : appendCard(file, index, splitPatch));
+    if (!options.compact) {
+      const count = files.length;
+      directoryDetails.hidden = count === 0;
+      if (!previousCount || (previousCount <= 12) !== (count <= 12)) directoryDetails.open = count <= 12;
+      setReaderCopy(directorySummary, null, () => t("diff.fileDirectory.summary", { count }));
+      filter.hidden = count < 8;
+      if (filter.hidden) filter.value = "";
+      filterDirectory();
+    }
     legacyHeader.hidden = summary.legacyHeader === undefined;
     legacyHeader.textContent = summary.legacyHeader ?? "";
     const truncated = payload.truncated === true;
@@ -596,6 +665,7 @@ export function createDiffView(initialPayload: unknown, options: DiffViewOptions
     generation++;
     detachWrapPreference?.();
     cards.clear();
+    groups.clear();
     root.replaceChildren();
   } };
 }
