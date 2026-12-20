@@ -1,5 +1,6 @@
+import { getLocale, t } from "./i18n/index.js";
 import { type ViewContext } from "./view-context.js";
-import { canSendHostMessage, HOST_MESSAGE_UNAVAILABLE } from "./host-transport.js";
+import { canSendHostMessage } from "./host-transport.js";
 import { togglePopover } from "./interaction-motion.js";
 import { animateSection } from "./shared-transition.js";
 import { collectAttentionItems, collectDismissSignatures, type AttentionItem } from "./attention.js";
@@ -53,7 +54,7 @@ export function createChromeView(ctx: ViewContext, actions: {
     const identity = JSON.stringify([state.token, state.boardId]);
     const expanded = expandedModelsFor === identity;
     const input = snapshot?.nodes.reduce((sum, node) => sum + (node.usage?.input_tokens ?? 0), 0) ?? 0;
-    const signature = JSON.stringify([identity, expanded, syncText, snapshot?.totals, input]);
+    const signature = JSON.stringify([getLocale(), identity, expanded, syncText, snapshot?.totals, input]);
     if (signature === statsSignature) return;
     const focused = document.activeElement;
     const restore = focused instanceof HTMLElement && focused.classList.contains("stats-model-toggle");
@@ -62,7 +63,7 @@ export function createChromeView(ctx: ViewContext, actions: {
     const frag = document.createDocumentFragment();
     const head = el("div", "stats-popover-head");
     const title = el("span", "stats-popover-title");
-    title.textContent = "看板统计与状态";
+    title.textContent = t("chrome.stats.title");
     const syncEl = el("span", "stats-popover-sync");
     syncEl.textContent = syncText;
     head.append(title);
@@ -79,40 +80,40 @@ export function createChromeView(ctx: ViewContext, actions: {
       box.append(l, v);
       grid.append(box);
     };
-    addMetric("Token 总量", totalTokens > 0 ? compactTokens(totalTokens) : "0");
-    addMetric("总耗时", durationMs > 0 ? formatDurationShort(durationMs) : "—");
-    addMetric(snapshot?.totals?.cost_partial ? "已知费用（部分）" : "估算费用", totalCost !== null ? formatUsd(totalCost) : "—");
-    addMetric("返工次数", `${reworkCount} 次`);
+    addMetric(t("chrome.stats.totalTokens"), totalTokens > 0 ? compactTokens(totalTokens) : "0");
+    addMetric(t("chrome.stats.totalDuration"), durationMs > 0 ? formatDurationShort(durationMs) : "—");
+    addMetric(snapshot?.totals?.cost_partial ? t("chrome.stats.partialCost") : t("chrome.stats.estimatedCost"), totalCost !== null ? formatUsd(totalCost) : "—");
+    addMetric(t("chrome.stats.rework"), t("chrome.stats.reworkTimes", { count: reworkCount }));
     const cache = cacheMetrics(
       snapshot?.totals?.cache_read_tokens,
       input,
       snapshot?.totals?.cache_hit_rate,
     );
     if (cache) {
-      addMetric("缓存命中率", cache.hitRate);
-      addMetric("缓存读取量", cache.read + " tok");
+      addMetric(t("chrome.stats.cacheHitRate"), cache.hitRate);
+      addMetric(t("chrome.stats.cacheRead"), cache.read + " tok");
     }
     const cacheWrite = snapshot?.totals?.cache_write_tokens ?? 0;
-    if (cacheWrite > 0) addMetric("缓存写入量", compactTokens(cacheWrite) + " tok");
+    if (cacheWrite > 0) addMetric(t("chrome.stats.cacheWrite"), compactTokens(cacheWrite) + " tok");
     frag.append(grid);
 
     const costNote = el("div", "empty-note");
-    costNote.textContent = "费用来源（USD，非账单）：配置单价估算或供应商回报，不能逐条区分。外部队友用量含已上报的缓存读写和压缩摘要，不含 Lead 和原生成员。未计价不等于免费。"
-      + (snapshot?.totals?.cost_partial ? " 费用未完整报告时按 Token 占比。" : "");
+    costNote.textContent = t("chrome.stats.costNote")
+      + (snapshot?.totals?.cost_partial ? " " + t("chrome.stats.partialCostNote") : "");
     frag.append(costNote);
 
     let toggle: HTMLButtonElement | undefined;
     if (byModel.length > 0) {
       const basis = snapshot?.totals?.share_basis ?? (totalCost === null ? "tokens" : "cost");
-      const basisLabel = basis === "cost" ? "按费用占比" : "按 Token 占比";
-      toggle = actionButton(`${basisLabel} · ${byModel.length} 个模型`, () => {
+      const basisLabel = basis === "cost" ? t("chrome.stats.costShare") : t("chrome.stats.tokenShare");
+      toggle = actionButton(t("chrome.stats.modelSummary", { basis: basisLabel, count: byModel.length }), () => {
         expandedModelsFor = expanded ? null : identity;
         renderStatsPopover();
       }, "stats-model-toggle");
       toggle.setAttribute("aria-expanded", String(expanded));
       toggle.setAttribute("aria-controls", "stats-model-list");
       const prompt = el("span", "");
-      prompt.textContent = expanded ? "收起" : byModel.length > 6 ? "展开全部及全名" : "显示全名";
+      prompt.textContent = expanded ? t("chrome.stats.collapseModels") : byModel.length > 6 ? t("chrome.stats.showAllModels") : t("chrome.stats.showFullNames");
       toggle.append(prompt);
       const models = el("div", "stats-popover-models");
       models.id = "stats-model-list";
@@ -121,10 +122,10 @@ export function createChromeView(ctx: ViewContext, actions: {
         const row = el("div", "stats-model-row");
         const alias = el("span", "stats-model-alias");
         alias.textContent = share.alias;
-        if (expanded && share.cost_partial) alias.textContent += " · 费用未完整报告";
+        if (expanded && share.cost_partial) alias.textContent += " · " + t("chrome.stats.incompleteModelCost");
         const costLabel = share.cost_usd === undefined
-          ? "费用未知"
-          : (share.cost_partial ? "已知费用（部分） " : "") + formatUsd(share.cost_usd);
+          ? t("chrome.stats.unknownCost")
+          : (share.cost_partial ? t("chrome.stats.partialCost") + " " : "") + formatUsd(share.cost_usd);
         alias.title = `${share.alias}: ${compactTokens(share.total_tokens)} tok · ${costLabel}`;
         const bar = el("span", "stats-model-bar");
         const fill = el("span", "stats-model-fill");
@@ -193,7 +194,7 @@ export function createChromeView(ctx: ViewContext, actions: {
     const actions = el("div", "attention-actions");
     if (items.length > 1) {
       const moreBtn = actionButton(
-        state.attentionExpanded ? "收起清单" : `+${items.length - 1} 项待处理`,
+        state.attentionExpanded ? t("attention.collapse") : t("attention.more", { count: items.length - 1 }),
         () => {
           state.attentionExpanded = !state.attentionExpanded;
           renderAttentionBanner();
@@ -208,7 +209,7 @@ export function createChromeView(ctx: ViewContext, actions: {
     }
     actions.append(actionButton(top.actionLabel, () => handleAttentionAction(top), "btn btn-gold"));
     const dismissMainBtn = actionButton(
-      items.length > 1 && !state.attentionExpanded ? "忽略全部" : "忽略",
+      items.length > 1 && !state.attentionExpanded ? t("attention.dismissAll") : t("attention.dismiss"),
       () => {
         for (const sig of collectDismissSignatures(items, state.attentionExpanded, top.signature)) {
           state.dismissedAttentionKeys.add(sig);
@@ -218,7 +219,7 @@ export function createChromeView(ctx: ViewContext, actions: {
       "attention-dismiss-btn",
     );
     if (!state.attentionExpanded && items.length > 1) {
-      dismissMainBtn.title = "忽略全部待处理项";
+      dismissMainBtn.title = t("attention.dismissAllHint");
     }
     actions.append(dismissMainBtn);
     mainRow.append(badge, copy, actions);
@@ -232,15 +233,15 @@ export function createChromeView(ctx: ViewContext, actions: {
         b.dataset.tone = item.tone;
         b.textContent = item.priorityLabel;
         const c = el("div", "attention-copy");
-        const t = el("span", "attention-title");
-        t.textContent = item.title;
+        const itemTitle = el("span", "attention-title");
+        itemTitle.textContent = item.title;
         const d = el("span", "attention-detail");
         d.textContent = item.detail;
-        c.append(t, d);
+        c.append(itemTitle, d);
         const itemActions = el("div", "attention-actions");
         itemActions.append(
           actionButton(item.actionLabel, () => handleAttentionAction(item), "btn btn-ghost"),
-          actionButton("忽略", () => {
+          actionButton(t("attention.dismiss"), () => {
             state.dismissedAttentionKeys.add(item.signature);
             renderAttentionBanner();
           }, "attention-dismiss-btn"),
@@ -261,9 +262,9 @@ export function createChromeView(ctx: ViewContext, actions: {
     elements.planPill.setAttribute("aria-expanded", String(state.drawerOpen && state.selectedPlan));
     if (plan) {
       elements.planPill.dataset.status = plan.status;
-      setText(elements.planPill, PLAN_STATUS_LABEL[plan.status] + " · v" + plan.revision + " · " + plan.task_count + " 项");
+      setText(elements.planPill, PLAN_STATUS_LABEL[plan.status] + " · v" + plan.revision + " · " + t("common.itemCount", { count: plan.task_count }));
     }
-    const label = boardId || "选择看板";
+    const label = boardId || t("chrome.board.select");
     setText(elements.boardLabel, label);
     elements.boardTrigger.title = label;
     const showWorkspaceSwitcher = state.workspaces.length >= 2;
@@ -271,9 +272,9 @@ export function createChromeView(ctx: ViewContext, actions: {
     if (showWorkspaceSwitcher) {
       const currentWs = state.workspaceRoot;
       const matchedWs = state.workspaces.find((w) => w.workspace_root.toLowerCase() === currentWs.toLowerCase());
-      const wsLabel = matchedWs?.label || currentWs.replace(/[\\/]+$/u, "").split(/[\\/]/u).pop() || "切换项目";
+      const wsLabel = matchedWs?.label || currentWs.replace(/[\\/]+$/u, "").split(/[\\/]/u).pop() || t("chrome.workspace.switch");
       setText(elements.workspaceLabel, wsLabel);
-      elements.workspaceTrigger.title = currentWs ? `当前项目：${currentWs}（点击切换）` : "切换项目";
+      elements.workspaceTrigger.title = currentWs ? t("chrome.workspace.currentHint", { workspace: currentWs }) : t("chrome.workspace.switch");
     } else if (elements.workspaceSwitcher.dataset.open === "true") {
       setWorkspaceMenu(false);
     }
@@ -304,10 +305,10 @@ export function createChromeView(ctx: ViewContext, actions: {
       setText(elements.costStats, bits.join(" · "));
     } else {
       elements.costStats.hidden = Boolean(text);
-      setText(elements.costStats, text ? "" : "统计");
+      setText(elements.costStats, text ? "" : t("chrome.stats.fallback"));
     }
     renderStatsPopover();
-    elements.boardArchiveBtn.textContent = snapshot?.archived ? "取消归档当前看板" : "归档当前看板";
+    elements.boardArchiveBtn.textContent = snapshot?.archived ? t("chrome.board.unarchiveCurrent") : t("chrome.board.archiveCurrent");
   }
 
   function renderStatus(): void {
@@ -319,25 +320,25 @@ export function createChromeView(ctx: ViewContext, actions: {
     const card = el("div", "status-card");
     card.dataset.tone = kind;
     const heading = el("div", "status-title");
-    heading.textContent = kind === "loading" ? "正在加载看板…" : kind === "error" ? "同步失败" : "尚未绑定看板";
+    heading.textContent = kind === "loading" ? t("chrome.sync.loadingBoard") : kind === "error" ? t("chrome.sync.failed") : t("chrome.sync.noBoardBound");
     card.append(heading);
     if (state.statusMessage) {
       const info = el("div", "status-message");
-      info.textContent = state.statusMessage;
+      info.textContent = t(state.statusMessage);
       card.append(info);
     }
     if (kind !== "loading") {
       const actions = el("div", "status-actions");
-      const retry = actionButton("重试", () => state.token ? void runPoll() : void recoverBoard());
+      const retry = actionButton(t("common.retry"), () => state.token ? void runPoll() : void recoverBoard());
       actions.append(retry);
       if (kind === "needs_selection") {
-        const openWithLead = actionButton("请 Lead 打开", () => void sendHostMessage(
+        const openWithLead = actionButton(t("chrome.sync.openWithLead"), () => void sendHostMessage(
           "请确认项目及看板，并用明确的 workspace_root 和 board_id 调用 team_ui_open。",
         ));
         openWithLead.disabled = !canSendHostMessage(app, state.sidecarBridge);
         if (openWithLead.disabled) {
           const hint = el("div", "status-message");
-          hint.textContent = HOST_MESSAGE_UNAVAILABLE;
+          hint.textContent = t("chrome.sync.messageUnavailable");
           card.append(hint);
         }
         actions.append(openWithLead);
@@ -393,10 +394,10 @@ export function createChromeView(ctx: ViewContext, actions: {
         button.setAttribute("aria-current", String(isActive));
         card.dataset.active = String(isActive);
         const name = el("span", "board-option-name");
-        name.textContent = option.board_id + (option.archived ? " [已归档]" : "");
+        name.textContent = option.board_id + (option.archived ? " " + t("chrome.board.archivedState") : "");
         const meta = el("span", "board-option-meta");
-        const activeBits: string[] = [option.task_count + " 项"];
-        if ((option.running_member_count ?? 0) > 0) activeBits.push(option.running_member_count + " 运行中");
+        const activeBits: string[] = [t("common.itemCount", { count: option.task_count })];
+        if ((option.running_member_count ?? 0) > 0) activeBits.push(t("chrome.board.runningCount", { count: option.running_member_count ?? 0 }));
         meta.textContent = activeBits.join(" · ");
         const shortRoot = el("span", "board-option-root");
         shortRoot.textContent = option.workspace_root;
@@ -407,8 +408,8 @@ export function createChromeView(ctx: ViewContext, actions: {
         if (!option.archived) {
           const archiveIconBtn = el("button", "board-option-archive");
           archiveIconBtn.type = "button";
-          archiveIconBtn.title = `归档看板 ${option.board_id}`;
-          archiveIconBtn.setAttribute("aria-label", `归档看板 ${option.board_id}`);
+          archiveIconBtn.title = t("chrome.board.archiveNamed", { boardId: option.board_id });
+          archiveIconBtn.setAttribute("aria-label", t("chrome.board.archiveNamed", { boardId: option.board_id }));
           const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
           svg.setAttribute("viewBox", "0 0 16 16");
           svg.setAttribute("aria-hidden", "true");
@@ -434,13 +435,13 @@ export function createChromeView(ctx: ViewContext, actions: {
     }
     if (list.childElementCount === 0) {
       const empty = el("li", "board-menu-empty");
-      empty.textContent = "暂无可用看板";
+      empty.textContent = t("chrome.board.none");
       list.append(empty);
     }
     const footer = el("li", "board-menu-footer");
 
-    const cleanBtn = actionButton("清理已完成", () => { setBoardMenu(false); void cleanupFinishedBoards(); }, "btn btn-ghost");
-    const toggleArch = actionButton(state.includeArchived ? "隐藏归档" : "显示归档", () => {
+    const cleanBtn = actionButton(t("chrome.board.cleanup"), () => { setBoardMenu(false); void cleanupFinishedBoards(); }, "btn btn-ghost");
+    const toggleArch = actionButton(state.includeArchived ? t("chrome.board.hideArchived") : t("chrome.board.showArchived"), () => {
       state.includeArchived = !state.includeArchived;
       elements.includeArchived.checked = state.includeArchived;
       setBoardMenu(false);
@@ -462,12 +463,12 @@ export function createChromeView(ctx: ViewContext, actions: {
       const result = await callServerTool("team_ui_board_archive", { ...target, archived }).catch(() => null);
       if (state.destroyed || viewToken !== state.token) return;
       if (!result || result.isError) {
-        showToast(archived ? "归档看板失败。" : "恢复看板失败。", "error");
+        showToast(archived ? t("chrome.board.archiveFailed") : t("chrome.board.restoreFailed"), "error");
         return;
       }
       if (archived) {
-        showToast(`已归档看板「${option.board_id}」`, "ok", { label: "撤销", onUndo: () => void change(false) });
-      } else showToast(`已恢复看板「${option.board_id}」`, "ok");
+        showToast(t("chrome.board.archived", { boardId: option.board_id }), "ok", { label: t("common.undo"), onUndo: () => void change(false) });
+      } else showToast(t("chrome.board.restored", { boardId: option.board_id }), "ok");
       void refreshBoardsForAutoFollow(false);
       if (option.board_id === state.boardId && option.workspace_root === state.workspaceRoot) void runPoll();
     }
@@ -481,16 +482,16 @@ export function createChromeView(ctx: ViewContext, actions: {
       const result = await callServerTool("team_ui_boards_cleanup", { view_token: viewToken });
       const payload = payloadOf(result);
       if (result.isError || !payload) {
-        showToast("批量归档失败。", "error");
+        showToast(t("chrome.board.archiveBulkFailed"), "error");
         return;
       }
       const archived = Array.isArray(payload.archived) ? payload.archived.length : 0;
-      const msg = archived > 0 ? "已安全归档 " + archived + " 个已完成看板。" : "没有可归档的已完成空闲看板。";
+      const msg = archived > 0 ? t("chrome.board.archiveBulkDone", { count: archived }) : t("chrome.board.archiveBulkEmpty");
       setText(elements.boardMaintenanceNote, msg);
       showToast(msg, "ok");
       void recoverBoard(viewToken);
     } catch {
-      showToast("批量归档失败。", "error");
+      showToast(t("chrome.board.archiveBulkFailed"), "error");
     }
   }
 
@@ -520,7 +521,7 @@ export function createChromeView(ctx: ViewContext, actions: {
       const name = el("span", "board-option-name");
       name.textContent = option.label;
       const meta = el("span", "board-option-meta");
-      meta.textContent = active ? "当前" : "";
+      meta.textContent = active ? t("chrome.workspace.current") : "";
       const root = el("span", "board-option-root");
       root.textContent = option.workspace_root;
       root.title = option.workspace_root;
@@ -565,7 +566,7 @@ export function createChromeView(ctx: ViewContext, actions: {
   elements.followLatest.addEventListener("click", () => {
     state.autoFollowLatestBoard = true;
     updateHeader();
-    showToast("已恢复自动跟随最新活跃看板。", "ok");
+    showToast(t("chrome.follow.resumed"), "ok");
     void refreshBoardsForAutoFollow();
   });
 
@@ -575,5 +576,5 @@ export function createChromeView(ctx: ViewContext, actions: {
 }
 
 function syncStatus(kind: ViewContext["state"]["statusKind"]): string {
-  return kind === "loading" ? "加载中" : kind === "needs_selection" ? "未绑定" : kind === "error" ? "同步失败" : "";
+  return kind === "loading" ? t("chrome.sync.loadingBadge") : kind === "needs_selection" ? t("chrome.sync.notBound") : kind === "error" ? t("chrome.sync.failed") : "";
 }

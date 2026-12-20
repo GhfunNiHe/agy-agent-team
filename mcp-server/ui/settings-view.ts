@@ -1,3 +1,5 @@
+import type { ApprovalState } from "./view-context.js";
+import { localizeText, t, type I18nKey } from "./i18n/index.js";
 import { type ViewContext, type SettingsTab, type ConnectionScope, type ConnectionTab, store, CREW_COMPACT_KEY } from "./view-context.js";
 import { createModelSettingsPanel } from "./model-settings.js";
 import { createWebSettingsPanel } from "./web-settings.js";
@@ -6,7 +8,7 @@ import { createAvatarSettingsPanel, type AvatarPackAction } from "./avatar-setti
 import { createAppearanceView } from "./appearance-view.js";
 import { createRuntimePolicyView } from "./runtime-policy-view.js";
 import { resolveCrewCompact } from "./attention.js";
-import { type ApprovalMode, type ApprovalState, readApprovalSettings, payloadOf, readRecord, readNumber, readString } from "./snapshot-reader.js";
+import { type ApprovalMode, readApprovalSettings, payloadOf, readRecord, readNumber, readString } from "./snapshot-reader.js";
 import { actionButton, el, setText } from "./view-utils.js";
 import { animateSection } from "./shared-transition.js";
 import { glideChoice } from "./interaction-motion.js";
@@ -42,7 +44,7 @@ export function createSettingsView(ctx: ViewContext, actions: {
     onChanged: restartAvatarRequest,
   });
 
-  const { setHostContext, onThemeChange, applySurfaceStyle, syncThemeSettingsUi, calibrateSurfaceStyle, disposeAppearance } = createAppearanceView(ctx);
+  const { refreshAppearanceLocale, setHostContext, onThemeChange, applySurfaceStyle, syncThemeSettingsUi, calibrateSurfaceStyle, disposeAppearance } = createAppearanceView(ctx);
   const {
     hasPolicyDraft, loadRuntimePolicy, invalidateRuntimePolicy, refreshRuntimePolicyPreview, promoteConfirmedWorkspaceDraft,
   } = createRuntimePolicyView(ctx, { applySurfaceStyle, runPoll });
@@ -54,15 +56,15 @@ export function createSettingsView(ctx: ViewContext, actions: {
 
   async function callConnectionSetting(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>> {
     const token = state.token;
-    if (state.destroyed || !token) throw new Error("看板未打开。");
+    if (state.destroyed || !token) throw new Error(t("settings.error.boardNotOpen"));
     const result = await callServerTool(name, { ...args, view_token: token }, signal ? { signal } : undefined);
-    if (state.destroyed || token !== state.token) throw new Error("看板已切换。");
+    if (state.destroyed || token !== state.token) throw new Error(t("settings.error.boardChanged"));
     if (result.isError === true && (name === "team_ui_models_fetch" || name === "team_ui_models_test" || name === "team_ui_web_config_test")) {
       const diagnostic = readConnectionDiagnosticError(payloadOf(result));
       if (diagnostic) throw diagnostic;
     }
     const payload = readRecord(result.structuredContent);
-    if (result.isError === true || !payload) throw new Error("操作未完成，请检查设置后重试。");
+    if (result.isError === true || !payload) throw new Error(t("settings.error.operationIncomplete"));
     return payload;
   }
 
@@ -70,14 +72,14 @@ export function createSettingsView(ctx: ViewContext, actions: {
   // after a board/scope change. This helper is only used for the avatar pack actions.
   async function callAvatarPackAction(action: AvatarPackAction, viewToken: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
     const cleanup = action === 'import_abort';
-    if (!cleanup && (state.destroyed || viewToken !== state.token || state.selectingBoardVersion !== undefined)) throw new Error('头像设置已切换。');
+    if (!cleanup && (state.destroyed || viewToken !== state.token || state.selectingBoardVersion !== undefined)) throw new Error(t("settings.avatar.changed"));
     const timeout = action === 'import_commit' ? 30_000 : 15_000;
     const name = action === 'delete' ? 'team_ui_avatar_pack_delete' : `team_ui_avatar_${action}`;
     const result = await callServerTool(name, { ...args, view_token: viewToken }, { timeout });
     const payload = payloadOf(result);
     if (result.isError === true || !payload) {
       const code = readRecord(payload?.error)?.code;
-      throw Object.assign(new Error('头像包操作未完成。'), { code: code === 'TEAM_CONFLICT' ? code : undefined });
+      throw Object.assign(new Error(t("settings.avatar.packIncomplete")), { code: code === 'TEAM_CONFLICT' ? code : undefined });
     }
     return payload;
   }
@@ -112,7 +114,7 @@ export function createSettingsView(ctx: ViewContext, actions: {
 
   // Sidecar tokens can repeat after switching away and reopening the same board.
   let actionGeneration = 0;
-  const initialDoctorSummary = elements.doctorSummary.textContent ?? "";
+
   function settingsActionGuard(token: string): () => boolean {
     const generation = actionGeneration;
     return () => !state.destroyed && state.token === token && actionGeneration === generation;
@@ -125,7 +127,7 @@ export function createSettingsView(ctx: ViewContext, actions: {
       actionGeneration++;
       elements.doctorRunBtn.disabled = false;
       elements.worktreeGcBtn.disabled = false;
-      setText(elements.doctorSummary, initialDoctorSummary);
+      setText(elements.doctorSummary, t("settings.doctor.initialSummary"));
       elements.doctorList.replaceChildren();
       setText(elements.boardMaintenanceNote, "");
       state.sidecarEnableArmed = state.sidecarEnabling = false;
@@ -140,7 +142,7 @@ export function createSettingsView(ctx: ViewContext, actions: {
     const focused = document.activeElement;
     const hadPanelFocus = elements.modelSettings.contains(focused) || elements.webSettings.contains(focused);
     elements.connectionNote.hidden = !shown || active;
-    elements.connectionNote.textContent = switchingBoard ? "正在切换看板…" : "打开或恢复看板后可编辑模型与联网设置。";
+    localizeText(elements.connectionNote, switchingBoard ? "settings.connection.switching" : "settings.connection.openBoard");
     elements.modelSettings.hidden = !modelActive;
     elements.webSettings.hidden = !webActive;
     for (const button of elements.connectionTabs) {
@@ -200,7 +202,7 @@ export function createSettingsView(ctx: ViewContext, actions: {
     });
   }
 
-  const approvalLabels: Record<ApprovalMode, string> = { "follow-host": "跟随宿主", strict: "严格", auto: "自动" };
+  const approvalLabels: Record<ApprovalMode, I18nKey> = { "follow-host": "settings.followHost", strict: "settings.approval.strict", auto: "settings.language.auto" };
   const approvalModes: readonly ApprovalMode[] = ["follow-host", "strict", "auto"];
   let pendingAutoApproval: { token: string; approval: ApprovalState; scope: ApprovalState["scope"] } | null = null;
   let approvalRequestVersion = 0;
@@ -259,37 +261,36 @@ export function createSettingsView(ctx: ViewContext, actions: {
     };
   }
   function approvalStateLabel(scope: "workspace" | "global", state: ApprovalSettingState, mode: ApprovalMode | null): string {
-    const name = scope === "workspace" ? "工作区配置" : "全局配置";
-    if (state === "valid") return name + "：" + (mode === null ? "有效" : approvalLabels[mode]);
-    if (state === "invalid") return name + "：值无效";
-    if (state === "read_error") return name + "：读取失败";
-    return name + "：未设置";
+    const name = scope === "workspace" ? t("settings.scope.workspaceConfig") : t("settings.scope.globalConfig");
+    if (state === "valid") return t("settings.approval.scopeValid", { scope: name, mode: mode === null ? t("settings.approval.valid") : t(approvalLabels[mode]) });
+    if (state === "invalid") return t("settings.approval.scopeInvalid", { scope: name });
+    if (state === "read_error") return t("settings.approval.scopeReadError", { scope: name });
+    return t("settings.approval.scopeUnset", { scope: name });
   }
   function approvalDetailLines(detail: ApprovalDetailView): string[] {
     const lines: string[] = [];
     if (detail.constraint === "global_strict_floor") {
-      lines.push("约束：全局 strict 是审批下限，项目设置不能降低它；只有可信用户或管理员控制的宿主在启动时显式注入的 AGENT_TEAM_APPROVAL_MODE 可以放宽。");
+      lines.push(t("settings.approval.floorConstraint"));
     } else if (detail.constraint === "config_error") {
-      lines.push("配置错误：审批配置读取失败或值无效，已按 strict 处理，不回退到较宽松模式。请修复配置后重新读取。");
+      lines.push(t("settings.approval.failedClosed"));
     }
     if (detail.env_state === "valid") {
-      lines.push("可信宿主 env 覆盖：AGENT_TEAM_APPROVAL_MODE=" + (detail.env_mode ?? "?")
-        + (detail.constraint === "config_error" ? "（存在配置错误，未生效）" : "（已生效）"));
+      lines.push(t(detail.constraint === "config_error" ? "settings.approval.envInactive" : "settings.approval.envActive", { mode: detail.env_mode ?? "?" }));
     } else if (detail.env_state === "invalid") {
-      lines.push("可信宿主 env 覆盖：值无效，已按配置错误处理。");
+      lines.push(t("settings.approval.envInvalid"));
     } else if (detail.env_state === "read_error") {
-      lines.push("可信宿主 env 覆盖：读取失败，已按配置错误处理。");
+      lines.push(t("settings.approval.envReadError"));
     } else {
-      lines.push("可信宿主 env 覆盖：未设置（仅接受可信宿主进程显式注入的值）。");
+      lines.push(t("settings.approval.envUnset"));
     }
     if (detail.global_state === "valid" && detail.global_mode === "strict") {
-      lines.push("全局 strict 下限：已启用。");
+      lines.push(t("settings.approval.floorActive"));
     } else if (detail.global_state === "missing") {
-      lines.push("全局 strict 下限：未启用（全局审批模式未设置）。");
+      lines.push(t("settings.approval.floorUnset"));
     } else if (detail.global_state === "valid") {
-      lines.push("全局 strict 下限：未启用（全局配置为 " + approvalLabels[detail.global_mode ?? "follow-host"] + "）。");
+      lines.push(t("settings.approval.floorOther", { mode: t(approvalLabels[detail.global_mode ?? "follow-host"]) }));
     } else {
-      lines.push("全局 strict 下限：无法确认（全局配置错误，已按 strict 处理）。");
+      lines.push(t("settings.approval.floorUnknown"));
     }
     lines.push(approvalStateLabel("global", detail.global_state, detail.global_mode));
     lines.push(approvalStateLabel("workspace", detail.workspace_state, detail.workspace_mode));
@@ -332,26 +333,26 @@ export function createSettingsView(ctx: ViewContext, actions: {
     elements.sidecarNote.hidden = !settings;
     const sidecarId = settings?.sidecarId;
     elements.sidecarEnable.hidden = sidecarId === undefined || settings?.sidecarEnabled === true;
-    elements.sidecarEnableBtn.textContent = state.sidecarEnableArmed ? "再次点击确认写入 config.json" : "一键写入配置启用";
+    elements.sidecarEnableBtn.textContent = state.sidecarEnableArmed ? t("settings.sidecar.confirmEnable") : t("settings.sidecar.enable");
     elements.sidecarEnableBtn.disabled = state.sidecarEnabling || !token || sidecarId === undefined;
     elements.sidecarCopyBtn.disabled = !token || sidecarId === undefined;
     setText(elements.sidecarNote, sidecarId === undefined
-      ? "无法识别当前安装的 Sidecar，不能生成启用配置。请检查插件安装。"
+      ? t("settings.sidecar.notDetected")
       : settings?.sidecarEnabled
-        ? "Sidecar 已在 Antigravity 配置中启用；只有宿主正在运行时才能唤醒已绑定的 Lead。"
-        : "Sidecar 未启用。可点击下方按钮自动安全合并到 ~/.gemini/config/config.json，或手动复制 JSON 配置后重启 Antigravity。");
-    setText(elements.approvalNote, message || (!token ? "先选择看板，再修改审批设置。"
-      : status === "loading" || !settings ? "正在读取审批设置…" : "选择设置范围与审批模式。"));
+        ? t("settings.sidecar.enabled")
+        : t("settings.sidecar.disabled"));
+    setText(elements.approvalNote, message ? t(message) : (!token ? t("settings.approval.selectBoard")
+      : status === "loading" || !settings ? t("settings.approval.loading") : t("settings.approval.choose")));
     elements.approvalNote.querySelector("button")?.remove();
-    if (autoArmed) setText(elements.approvalNote, "再次点击「自动」确认启用自动审批：会自动批准计划，并对原生队友越界写入只记录冲突；点击「取消」或按 Esc 放弃。");
-    if (status === "error") elements.approvalNote.append(" ", actionButton("重试", () => void loadApproval()));
+    if (autoArmed) setText(elements.approvalNote, t("settings.approval.autoWarning"));
+    if (status === "error") elements.approvalNote.append(" ", actionButton(t("common.retry"), () => void loadApproval()));
     if (!settings || block.hidden) return;
     const current = settingsRow();
-    const source = ({ env: "环境变量优先", workspace: "工作区", global: "全局", default: "默认" } as Record<string, string>)[settings.source] ?? "未知";
+    const source = ({ env: t("settings.approval.sourceEnv"), workspace: t("settings.scope.workspace"), global: t("settings.scope.global"), default: t("settings.approval.sourceDefault") } as Record<string, string>)[settings.source] ?? t("settings.approval.sourceUnknown");
     const detail = approvalDetails.get(settings);
-    const constraintSuffix = detail?.constraint === "global_strict_floor" ? " · 全局 strict 下限"
-      : detail?.constraint === "config_error" ? " · 配置错误" : "";
-    current.textContent = (confirmed ? "当前生效：" : "审批状态未确认，上次读取：") + approvalLabels[settings.mode] + "（" + source + "）" + constraintSuffix;
+    const constraintSuffix = detail?.constraint === "global_strict_floor" ? " · " + t("settings.approval.constraintFloor")
+      : detail?.constraint === "config_error" ? " · " + t("settings.approval.constraintError") : "";
+    current.textContent = t(confirmed ? "settings.approval.current" : "settings.approval.lastRead", { mode: t(approvalLabels[settings.mode]), source }) + constraintSuffix;
     if (detail) {
       for (const line of approvalDetailLines(detail)) {
         const lineEl = el("div", "empty-note mode-detail");
@@ -361,7 +362,7 @@ export function createSettingsView(ctx: ViewContext, actions: {
     }
     const scopes = settingsRow();
     for (const option of ["workspace", "global"] as const) {
-      const button = actionButton(option === "workspace" ? "工作区" : "全局", () => {
+      const button = actionButton(option === "workspace" ? t("settings.scope.workspace") : t("settings.scope.global"), () => {
         if (approval.scope === option) return;
         pendingAutoApproval = null;
         const previous = scopes.querySelector('[aria-pressed="true"]')?.getBoundingClientRect();
@@ -379,12 +380,12 @@ export function createSettingsView(ctx: ViewContext, actions: {
     const controls = el("div", "mode-switch");
     const setting = confirmed ? (scope === "workspace" ? settings.workspaceMode : settings.globalMode) : null;
     const help: Record<ApprovalMode, string> = {
-      "follow-host": "由 Antigravity 的权限系统决定是否询问。",
-      strict: "对计划批准和原生队友越界写入显式请求确认。",
-      auto: "自动批准计划；原生队友越界写入只记录冲突，仍受宿主限制。",
+      "follow-host": t("settings.approval.followHostHelp"),
+      strict: t("settings.approval.strictHelp"),
+      auto: t("settings.approval.autoHelp"),
     };
     for (const mode of approvalModes) {
-      const label = mode === "auto" && autoArmed ? "再次点击确认启用自动审批" : approvalLabels[mode];
+      const label = mode === "auto" && autoArmed ? t("settings.approval.confirmAuto") : t(approvalLabels[mode]);
       const button = actionButton(label, () => void saveApproval(mode), "mode-btn");
       button.disabled = saving;
       button.title = help[mode];
@@ -392,12 +393,12 @@ export function createSettingsView(ctx: ViewContext, actions: {
       controls.append(button);
     }
     const hint = el("p", "mode-hint");
-    hint.textContent = !confirmed ? "此范围的审批设置未确认。" : setting ? help[setting] : "此范围未设置，继承上级配置。";
+    hint.textContent = !confirmed ? t("settings.approval.scopeUnconfirmed") : setting ? help[setting] : t("settings.approval.inherited");
     block.replaceChildren(current, scopes, controls, hint);
     if (autoArmed) {
       const confirm = settingsRow();
       confirm.classList.add("approval-confirm");
-      confirm.append(actionButton("取消", disarmAutoApproval, "mode-btn"));
+      confirm.append(actionButton(t("common.cancel"), disarmAutoApproval, "mode-btn"));
       block.append(confirm);
     }
   }
@@ -415,7 +416,7 @@ export function createSettingsView(ctx: ViewContext, actions: {
       ++approvalRequestVersion;
       pendingAutoApproval = null;
       approval.status = "unknown";
-      approval.message = "审批设置未确认。";
+      approval.message = "settings.approval.unconfirmed";
     }
   }
 
@@ -425,7 +426,7 @@ export function createSettingsView(ctx: ViewContext, actions: {
     const current = beginApprovalRequest(token, approval);
     pendingAutoApproval = null;
     approval.status = "loading";
-    approval.message = "";
+    approval.message = null;
     renderApproval();
     refreshRuntimePolicyPreview();
     try {
@@ -438,7 +439,7 @@ export function createSettingsView(ctx: ViewContext, actions: {
       approval.status = "ready";
     } catch {
       if (!current()) return;
-      approval.message = "无法读取审批设置。";
+      approval.message = "settings.approval.readFailed";
       approval.status = "error";
     }
     renderApproval();
@@ -461,7 +462,7 @@ export function createSettingsView(ctx: ViewContext, actions: {
     const current = beginApprovalRequest(token, approval);
     const previous = elements.approvalBlock.querySelector('.mode-switch [aria-pressed="true"]')?.getBoundingClientRect();
     approval.saving = true;
-    approval.message = "正在保存…";
+    approval.message = "settings.approval.saving";
     renderApproval();
     refreshRuntimePolicyPreview();
     let saved = false;
@@ -474,12 +475,12 @@ export function createSettingsView(ctx: ViewContext, actions: {
       approval.settings = view.settings;
       if (view.detail) approvalDetails.set(view.settings, view.detail);
       approval.status = "ready";
-      approval.message = "已保存。";
+      approval.message = "settings.approval.saved";
     } catch {
       if (!current()) return;
       // The superseded read cannot finish the loading state on this path.
       if (approval.status === "loading") approval.status = "error";
-      approval.message = "保存失败，设置未更新。";
+      approval.message = "settings.approval.saveFailed";
     } finally {
       approval.saving = false;
       if (!current()) {
@@ -539,10 +540,10 @@ export function createSettingsView(ctx: ViewContext, actions: {
     const checks = Array.isArray(payload.checks) ? payload.checks : [];
     const overall = readString(payload.overall) || "ok";
     const duration = Math.round(readNumber(payload.duration_ms, 0));
-    const labels: Record<string, string> = { ok: "健康", warn: "需关注", error: "异常" };
+    const labels: Record<string, string> = { ok: t("settings.doctor.ok"), warn: t("settings.doctor.warn"), error: t("settings.doctor.error") };
     setText(
       elements.doctorSummary,
-      `总体状态：${labels[overall] ?? overall} · 耗时 ${duration} ms · 运行时通道：${payload.runtime_connected === true ? "已连接" : "未连接"}`,
+      t("settings.doctor.summary", { status: labels[overall] ?? overall, duration, channel: payload.runtime_connected === true ? t("settings.doctor.connected") : t("settings.doctor.disconnected") }),
     );
     const frag = document.createDocumentFragment();
     for (const raw of checks) {
@@ -578,21 +579,21 @@ export function createSettingsView(ctx: ViewContext, actions: {
     if (!token || state.destroyed) return;
     const isCurrent = settingsActionGuard(token);
     elements.doctorRunBtn.disabled = true;
-    setText(elements.doctorSummary, "正在执行环境体检…");
+    setText(elements.doctorSummary, t("settings.doctor.running"));
     try {
       const result = await callServerTool("team_ui_doctor", { view_token: token });
       if (!isCurrent()) return;
       const payload = payloadOf(result);
       if (result.isError || !payload) {
-        setText(elements.doctorSummary, "体检失败，请稍后重试。");
-        showToast("环境体检失败。", "error");
+        setText(elements.doctorSummary, t("settings.doctor.retryLater"));
+        showToast(t("settings.doctor.failed"), "error");
         return;
       }
       renderDoctorReport(payload);
     } catch {
       if (!isCurrent()) return;
-      setText(elements.doctorSummary, "体检失败，请稍后重试。");
-      showToast("环境体检失败。", "error");
+      setText(elements.doctorSummary, t("settings.doctor.retryLater"));
+      showToast(t("settings.doctor.failed"), "error");
     } finally {
       if (isCurrent()) elements.doctorRunBtn.disabled = false;
     }
@@ -603,25 +604,25 @@ export function createSettingsView(ctx: ViewContext, actions: {
     if (!token || state.destroyed) return;
     const isCurrent = settingsActionGuard(token);
     elements.doctorRunBtn.disabled = true;
-    setText(elements.doctorSummary, "正在应用安全修复…");
+    setText(elements.doctorSummary, t("settings.doctor.fixing"));
     try {
       const result = await callServerTool("team_ui_doctor_fix", { view_token: token, action });
       if (!isCurrent()) return;
       const payload = payloadOf(result);
       if (result.isError || !payload) {
         const msg = readString(readRecord(payload?.error)?.message);
-        setText(elements.doctorSummary, msg || "修复失败。");
-        showToast(msg || "修复失败。", "error");
+        setText(elements.doctorSummary, msg || t("settings.doctor.fixFailed"));
+        showToast(msg || t("settings.doctor.fixFailed"), "error");
         return;
       }
-      showToast(readString(payload.message) || "已完成修复。", "ok");
+      showToast(readString(payload.message) || t("settings.doctor.fixed"), "ok");
       const report = readRecord(payload.report);
       if (report) renderDoctorReport(report);
       void loadApproval();
     } catch {
       if (!isCurrent()) return;
-      setText(elements.doctorSummary, "修复失败。");
-      showToast("修复失败。", "error");
+      setText(elements.doctorSummary, t("settings.doctor.fixFailed"));
+      showToast(t("settings.doctor.fixFailed"), "error");
     } finally {
       if (isCurrent()) elements.doctorRunBtn.disabled = false;
     }
@@ -632,23 +633,23 @@ export function createSettingsView(ctx: ViewContext, actions: {
     if (!token || state.destroyed) return;
     const isCurrent = settingsActionGuard(token);
     elements.worktreeGcBtn.disabled = true;
-    setText(elements.boardMaintenanceNote, "正在清理残留 Worktree（不会删除任何分支）…");
+    setText(elements.boardMaintenanceNote, t("settings.worktree.cleaning"));
     try {
       const res = await callServerTool("team_ui_worktree_gc", { view_token: token });
       if (!isCurrent()) return;
       const payload = payloadOf(res);
       if (res.isError || !payload) {
-        setText(elements.boardMaintenanceNote, "Worktree 清理失败。");
-        showToast("Worktree 清理失败。", "error");
+        setText(elements.boardMaintenanceNote, t("settings.worktree.cleanupFailed"));
+        showToast(t("settings.worktree.cleanupFailed"), "error");
         return;
       }
-      const msg = readString(payload.message) || "Worktree 清理完成。";
+      const msg = readString(payload.message) || t("settings.worktree.cleanupDone");
       setText(elements.boardMaintenanceNote, msg);
       showToast(msg, "ok");
     } catch {
       if (!isCurrent()) return;
-      setText(elements.boardMaintenanceNote, "Worktree 清理失败。");
-      showToast("Worktree 清理失败。", "error");
+      setText(elements.boardMaintenanceNote, t("settings.worktree.cleanupFailed"));
+      showToast(t("settings.worktree.cleanupFailed"), "error");
     } finally {
       if (isCurrent()) elements.worktreeGcBtn.disabled = false;
     }
@@ -666,25 +667,25 @@ export function createSettingsView(ctx: ViewContext, actions: {
     state.sidecarEnableArmed = false;
     state.sidecarEnabling = true;
     elements.sidecarEnableStatus.hidden = false;
-    setText(elements.sidecarEnableStatus, "正在安全合并 ~/.gemini/config/config.json…");
+    setText(elements.sidecarEnableStatus, t("settings.sidecar.merging"));
     renderApproval();
     try {
       const result = await callServerTool("team_ui_sidecar_enable", { view_token: token });
       if (!isCurrent()) return;
       const payload = payloadOf(result);
       if (result.isError) {
-        const msg = readString(readRecord(payload?.error)?.message) || "写入配置失败，请检查 ~/.gemini/config/config.json 格式后重试。";
+        const msg = readString(readRecord(payload?.error)?.message) || t("settings.sidecar.writeFormatError");
         setText(elements.sidecarEnableStatus, msg);
         showToast(msg, "error");
       } else {
-        setText(elements.sidecarEnableStatus, "已启用 team-wake Sidecar，请重启 Antigravity 生效。");
-        showToast("已启用 Sidecar，请重启 Antigravity 生效。", "ok");
+        setText(elements.sidecarEnableStatus, t("settings.sidecar.enabledStatus"));
+        showToast(t("settings.sidecar.enabledToast"), "ok");
         void loadApproval();
       }
     } catch {
       if (!isCurrent()) return;
-      setText(elements.sidecarEnableStatus, "写入配置失败，请手动复制 JSON 配置。");
-      showToast("写入配置失败。", "error");
+      setText(elements.sidecarEnableStatus, t("settings.sidecar.writeManual"));
+      showToast(t("settings.sidecar.writeFailed"), "error");
     } finally {
       if (isCurrent()) {
         state.sidecarEnabling = false;
@@ -702,9 +703,9 @@ export function createSettingsView(ctx: ViewContext, actions: {
       const result = await callServerTool("team_ui_board_archive", { view_token: token, archived: nextArchived });
       if (!isCurrent()) return;
       if (result.isError) {
-        showToast("归档操作失败。", "error");
+        showToast(t("settings.maintenance.archiveFailed"), "error");
       } else {
-        const msg = nextArchived ? "已安全归档当前看板（历史记录已保留）。" : "已取消归档当前看板。";
+        const msg = nextArchived ? t("settings.maintenance.archived") : t("settings.maintenance.unarchived");
         setText(elements.boardMaintenanceNote, msg);
         showToast(msg, "ok");
         void recoverBoard(token);
@@ -712,7 +713,7 @@ export function createSettingsView(ctx: ViewContext, actions: {
       }
     } catch {
       if (!isCurrent()) return;
-      showToast("归档操作失败。", "error");
+      showToast(t("settings.maintenance.archiveFailed"), "error");
     }
   }
 
@@ -791,9 +792,9 @@ export function createSettingsView(ctx: ViewContext, actions: {
     if (!state.token || state.destroyed || sidecarId === undefined) return;
     try {
       await navigator.clipboard.writeText(JSON.stringify({ sidecars: { [sidecarId]: { enabled: true } } }, null, 2));
-      showToast("已复制 Sidecar JSON 配置片段。", "ok");
+      showToast(t("settings.sidecar.copied"), "ok");
     } catch {
-      showToast("复制失败，可使用一键启用或重试。", "error");
+      showToast(t("settings.sidecar.copyFailed"), "error");
     }
   });
   elements.boardArchiveBtn.addEventListener("click", () => void toggleArchiveCurrentBoard());
@@ -821,8 +822,13 @@ export function createSettingsView(ctx: ViewContext, actions: {
     avatarSettings.dispose();
   }
 
+  function refreshLocale(): void {
+    refreshAppearanceLocale();
+    renderApproval();
+  }
+
   return {
-    setHostContext, onThemeChange, showSettings, updateSettingsPanels, updateAvatarSettings,
+    refreshLocale, setHostContext, onThemeChange, showSettings, updateSettingsPanels, updateAvatarSettings,
     connectionShown, connectionLocked, acceptConnectionNavigation, finishConnectionNavigation, calibrateSurfaceStyle,
     loadApproval, loadRuntimePolicy, invalidateRuntimePolicy, promoteConfirmedWorkspaceDraft, hasUnsavedSettingsDraft, disposeSettings,
   };

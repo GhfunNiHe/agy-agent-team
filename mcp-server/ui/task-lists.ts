@@ -1,3 +1,4 @@
+import { localizeText, t } from "./i18n/index.js";
 import type { UiTask } from "../src/ui/contract.js";
 import { payloadOf } from "./snapshot-reader.js";
 import type { ViewContext } from "./view-context.js";
@@ -18,7 +19,7 @@ export function appendTaskListPages(
     const more = el("div", "task-chips");
     const current = () => section.isConnected && state.token === token && state.selectedTaskId === task.id
       && findTask(task.id)?.revision === task.revision;
-    const load = actionButton("继续显示", async () => {
+    const load = actionButton(t("board.list.loadMore"), async () => {
       if (!current() || load.disabled) return;
       load.disabled = true;
       try {
@@ -39,13 +40,14 @@ export function appendTaskListPages(
         }
         offset += page.items.length;
         const count = section.querySelector(".section-hint");
-        if (count) count.textContent = `展示 ${offset} / 共 ${total}`;
+        if (count) localizeText(count, "board.list.showing", { shown: offset, total });
         if (offset >= total) load.remove();
-        else load.textContent = `继续显示（剩余 ${total - offset}）`;
+        else localizeText(load, "board.list.loadMoreRemaining", { remaining: total - offset });
       } catch {
-        if (current()) showToast("无法继续读取，请检查任务修订后重试。", "error");
+        if (current()) showToast(t("board.list.loadFailed"), "error");
       } finally { load.disabled = false; }
     });
+    localizeText(load, "board.list.loadMore");
     section.append(more, load);
   }
 }

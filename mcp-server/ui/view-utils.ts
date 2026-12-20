@@ -1,3 +1,4 @@
+import { t } from "./i18n/index.js";
 import type { UiNode, UiSnapshot, UiTask } from "../src/ui/contract.js";
 
 export function el<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string): HTMLElementTagNameMap[K] {
@@ -35,22 +36,22 @@ export function shortId(id: string): string {
 
 export const KIND_LABEL: Record<UiNode["kind"], string> = {
   lead: "Team Lead",
-  native: "原生",
-  external: "外部",
+  get native() { return t("topology.kind.native"); },
+  get external() { return t("topology.kind.external"); },
 };
 
 export const TASK_STATUS_LABEL: Record<UiTask["status"], string> = {
-  pending: "待办",
-  in_progress: "进行中",
-  completed: "已完成",
-  blocked: "已阻塞",
-  interrupted: "已中断",
+  get pending() { return t("board.status.pending"); },
+  get in_progress() { return t("board.status.inProgress"); },
+  get completed() { return t("board.status.completed"); },
+  get blocked() { return t("board.status.blocked"); },
+  get interrupted() { return t("board.status.interrupted"); },
 };
 
 export const PLAN_STATUS_LABEL: Record<NonNullable<UiSnapshot["plan"]>["status"], string> = {
-  draft: "待审批",
-  approved: "计划已批准",
-  rejected: "计划被拒绝",
+  get draft() { return t("chrome.plan.pending"); },
+  get approved() { return t("chrome.plan.approved"); },
+  get rejected() { return t("chrome.plan.rejected"); },
 };
 
 export function compactTokens(value: number): string {

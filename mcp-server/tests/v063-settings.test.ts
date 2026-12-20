@@ -1,3 +1,4 @@
+import { t } from "../ui/i18n/index.js";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { setImmediate } from "node:timers/promises";
@@ -680,7 +681,7 @@ describe("E2-7 settings action lifetime", () => {
     const elements = new Proxy({}, { get: (_, key: string) => lists[key] ?? control(key) });
     state.approval = { settings: { sidecarId: "agent-team/team-wake" } };
     state.sidecarEnableArmed = true;
-    control("doctorSummary").textContent = "检查环境";
+    control("doctorSummary").textContent = "检查插件版本、Sidecar 与运行时控制通道、代理与配置健康度。";
     const recoverBoard = vi.fn();
     const runPoll = vi.fn();
     const view = views.createSettingsView({ ...ctx, elements }, { recoverBoard, runPoll });
@@ -746,7 +747,7 @@ describe("E2-7 settings action lifetime", () => {
     view.updateSettingsPanels();
     expect(control("doctorRunBtn").disabled).toBe(false);
     expect(control("worktreeGcBtn").disabled).toBe(false);
-    expect(control("doctorSummary").textContent).toBe("检查环境");
+    expect(control("doctorSummary").textContent).toBe("检查插件版本、Sidecar 与运行时控制通道、代理与配置健康度。");
     expect(control("boardMaintenanceNote").textContent).toBe("");
     expect(state.sidecarEnabling).toBe(false);
     expect(state.sidecarEnableArmed).toBe(false);
@@ -895,7 +896,7 @@ describe("board installs stash and restore unsent drafts per board", () => {
       readBoards: (value: unknown) => value,
       runPoll: noop, ensureModelAliases: noop, startLiveSync: vi.fn(), stopLiveSync: vi.fn(),
       renderStatus: vi.fn(), updateHeader: vi.fn(), updateSettingsPanels: vi.fn(),
-      loadApproval: noop, loadRuntimePolicy: noop, calibrateSurfaceStyle: vi.fn(async () => {}),
+      loadApproval: noop, loadRuntimePolicy: noop, calibrateSurfaceStyle: vi.fn(async () => {}), calibrateLocale: noop, saveLocalePreference: noop, t,
       resetSharedTransition: vi.fn(), setSurface: vi.fn(), finishConnectionNavigation: vi.fn(),
       invalidateRuntimePolicy: vi.fn(), closeMember: vi.fn(), freshApproval: () => ({}),
       setActivityOpen: vi.fn(), invalidateAvatarRequest: vi.fn(), clearFocus: vi.fn(),
@@ -1258,7 +1259,7 @@ describe("P1-08 a sent or cleared last draft never resurrects after a board roun
       autoFollowPollTick: 0, announce: vi.fn(), ensureAvatars: noop,
       findNode: ctx.findNode, findTask: ctx.findTask, renderMemberView: member.renderMemberView,
       renderAttentionBanner: vi.fn(), renderDrawer: vi.fn(), closeDrawer: vi.fn(),
-      loadApproval: noop, loadRuntimePolicy: noop, calibrateSurfaceStyle: vi.fn(async () => {}),
+      loadApproval: noop, loadRuntimePolicy: noop, calibrateSurfaceStyle: vi.fn(async () => {}), calibrateLocale: noop, saveLocalePreference: noop, t,
       resetSharedTransition: vi.fn(), setSurface: vi.fn(), finishConnectionNavigation: vi.fn(),
       invalidateRuntimePolicy: vi.fn(), closeMember: vi.fn(), freshApproval: () => ({}),
       setActivityOpen: vi.fn(), invalidateAvatarRequest: vi.fn(), clearFocus: vi.fn(),
@@ -3427,7 +3428,7 @@ describe("OBS-03a settings reentry and shared approval writes", () => {
       elements: f.ctx.elements, callServerTool: f.callServerTool, showToast: f.ctx.showToast,
       navigationVersion: 0, directoryVersion: 0, workspaceGeneration: 0, bootTimer: undefined,
       setBoardMenu() {}, setWorkspaceMenu() {}, showNeedsSelection() {},
-      runPoll: noop, ensureModelAliases: noop, startLiveSync() {}, stopLiveSync() {}, calibrateSurfaceStyle: noop,
+      runPoll: noop, ensureModelAliases: noop, startLiveSync() {}, stopLiveSync() {}, calibrateSurfaceStyle: noop, calibrateLocale: noop, saveLocalePreference: noop, t,
       syncComposerDraft() {},
       resetSharedTransition() {}, renderStatus() {}, updateHeader() {}, closeMember() {}, setActivityOpen() {},
       invalidateAvatarRequest() {}, clearFocus() {}, renderTopology() {}, renderBoard() {}, renderActivity() {}, pollFailures: 0,

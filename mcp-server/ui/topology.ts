@@ -1,5 +1,7 @@
+import { t } from "./i18n/index.js";
 import type { AvatarAsset, UiEdge, UiNode, UiTask } from "../src/ui/contract";
-import { TOPOLOGY_SOURCE_LABEL, topologyDisplayName, topologySubtitle } from "../src/ui/display-helpers";
+import { KIND_LABEL } from "./view-utils.js";
+import { topologyDisplayName, topologySubtitle, TOPOLOGY_SOURCE_LABEL } from "../src/ui/display-helpers";
 import { extractTurnBadge } from "./attention";
 import { STATE_COLOR, STATE_LABEL, renderAvatar } from "./avatar-view";
 export { topologyDisplayName, topologySubtitle };
@@ -64,7 +66,6 @@ const SVG = "http://www.w3.org/2000/svg";
 const RECENT_MS = 5000;
 const PACKET_TIMEOUT_MS = 1800;
 const MAX_PACKETS = 8;
-const SOURCE_LABEL = TOPOLOGY_SOURCE_LABEL;
 const TASK_PRIORITY: Record<UiTask["status"], number> = {
   in_progress: 0,
   blocked: 1,
@@ -164,7 +165,7 @@ function updateNode(
   const { card } = view;
   const focused = ownerId === node.id;
   const model = node.model_alias || node.model_name || "";
-  const source = SOURCE_LABEL[node.kind];
+  const source = node.kind === "lead" ? TOPOLOGY_SOURCE_LABEL.lead : KIND_LABEL[node.kind];
   const signature = JSON.stringify([node.label, node.state, node.accent]);
   if (view.avatarSig !== signature || view.asset !== asset) {
     view.avatarSig = signature;
@@ -180,14 +181,15 @@ function updateNode(
   card.classList.toggle("is-owner-focus", focused);
   card.classList.toggle("is-dimmed", ownerId !== null && !focused);
   card.setAttribute("aria-pressed", String(selected));
-  const description = [node.label, source, model, STATE_LABEL[node.state], task?.subject, focused && "任务负责人"].filter(Boolean).join(" · ");
+  const description = [node.label, source, model, STATE_LABEL[node.state], task?.subject, focused && t("topology.taskOwner")].filter(Boolean).join(" · ");
   card.setAttribute("aria-label", description);
   // The full identity stays reachable on hover even when the line is a short name.
   card.title = description;
 
   setText(view.name, topologyDisplayName(node));
   view.name.title = description;
-  setText(view.task, topologySubtitle(node, task));
+  const subtitle = task?.subject || (model ? topologySubtitle({ ...node, kind: "lead" }) : t("topology.noTask"));
+  setText(view.task, node.kind === "lead" ? subtitle : `${source} · ${subtitle}`);
   setText(view.elapsed, !compact && card.dataset.display !== "sprite" && active(node) ? elapsed(node.updated_at, now) : "");
   setText(view.stripTurn, compact ? extractTurnBadge(node) : "");
 }

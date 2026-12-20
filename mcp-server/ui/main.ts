@@ -1,3 +1,7 @@
+import {
+  applyStaticI18n, localizeText, LocaleCalibration, onLocaleChange, readStartupLocaleHints,
+  resolveInitialLocale, setLocale, t, type I18nKey, type LocalePreference,
+} from "./i18n/index.js";
 import { createSidecarHttpTransport, HostPostMessageTransport } from "./host-transport.js";
 import { loadAvatarPages, type LoadedAvatarPages } from "./avatar-view.js";
 import { resolveCrewCompact, budgetNotice, verifyNotice } from "./attention.js";
@@ -26,6 +30,12 @@ import { createSettingsView } from "./settings-view.js";
 const POLL_BACKOFF_MIN_MS = 1_200;
 const POLL_BACKOFF_MAX_MS = 6_000;
 const BOOTSTRAP_FALLBACK_MS = 500;
+
+const localeHints = readStartupLocaleHints();
+const initialLocale = resolveInitialLocale(localeHints);
+setLocale(initialLocale);
+applyStaticI18n();
+const localeCalibration = new LocaleCalibration(initialLocale, setLocale, localeHints);
 
 const ctx = createViewContext();
 const { state, elements, app, callServerTool, showToast, announce, avatarFor, findNode, findTask } = ctx;
@@ -70,6 +80,85 @@ const draftStash = new DraftStash();
 let navigationVersion = 0;
 let directoryVersion = 0;
 let bootTimer: number | undefined;
+
+function updateHostContext(context: Parameters<typeof setHostContext>[0]): void {
+  setHostContext(context);
+  const hint = readRecord(context)?.locale;
+  localeCalibration.updateHints({ hostLocale: hint });
+}
+
+function preferenceArgs(): Record<string, unknown> | null {
+  if (state.sidecarBridge !== null) return {};
+  return state.token ? { view_token: state.token } : null;
+}
+
+async function calibrateLocale(): Promise<void> {
+  if (state.destroyed || localeCalibration.preference !== undefined) return;
+  const args = preferenceArgs();
+  if (!args) return;
+  const request = localeCalibration.begin();
+  if (!request) return;
+  try {
+    const result = await callServerTool("team_ui_preferences_get", args);
+    if (state.destroyed || result.isError) return;
+    const preference = readRecord(payloadOf(result)?.preferences);
+    if (preference?.schemaVersion === 1 && localeCalibration.accept(request, preference.locale)) {
+      elements.displayLanguage.value = localeCalibration.preference ?? "auto";
+    }
+  } catch {
+    // A preference read must not interrupt opening a board or using the UI.
+  } finally {
+    localeCalibration.abort(request);
+  }
+}
+
+let preferenceVersion = 0;
+let queuedPreference: { locale: LocalePreference; version: number } | undefined;
+let savingPreference = false;
+
+function reportPreferenceSave(key: I18nKey): void {
+  elements.displayLanguageStatus.hidden = false;
+  localizeText(elements.displayLanguageStatus, key);
+}
+
+async function saveLocalePreference(): Promise<void> {
+  if (state.destroyed || savingPreference || !queuedPreference) return;
+  const args = preferenceArgs();
+  if (!args) {
+    reportPreferenceSave("settings.language.saveError");
+    return;
+  }
+  const { locale, version } = queuedPreference;
+  queuedPreference = undefined;
+  savingPreference = true;
+  reportPreferenceSave("settings.language.saving");
+  let saved = false;
+  try {
+    const result = await callServerTool("team_ui_preferences_save", { ...args, locale });
+    const preference = readRecord(payloadOf(result)?.preferences);
+    saved = !result.isError && preference?.schemaVersion === 1 && preference.locale === locale;
+  } catch {
+    // Keep the local choice even when the global preference could not be saved.
+  } finally {
+    savingPreference = false;
+    if (state.destroyed) return;
+    if (version === preferenceVersion) {
+      reportPreferenceSave(saved ? "settings.language.saved" : "settings.language.saveError");
+    }
+    // Serialize writes so a slow older choice cannot persist after the latest one.
+    if (queuedPreference) void saveLocalePreference();
+  }
+}
+
+function bindDisplayLanguage(): void {
+  elements.displayLanguage.addEventListener("change", () => {
+    const choice = elements.displayLanguage.value;
+    if (choice !== "auto" && choice !== "zh-CN" && choice !== "en") return;
+    localeCalibration.noteUserChoice(choice);
+    queuedPreference = { locale: choice, version: ++preferenceVersion };
+    void saveLocalePreference();
+  });
+}
 
 async function fetchSnapshot(token: string, signal: AbortSignal): Promise<UiSnapshotView> {
   const result = await callServerTool("team_ui_get_snapshot", { view_token: token }, { signal, timeout: 15_000 });
@@ -190,7 +279,7 @@ async function runPoll(): Promise<void> {
     const initial = state.snapshot === null;
     pollFailures = 0;
     applySnapshot(snapshot, initial);
-    if (recovered) showToast("连接已恢复，继续同步。", "ok");
+    if (recovered) showToast(t("chrome.sync.recovered"), "ok");
   } catch (error) {
     if (generation !== pollGeneration || token !== state.token) return;
     if (document.hidden || controller.signal.aborted) return;
@@ -201,7 +290,7 @@ async function runPoll(): Promise<void> {
       return;
     }
     pollFailures += 1;
-    showSyncError("暂时无法获取快照；未重新同步前不能操作成员。");
+    showSyncError("chrome.sync.snapshotUnavailable");
     if (state.surface === "member") renderMemberView(true);
     else renderDrawer(true);
   } finally {
@@ -250,7 +339,7 @@ function renderTopology(): void {
   const compact = state.viewMode === "tasks" || (state.viewMode === "split" && state.crewCompact);
   elements.topologyPanel.dataset.compact = String(compact);
   elements.topologyCompactBtn.setAttribute("aria-pressed", String(compact));
-  const toggleLabel = compact ? "展开成员拓扑" : "收起为紧凑成员条";
+  const toggleLabel = compact ? t("topology.expand") : t("topology.collapse");
   elements.topologyCompactBtn.setAttribute("aria-label", toggleLabel);
   elements.topologyCompactBtn.title = toggleLabel;
   elements.splitter.hidden = state.viewMode !== "split" || compact;
@@ -266,6 +355,39 @@ function renderBoard(): void {
     focusedTaskId: state.focusTaskId,
     ...(state.snapshot === null ? {} : { taskCount: state.snapshot.task_count }),
   });
+}
+
+/** Repaint the MVP chrome, not the member, drawer or connection editors. */
+function refreshLocale(): void {
+  const focused = document.activeElement;
+  const controls = "button, a[href], [tabindex]";
+  const repaintRoots = [elements.attentionBanner, elements.statsPopover, elements.statusLayer,
+    elements.approvalBlock, elements.approvalNote, elements.boardMenu, elements.workspaceMenu];
+  const focusRoot = repaintRoots.find(root => root.contains(focused));
+  const focusIndex = focusRoot ? [...focusRoot.querySelectorAll(controls)].indexOf(focused!) : -1;
+  const scrollNodes = new Set<HTMLElement>([elements.stage, elements.board, ...repaintRoots]);
+  for (let ancestor = focused?.parentElement; ancestor; ancestor = ancestor.parentElement) scrollNodes.add(ancestor);
+  const scroll = [...scrollNodes].map(node => [node, node.scrollLeft, node.scrollTop] as const);
+
+  applyStaticI18n();
+  settings.refreshLocale();
+  renderTopology();
+  taskBoardView.refreshLocale();
+  renderAttentionBanner();
+  renderActivity();
+  renderStatus();
+  updateHeader();
+  if (elements.boardSwitcher.dataset.open === "true") setBoardMenu(true);
+  else if (elements.workspaceSwitcher.dataset.open === "true") setWorkspaceMenu(true);
+  if (focused instanceof HTMLElement && document.activeElement !== focused) {
+    const next = focused.isConnected ? focused : focusRoot?.querySelectorAll<HTMLElement>(controls)[focusIndex];
+    next?.focus({ preventScroll: true });
+  }
+  for (const [node, left, top] of scroll) {
+    if (node.scrollLeft !== left) node.scrollLeft = left;
+    if (node.scrollTop !== top) node.scrollTop = top;
+  }
+  state.liquidGlass?.syncAllPills(true);
 }
 
 async function ensureModelAliases(): Promise<void> {
@@ -353,6 +475,8 @@ function installBoardResult(result: unknown): boolean {
       }
       // Bootstrap may report a surface style saved elsewhere; adopt it once per board.
       void calibrateSurfaceStyle();
+      if (state.sidecarBridge === null) void calibrateLocale();
+      void saveLocalePreference();
     } else {
       state.workspaceRoot = workspaceRoot || state.workspaceRoot;
     }
@@ -366,10 +490,10 @@ function installBoardResult(result: unknown): boolean {
     if (switchedWorkspace && activeRoot) state.workspaceRoot = activeRoot;
     if (!state.token || switchedWorkspace) {
       showNeedsSelection(switchedWorkspace
-        ? "已切换到当前项目，暂无进行中看板。可点「显示归档」查看历史看板，或在对话中创建新任务。"
+        ? "chrome.recover.projectEmpty"
         : state.sidecarBridge !== null
-          ? "当前工作区没有可恢复的看板。打开或创建看板后再试。"
-          : "没有可自动恢复的看板。请从顶部菜单选择项目或看板，点「显示归档」查看历史，或点「重试」。");
+          ? "chrome.recover.workspaceEmpty"
+          : "chrome.recover.none");
     } else updateHeader();
     return true;
   }
@@ -570,7 +694,7 @@ async function recoverBoard(boundToken?: string): Promise<void> {
     }
     if (reply && installBoardResult(result)) return;
   } catch { /* The host can reject a background call; allow manual recovery. */ }
-  if (request.current() && !state.token) showNeedsSelection("无法自动恢复，请重试或在对话中打开看板。");
+  if (request.current() && !state.token) showNeedsSelection("chrome.recover.retry");
 }
 
 function requestBoardSelection(option: BoardSummary): void {
@@ -606,7 +730,7 @@ async function switchWorkspace(workspaceRoot: string): Promise<void> {
   finally {
     finishBoardSelection(version);
   }
-  if (!state.destroyed && version === navigationVersion) showToast("无法切换到该项目。", "error");
+  if (!state.destroyed && version === navigationVersion) showToast(t("chrome.workspace.switchFailed"), "error");
 }
 
 async function selectBoard(option: BoardSummary, opts: { manual?: boolean } = {}): Promise<void> {
@@ -632,7 +756,7 @@ async function selectBoard(option: BoardSummary, opts: { manual?: boolean } = {}
   finally {
     finishBoardSelection(version);
   }
-  if (!state.destroyed && version === navigationVersion) showToast("无法切换到该看板。", "error");
+  if (!state.destroyed && version === navigationVersion) showToast(t("chrome.board.switchFailed"), "error");
 }
 
 function handleToolResult(result: unknown): void {
@@ -696,7 +820,7 @@ function clearSessionState(): void {
   renderActivity();
 }
 
-function showNeedsSelection(message: string): void {
+function showNeedsSelection(message: I18nKey): void {
   stopPolling();
   state.statusKind = "needs_selection";
   state.statusMessage = message;
@@ -704,7 +828,7 @@ function showNeedsSelection(message: string): void {
   updateHeader();
 }
 
-function showSyncError(message: string): void {
+function showSyncError(message: I18nKey): void {
   state.statusKind = "error";
   state.statusMessage = message;
   renderStatus();
@@ -719,7 +843,7 @@ function applySnapshot(snapshot: UiSnapshotView, initial: boolean): void {
   state.snapshot = snapshot;
   state.boardId = snapshot.board_id || state.boardId;
   state.statusKind = "none";
-  state.statusMessage = "";
+  state.statusMessage = null;
   if (!prevSnapshot || prevSnapshot.board_id !== snapshot.board_id) {
     // A board switch can reuse the workspace, board-scoped IDs and Sidecar view token;
     // advance the generation so the newly installed board never inherits old state.
@@ -730,7 +854,7 @@ function applySnapshot(snapshot: UiSnapshotView, initial: boolean): void {
   const plan = snapshot.plan;
   if (prior && plan?.status === "approved" && (prior.status !== "approved" || prior.revision < plan.revision)) {
     showToast("计划已批准 · v" + plan.revision + " · " + plan.task_count + " 项", "ok");
-    announce("计划已批准。");
+    announce(t("chrome.plan.approvedAnnouncement"));
   }
   // 4 Key-Event Lightweight Toasts (only on transitions, zero noise on routine logs)
   if (prevSnapshot && prevSnapshot.board_id === snapshot.board_id) {
@@ -739,9 +863,9 @@ function applySnapshot(snapshot: UiSnapshotView, initial: boolean): void {
     } else if ((snapshot.blocked_verify_count ?? 0) > (prevSnapshot.blocked_verify_count ?? 0)) {
       showToast(verifyNotice(snapshot, prevSnapshot), "error");
     } else if ((snapshot.interrupted_count ?? 0) > (prevSnapshot.interrupted_count ?? 0)) {
-      showToast("有任务中断，请核对负责人、工作目录和上次输出后再恢复或改派。", "info");
+      showToast(t("board.task.interruptedToast"), "info");
     } else if (snapshot.all_completed === true && prevSnapshot.all_completed !== true) {
-      showToast("当前看板全部任务已完成。", "ok");
+      showToast(t("board.task.allDone"), "ok");
     }
   }
   if (state.standaloneMember !== null && state.surface !== "member") {
@@ -761,7 +885,7 @@ function applySnapshot(snapshot: UiSnapshotView, initial: boolean): void {
   renderActivity();
   renderStatus();
   updateHeader();
-  if (initial) announce("看板已连接。");
+  if (initial) announce(t("chrome.sync.connected"));
   updateAvatarSettings();
   void ensureAvatars();
   autoFollowPollTick += 1;
@@ -930,7 +1054,12 @@ function updateWidth(): void {
   const prevWidth = elements.app.dataset.width;
   const nextWidth = width < 480 ? "tight" : width < 760 ? "narrow" : "wide";
   elements.app.dataset.width = nextWidth;
-  if (nextWidth !== prevWidth) updateHeader();
+  if (nextWidth !== prevWidth) {
+    elements.app.dataset.compact = String(nextWidth === "tight");
+    applyStaticI18n(elements.app);
+    taskBoardView.refreshLocale();
+    updateHeader();
+  }
   const nextCompact = resolveCrewCompact(width, state.crewCompactOverride);
   if (nextCompact !== state.crewCompact) {
     state.crewCompact = nextCompact;
@@ -988,7 +1117,9 @@ async function boot(): Promise<void> {
   renderActivity();
   renderStatus();
   updateHeader();
-  setHostContext(undefined);
+  updateHostContext(undefined);
+  const stopLocaleRefresh = onLocaleChange(refreshLocale);
+  bindDisplayLanguage();
   for (const button of elements.viewModeButtons) {
     button.addEventListener("click", () => setViewMode(button.dataset.viewMode as ViewMode));
   }
@@ -1032,6 +1163,7 @@ async function boot(): Promise<void> {
   const teardownAll = () => {
     if (state.destroyed) return;
     state.destroyed = true;
+    stopLocaleRefresh();
     drawer.dispose();
     document.removeEventListener(MANUAL_WORKTREE_EVENT, syncManualControls);
     resetSharedTransition();
@@ -1052,6 +1184,7 @@ async function boot(): Promise<void> {
 
   if (state.sidecarMode) {
     state.sidecarBridge = createSidecarHttpTransport();
+    void calibrateLocale();
     stopSidecarHostEvents = state.sidecarBridge.onHostEvent({
       onThemeChange,
       onConversationChange: (conversationId) => {
@@ -1093,7 +1226,7 @@ async function boot(): Promise<void> {
     return;
   }
 
-  app.onhostcontextchanged = (context) => setHostContext(app.getHostContext() ?? context);
+  app.onhostcontextchanged = (context) => updateHostContext(app.getHostContext() ?? context);
   app.ontoolresult = handleToolResult;
   app.onteardown = async () => {
     teardownAll();
@@ -1102,10 +1235,10 @@ async function boot(): Promise<void> {
   const started = performance.now();
   try {
     await app.connect(new HostPostMessageTransport(window.parent, window.parent));
-    setHostContext(app.getHostContext());
+    updateHostContext(app.getHostContext());
     if (!state.token && !state.destroyed) bootTimer = window.setTimeout(() => void recoverBoard(), Math.max(0, BOOTSTRAP_FALLBACK_MS - (performance.now() - started)));
   } catch {
-    showNeedsSelection("无法连接宿主，请重新打开 Agent Team 面板。");
+    showNeedsSelection("chrome.sync.hostUnavailable");
   }
 }
 

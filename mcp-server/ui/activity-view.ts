@@ -3,6 +3,7 @@ import { glideChoice, togglePopover } from "./interaction-motion.js";
 import type { UiEvent } from "../src/ui/contract.js";
 import { ACTIVITY_FILTER_OPTIONS, filterActivityEvents } from "./attention.js";
 import { actionButton, el, formatClock, formatLogTime, setText } from "./view-utils.js";
+import { applyStaticI18n, getLocale, localizeText, t } from "./i18n/index.js";
 
 export function createActivityView(ctx: ViewContext, actions: {
   focusTask(id: string): void;
@@ -14,12 +15,12 @@ export function createActivityView(ctx: ViewContext, actions: {
   const list = el("div", "activity-scroll");
   list.tabIndex = 0;
   list.setAttribute("role", "log");
-  list.setAttribute("aria-label", "团队实时动态记录");
+  list.setAttribute("data-i18n-aria", "chrome.activity.region");
   const filterBar = el("div", "activity-member-filters");
   filterBar.setAttribute("role", "group");
-  filterBar.setAttribute("aria-label", "按角色筛选实时动态");
+  filterBar.setAttribute("data-i18n-aria", "chrome.activity.filter");
   const filters = ACTIVITY_FILTER_OPTIONS.map(option => {
-    const button = actionButton(option.label, () => {
+    const button = actionButton("", () => {
       if (option.id === state.activityMemberFilter) return;
       const previous = filterBar.querySelector('[aria-pressed="true"]')?.getBoundingClientRect();
       state.activityMemberFilter = option.id;
@@ -27,10 +28,16 @@ export function createActivityView(ctx: ViewContext, actions: {
       button.focus({ preventScroll: true });
       glideChoice(filterBar, previous);
     }, "activity-member-chip");
+    const label = el("span");
+    localizeText(label, option.labelKey);
+    button.setAttribute("data-i18n-aria", option.labelKey);
+    button.setAttribute("data-i18n-title", option.labelKey);
+    button.append(label);
     filterBar.append(button);
     return { id: option.id, button };
   });
   elements.activityList.append(filterBar, list);
+  applyStaticI18n(elements.activityList);
   let lastGroup = "";
   let lastSignature = "";
 
@@ -56,7 +63,7 @@ export function createActivityView(ctx: ViewContext, actions: {
     const events = state.snapshot?.events ?? [];
     const nodes = state.snapshot?.nodes ?? [];
     const latest = events.at(-1);
-    const summary = latest ? formatClock(latest.at).slice(0, 5) + " " + activityDescription(latest) : "暂无团队事件";
+    const summary = latest ? formatClock(latest.at).slice(0, 5) + " " + activityDescription(latest) : t("chrome.activity.empty");
     setText(elements.activitySummary, summary);
     elements.activitySummary.title = summary;
     elements.activityDot.dataset.kind = latest?.kind ?? "";
@@ -69,7 +76,7 @@ export function createActivityView(ctx: ViewContext, actions: {
     const filteredEvents = filterActivityEvents(events, nodes, state.snapshot?.tasks ?? [], activeFilter);
     const descriptions = filteredEvents.map(activityDescription);
     const group = JSON.stringify([state.token, state.boardId, activeFilter]);
-    const key = JSON.stringify([group, filteredEvents, descriptions]);
+    const key = JSON.stringify([group, getLocale(), filteredEvents, descriptions]);
     if (lastSignature === key) return;
     lastSignature = key;
     for (const { id, button } of filters) {
@@ -87,7 +94,7 @@ export function createActivityView(ctx: ViewContext, actions: {
 
     if (!filteredEvents.length) {
       const empty = el("div", "activity-empty");
-      empty.textContent = activeFilter !== "all" ? "该分类暂无匹配事件" : "暂无团队事件";
+      empty.textContent = t(activeFilter === "all" ? "chrome.activity.empty" : "chrome.activity.emptyFiltered");
       rows.append(empty);
     }
     for (let i = filteredEvents.length - 1; i >= 0; i -= 1) {

@@ -80,6 +80,8 @@
         "team_ui_boards_cleanup": { "eager": false },
         "team_ui_runtime_policy_get": { "eager": false },
         "team_ui_runtime_policy_save": { "eager": false },
+        "team_ui_preferences_get": { "eager": false },
+        "team_ui_preferences_save": { "eager": false },
         "team_ui_doctor": { "eager": false },
         "team_ui_doctor_fix": { "eager": false },
         "team_ui_worktree_check": { "eager": false },

@@ -1,3 +1,4 @@
+import { ZH_CN } from "../ui/i18n/locales/zh-CN.js";
 /**
  * Antigravity Agent Team v0.5.2 — Liquid Glass 2.0 & UX Polish Acceptance Tests.
  */
@@ -108,8 +109,11 @@ describe("v0.5.2 — Attention dismiss, error summary & member recovery banner",
   });
 
   it("labels the collapsed multi-item dismiss action 忽略全部 while single and expanded rows stay 忽略", () => {
-    expect(CHROME_TS).toContain('items.length > 1 && !state.attentionExpanded ? "忽略全部" : "忽略"');
-    expect(CHROME_TS).toContain("忽略全部待处理项");
+    expect(CHROME_TS).toContain('items.length > 1 && !state.attentionExpanded ? t("attention.dismissAll") : t("attention.dismiss")');
+    expect(ZH_CN["attention.dismissAll"]).toBe("忽略全部");
+    expect(ZH_CN["attention.dismiss"]).toBe("忽略");
+    expect(CHROME_TS).toContain('t("attention.dismissAllHint")');
+    expect(ZH_CN["attention.dismissAllHint"]).toBe("忽略全部待处理项");
     expect(CHROME_TS).not.toContain('"全部忽略"');
 
     const draft = (revision: number) => collectAttentionItems({
@@ -275,8 +279,9 @@ describe("v0.5.2 — Token bar proportion, layout toggle copy, compact split & n
   });
 
   it("renames board layout toggle to clear dual-state copy (看板视图 / 列表视图)", () => {
-    expect(BOARD_VIEW_TS).toContain("看板视图");
-    expect(BOARD_VIEW_TS).toContain("列表视图");
+    expect(BOARD_VIEW_TS).toContain('isKanban ? t("board.layout.kanban") : t("board.layout.list")');
+    expect(ZH_CN["board.layout.kanban"]).toBe("看板视图");
+    expect(ZH_CN["board.layout.list"]).toBe("列表视图");
     expect(TASK_BOARD_HTML).toContain("列表视图");
     expect(TASK_BOARD_HTML).not.toContain(">三列<");
   });

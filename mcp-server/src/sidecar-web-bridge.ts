@@ -77,6 +77,7 @@ import {
 } from "./ui/board-recovery.js";
 import { AVATAR_KEY_PATTERN, AVATAR_PACK_ID_PATTERN, AVATAR_PACK_LIMITS } from "./ui/contract.js";
 import { buildUiSnapshot, readPlanDetail, readTaskListPage } from "./ui/snapshot.js";
+import { readUiPreferences, saveUiPreferences, uiPreferencesGetArgs, uiPreferencesSaveArgs } from "./ui/preferences.js";
 import { getScopedTaskDiff, normalizeDiffFilePath } from "./ui/task-diff.js";
 
 /** Default directory of the Antigravity brain (native transcripts). */
@@ -1311,6 +1312,18 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
         case "team_ui_web_config_delete":
         case "team_ui_web_config_test":
           return webSettings(name, values, context);
+        case "team_ui_preferences_get":
+        case "team_ui_preferences_save": {
+          // /api/tool authenticates the Aux Pane session. The view adapter may
+          // also attach board context, but preferences never depend on a board.
+          const { view_token: _view, workspace_root: _root, board_id: _board, ...payload } = values;
+          if (name === "team_ui_preferences_get") {
+            validateExternal(uiPreferencesGetArgs, payload);
+            return { preferences: readUiPreferences(home) };
+          }
+          const selection = validateExternal(uiPreferencesSaveArgs, payload);
+          return { preferences: await saveUiPreferences(selection, home) };
+        }
         case "team_ui_runtime_policy_get": {
           const root = requireRoot(values.workspace_root);
           const scope = requireScope(values.scope);

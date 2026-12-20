@@ -1417,3 +1417,19 @@ button > .choice-glide { inset: 0; border-radius: inherit; z-index: -1; }
   .workspace-trigger-label { max-width: 9ch; }
   .cost-stats { max-width: 12ch; }
 }
+
+/* English labels in the Aux Pane should not widen the viewport. Keep the tabs
+   in their existing horizontal scroll track and let long action labels wrap. */
+html[lang="en"] .app:is([data-width="tight"], [data-width="narrow"]) :is(.header-board-pill, .view-mode, .settings-tabs, .mode-switch, #display-language) {
+  min-width: 0;
+  max-width: 100%;
+}
+html[lang="en"] .app[data-width="tight"] .view-mode button { padding-inline: 5px; }
+html[lang="en"] .app[data-width="tight"] .follow-latest { flex-shrink: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+html[lang="en"] .app[data-width="tight"] .settings-tab { flex: 0 0 auto; padding-inline: 7px; }
+html[lang="en"] .app[data-width="tight"] :is(.view-settings, .status-actions, .attention-actions) :is(.mode-btn, .btn) {
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}

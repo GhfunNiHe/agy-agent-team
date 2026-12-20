@@ -1,3 +1,4 @@
+import { ZH_CN } from "../ui/i18n/locales/zh-CN.js";
 import { EventEmitter } from "node:events";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -284,9 +285,12 @@ describe("v0.6.3: real persisted state → wire JSON → browser reader", () => 
     expect(DRAWER_TS).toContain("expected_revision: revision");
     expect(REVIEW_TS).toContain("不能提交人工判词");
     expect(DRAWER_TS).toContain("reviewEligibilityHint(eligibility)");
-    expect(SETTINGS_TS).toContain("全局 strict 是审批下限");
-    expect(SETTINGS_TS).toContain("配置错误：审批配置读取失败或值无效，已按 strict 处理");
-    expect(SETTINGS_TS).toContain("可信宿主 env 覆盖");
+    expect(SETTINGS_TS).toContain('t("settings.approval.floorConstraint")');
+    expect(ZH_CN["settings.approval.floorConstraint"]).toContain("全局 strict 是审批下限");
+    expect(SETTINGS_TS).toContain('t("settings.approval.failedClosed")');
+    expect(ZH_CN["settings.approval.failedClosed"]).toContain("配置错误：审批配置读取失败或值无效，已按 strict 处理");
+    expect(SETTINGS_TS).toContain('t("settings.approval.envInvalid")');
+    expect(ZH_CN["settings.approval.envInvalid"]).toContain("可信宿主 env 覆盖");
     expect(SETTINGS_TS).toContain("block.replaceChildren(current, scopes, controls, hint)");
     expect(DRAWER_TS).not.toContain("请由 Lead 核对独立审阅结果后记录判词");
     expect(DRAWER_TS).not.toContain("若审阅者已断线");
@@ -560,8 +564,7 @@ describe("P2-3: board task list truncation notice", () => {
     expect(boardViewTs).toContain("const total = state.taskCount ?? state.tasks.length;");
     expect(boardViewTs).toContain("const capped = total > state.tasks.length;");
     expect(boardViewTs).toContain("truncated.hidden = !capped;");
-    expect(boardViewTs).toContain("当前仅展示 ");
-    expect(boardViewTs).toContain("已达看板单次展示上限");
+    expect(boardViewTs).toContain('t("board.list.capped", { shown: state.tasks.length, total })');
     expect(boardViewTs).not.toContain("innerHTML");
     expect(boardViewTs).not.toContain("outerHTML");
 
@@ -616,6 +619,7 @@ describe("P2-3: board task list truncation notice", () => {
       }
       setAttribute(name: string, value: string) { this.attrs.set(name, value); }
       getAttribute(name: string) { return this.attrs.get(name) ?? null; }
+      closest() { return null; }
       addEventListener() {}
       removeEventListener() {}
       append(...nodes: Array<FakeEl | string>) {

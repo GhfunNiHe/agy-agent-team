@@ -1,10 +1,11 @@
+import { t, type I18nKey } from "./i18n/index.js";
 import { App } from "@modelcontextprotocol/ext-apps";
-import { canSendHostMessage, deliverHostMessage, HOST_MESSAGE_UNAVAILABLE, isSidecarWebUi, parseStandaloneMemberRoute, type SidecarHostBridge } from "./host-transport.js";
+import { canSendHostMessage, deliverHostMessage, isSidecarWebUi, parseStandaloneMemberRoute, type SidecarHostBridge } from "./host-transport.js";
 import { resolveAvatar, type LoadedAvatarPages, type ResolvedAvatar } from "./avatar-view.js";
 import { type TranscriptTab } from "./transcript.js";
 import { type LiquidGlassEngine, type UiSurfaceStyle } from "./liquid-glass.js";
 import { resolveCrewCompact, type ActivityFilterMode } from "./attention.js";
-import { type ApprovalState, type BoardSummary, type UiSnapshotView, type WorkspaceOption } from "./snapshot-reader.js";
+import { type ApprovalState as SnapshotApprovalState, type BoardSummary, type UiSnapshotView, type WorkspaceOption } from "./snapshot-reader.js";
 import { PLUGIN_VERSION, type UiNode, type UiTask } from "../src/ui/contract.js";
 import { must, clamp, actionButton } from "./view-utils.js";
 import { readManualWorktreePreference } from "./worktree-preference.js";
@@ -56,7 +57,8 @@ function savedCrewCompactOverride(): boolean | null {
   return null;
 }
 
-export const freshApproval = (): ApprovalState => ({ status: "unknown", settings: null, scope: "global", saving: false, message: "" });
+export type ApprovalState = Omit<SnapshotApprovalState, "message"> & { message: I18nKey | null };
+export const freshApproval = (): ApprovalState => ({ status: "unknown", settings: null, scope: "global", saving: false, message: null });
 
 interface ToolCallReply {
   isError?: boolean;
@@ -125,7 +127,7 @@ export function createViewContext() {
     sending: false,
     relaySending: false,
     statusKind: "loading" as "none" | "loading" | "needs_selection" | "error",
-    statusMessage: "",
+    statusMessage: null as I18nKey | null,
     viewMode: savedViewMode(),
     activityOpen: false,
     topSize: clamp(Number(readStored(TOP_SIZE_KEY)) || DEFAULT_TOP_SIZE, MIN_TOP_SIZE, MAX_TOP_SIZE),
@@ -188,6 +190,8 @@ export function createViewContext() {
     appearanceSwitch: must(document, "#appearance-switch"),
     appearanceButtons: [...document.querySelectorAll<HTMLButtonElement>("[data-surface-style]")],
     appearanceStatus: must(document, "#appearance-status"),
+    displayLanguage: must<HTMLSelectElement>(document, "#display-language"),
+    displayLanguageStatus: must(document, "#display-language-status"),
     themeModeSwitch: must(document, "#theme-mode-switch"),
     themeModeButtons: [...document.querySelectorAll<HTMLButtonElement>("[data-theme-choice]")],
     themeDetectStatus: must(document, "#theme-detect-status"),
@@ -276,7 +280,7 @@ export function createViewContext() {
     text.textContent = message;
     elements.toast.append(text);
     if (undo) {
-      const undoBtn = actionButton(undo.label ?? "撤销", () => {
+      const undoBtn = actionButton(undo.label ?? t("common.undo"), () => {
         elements.toast.hidden = true;
         if (toastTimer !== null) { window.clearTimeout(toastTimer); toastTimer = null; }
         undo.onUndo();
@@ -294,13 +298,13 @@ export function createViewContext() {
 
   async function sendHostMessage(text: string): Promise<void> {
     if (!canSendHostMessage(app, state.sidecarBridge)) {
-      showToast(HOST_MESSAGE_UNAVAILABLE, "error");
+      showToast(t("chrome.sync.messageUnavailable"), "error");
       return;
     }
     try {
       if (!await deliverHostMessage(app, state.sidecarBridge, text)) throw new Error("unavailable");
     } catch {
-      showToast("宿主连接不可用，无法联系 lead。", "error");
+      showToast(t("chrome.sync.leadUnavailable"), "error");
     }
   }
 

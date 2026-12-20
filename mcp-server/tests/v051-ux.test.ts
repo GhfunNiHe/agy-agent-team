@@ -1,3 +1,4 @@
+import { ZH_CN } from "../ui/i18n/locales/zh-CN.js";
 /**
  * Antigravity Agent Team v0.5.1 — UX Architecture Upgrade Acceptance Tests (M0–M5).
  */
@@ -266,8 +267,10 @@ describe("v0.5.1 M4 — Compact Crew Strip responsive behavior & turn badge", ()
 describe("v0.5.1 M5 — Task card contextual actions & member fixed composer bar", () => {
   it("wires contextual task card actions and member fixed composer with optimistic banner", () => {
     expect(BOARD_VIEW_TS).toContain("task-ctx-action");
-    expect(BOARD_VIEW_TS).toContain("查看 Diff");
-    expect(BOARD_VIEW_TS).toContain("继续 / 介入");
+    expect(BOARD_VIEW_TS).toContain('t("board.task.diff")');
+    expect(ZH_CN["board.task.diff"]).toBe("查看 Diff");
+    expect(BOARD_VIEW_TS).toContain('t("board.task.intervene")');
+    expect(ZH_CN["board.task.intervene"]).toBe("继续 / 介入");
     expect(BOARD_VIEW_TS).toContain("task-ctx-badge");
     expect(TASK_BOARD_HTML).toContain('id="member-actions"');
     expect(MEMBER_TS).toContain("member-optimistic-banner");

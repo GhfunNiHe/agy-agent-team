@@ -97,6 +97,8 @@ export interface TaskDiffResult {
   message?: string;
   files: TaskDiffFile[];
   stat: string;
+  /** True when the stat was cut at the byte cap. */
+  stat_truncated?: boolean;
   patch: string;
   /** True when the patch was cut at the byte cap. */
   truncated: boolean;
@@ -355,7 +357,7 @@ function parsePorcelain(stdout: string, sanitize: Sanitize) {
   return result;
 }
 
-function filterStat(stdout: string, sanitize: Sanitize): string {
+function filterStat(stdout: string, sanitize: Sanitize): Pick<TaskDiffResult, "stat" | "stat_truncated"> {
   const lines: string[] = [];
   let bytes = 0;
   for (const line of stdout.split(/\r?\n/u)) {
@@ -368,12 +370,12 @@ function filterStat(stdout: string, sanitize: Sanitize): string {
     const size = Buffer.byteLength(redacted, "utf8") + 1;
     if (bytes + size > TASK_DIFF_STAT_MAX_BYTES) {
       lines.push("… (stat 已截断)");
-      break;
+      return { stat: lines.join("\n"), stat_truncated: true };
     }
     lines.push(redacted);
     bytes += size;
   }
-  return lines.join("\n").trimEnd();
+  return { stat: lines.join("\n").trimEnd() };
 }
 
 /** Drops whole `diff --git` blocks whose target is a protected path. */
@@ -579,7 +581,7 @@ async function readDiff(
   const stats = await diff("--stat");
   if (stats.some((run) => run.aborted)) return emptyResult(taskId, scoped, ABORTED_MESSAGE);
   const statOk = stats.every((run) => run.ok);
-  const stat = statOk ? filterStat(stats.map((run) => run.stdout).join(""), sanitize) : "";
+  const stat = statOk ? filterStat(stats.map((run) => run.stdout).join(""), sanitize) : { stat: "" };
   const patches = statOk ? await diff("--patch") : [];
   if (patches.some((run) => run.aborted)) return emptyResult(taskId, scoped, ABORTED_MESSAGE);
   const incomplete = !statOk || patches.some((run) => !run.ok);
@@ -593,7 +595,7 @@ async function readDiff(
     task_id: taskId,
     scoped,
     ...parsePorcelain(status.stdout, sanitize),
-    stat,
+    ...stat,
     patch,
     truncated,
     available: true,

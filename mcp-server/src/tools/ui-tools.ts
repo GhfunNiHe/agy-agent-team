@@ -26,6 +26,7 @@ import {
   PLUGIN_VERSION, UI_MIME_TYPE, UI_NAME, UI_RESOURCE_URI, type AvatarSettings, type UiNode,
 } from '../ui/contract.js';
 import { boardFields, describeTool, externalMemberId, toolResult, validateExternal } from './shared.js';
+import { readUiPreferences, saveUiPreferences, uiPreferencesSaveArgs } from '../ui/preferences.js';
 import type { ToolContext } from './context.js';
 import { opaqueViewToken, uiBoundArgs, uiResult, uiScopeArgs, uiTaskId } from './ui-common.js';
 import { controlTools, registerUiControls } from './ui-controls.js';
@@ -51,6 +52,7 @@ const uiSelectBoardArgs = z.strictObject({
   view_token: opaqueViewToken.optional(),
 });
 const uiApprovalSaveArgs = uiBoundArgs.extend({ scope: z.enum(['workspace', 'global']).default('global'), mode: z.enum(APPROVAL_MODES) });
+const uiBoundPreferencesSaveArgs = uiBoundArgs.extend(uiPreferencesSaveArgs.shape);
 const uiBoundPlanDecideArgs = uiBoundArgs.extend(uiPlanDecideArgs.shape);
 const uiBoundTaskReviewArgs = uiBoundArgs.extend(uiTaskReviewArgs.shape);
 const uiTranscriptArgs = uiBoundArgs.extend({
@@ -168,6 +170,8 @@ export const uiTools: Tool[] = [
   { ...describeTool('team_ui_select_board', 'Select an available board and issue a view token.', uiSelectBoardArgs), _meta: appOnly },
   { ...describeTool('team_ui_approval_get', 'Read effective and saved approval modes.', uiBoundArgs, true), _meta: appOnly },
   { ...describeTool('team_ui_approval_save', 'Save scoped approval mode.', uiApprovalSaveArgs), _meta: appOnly },
+  { ...describeTool('team_ui_preferences_get', 'Read global UI preferences.', uiBoundArgs, true), _meta: appOnly },
+  { ...describeTool('team_ui_preferences_save', 'Save the global UI language preference.', uiBoundPreferencesSaveArgs), _meta: appOnly },
   { ...describeTool('team_ui_plan_decide', 'Decide an exact draft revision from the bound board UI.', uiBoundPlanDecideArgs), _meta: appOnly },
   { ...describeTool('team_ui_task_review', 'Record a verdict for an eligible task revision from the bound board UI.', uiBoundTaskReviewArgs), _meta: appOnly },
   { ...describeTool('team_ui_get_avatars', 'Load active avatar page.', uiAvatarPlaneArgs, true), _meta: appOnly },
@@ -896,6 +900,16 @@ export function registerUiTools(context: ToolContext) {
             ? await runtime.memberTranscriptBefore(board, args.member_id, args.before_index, args.limit)
             : await runtime.memberTranscript(board, args.member_id, args.after_index, args.limit);
         return uiResult({ ...page }, { text: { entry_count: page.entries.length, has_more: page.has_more, has_older: page.has_older, first_index: page.first_index, latest_index: page.latest_index } });
+      }
+      case 'team_ui_preferences_get': {
+        const { view_token } = validateExternal(uiBoundArgs, rawArgs);
+        requireView(view_token);
+        return uiResult({ preferences: readUiPreferences() });
+      }
+      case 'team_ui_preferences_save': {
+        const { view_token, locale } = validateExternal(uiBoundPreferencesSaveArgs, rawArgs);
+        requireView(view_token);
+        return uiResult({ preferences: await saveUiPreferences({ locale }) });
       }
       case 'team_ui_runtime_policy_get': {
         const args = validateExternal(uiScopeArgs, rawArgs);

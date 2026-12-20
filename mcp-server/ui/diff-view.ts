@@ -221,7 +221,7 @@ function summarize(payload: Payload) {
   const stats = statCounts(stat);
   // The two Git invocations can abbreviate the same path differently. Never
   // attribute a single row to both parts if the stat is ambiguous or capped.
-  if (splitPatch && (!stats.total || stat.endsWith("… (stat 已截断)")
+  if (splitPatch && (!stats.total || payload.stat_truncated === true || stat.endsWith("… (stat 已截断)")
     || stats.names.some(aliases => aliases.some(name => name.startsWith("..."))))) {
     stats.paths.clear();
     stats.total = undefined;

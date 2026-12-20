@@ -9,6 +9,8 @@ import {
 } from "./worktree-intent.js";
 
 type Busy = "idle" | "checking" | "merging";
+type StatusKind = "notice" | "checking_preflight";
+type FailureKind = "timeout" | "uncertain" | "failed";
 
 interface ArmedConfirmation {
   target: WorktreeTarget;
@@ -19,6 +21,7 @@ interface ArmedConfirmation {
 interface Controls {
   wrap: HTMLElement;
   status: HTMLElement;
+  statusKind: StatusKind;
   strategy: HTMLSelectElement;
   checkBtn: HTMLButtonElement;
   mergeBtn: HTMLButtonElement;
@@ -47,40 +50,54 @@ function liveToken(ctx: ViewContext, workspaceRoot: string, boardId: string, gen
   return state.token ?? null;
 }
 
-/** A timed-out merge call must be verified, never retried or force-rolled back. */
-function timeoutFailure(error: unknown): boolean {
-  const record = readRecord(error);
-  const details = readRecord(record?.details);
-  if (record?.timed_out === true || record?.timeout === true || details?.timed_out === true || details?.timeout === true) {
-    return true;
-  }
-  const code = readString(record?.code);
-  const name = readString(record?.name) || (error instanceof Error ? error.name : "");
-  if (/timeout|timed.?out/iu.test(code) || /timeout|timed.?out/iu.test(name)) return true;
-  const message = readString(record?.message) || (error instanceof Error ? error.message : "");
-  return /timeout|timed out|超时/iu.test(message);
-}
+const TIMEOUT_CODE_RE = /timeout|timed.?out/iu;
 
-/** True when a rejected merge error explicitly reports an uncertain or timed-out outcome. */
-function uncertainFailure(error: unknown): boolean {
-  const record = readRecord(error);
-  const details = readRecord(record?.details);
-  if (readString(record?.outcome) === "uncertain" || readString(details?.outcome) === "uncertain") {
-    return true;
+/** Classify a merge failure before formatting its display message. */
+function mergeFailureKind(...records: Array<Record<string, unknown> | null>): FailureKind | null {
+  const evidence = records.flatMap(record => [readRecord(record?.details), record]);
+  const timedOut = evidence.some(record => record?.timed_out === true || record?.timeout === true
+    || TIMEOUT_CODE_RE.test(readString(record?.code)) || TIMEOUT_CODE_RE.test(readString(record?.name))
+    || record?.outcome === "timed_out" || record?.outcome === "timeout");
+  if (timedOut) return "timeout";
+  if (evidence.some(record => record?.outcome === "uncertain" || /(?:^|[_-])uncertain$/iu.test(readString(record?.code)))) {
+    return "uncertain";
   }
-  return timeoutFailure(error);
+  if (evidence.some(record => record?.outcome === "failed")) return "failed";
+
+  // Legacy hosts/transports may report only a human-readable error.
+  const messages = evidence.map(record => readString(record?.message));
+  if (!evidence.some(record => record?.timed_out === false || record?.timeout === false)
+    && messages.some(message => /timeout|timed out|超时/iu.test(message))) return "timeout";
+  if (messages.some(message => /合入结果待核实|合入结果状态未知/u.test(message))) return "uncertain";
+  return null;
 }
 
 const UNCERTAIN_GUIDANCE = "请先核实主工作区 HEAD、暂存区与工作区（git status）及合入标记（MERGE_HEAD / SQUASH_MSG），切勿自动重试或强制回滚。";
 
 function formatUncertainMergeMessage(detail?: string): string {
   const base = detail?.trim() ?? "";
-  if (base === "") return "合入结果待核实：" + UNCERTAIN_GUIDANCE;
-  let message = base.includes("合入结果待核实") ? base : "合入结果待核实：" + base;
-  if (!message.includes("HEAD") || !message.includes("git status") || !message.includes("MERGE_HEAD") || !message.includes("切勿自动重试或强制回滚")) {
-    message = message + " " + UNCERTAIN_GUIDANCE;
-  }
-  return message;
+  // Some legacy responses already contain the Chinese heading or full guidance.
+  // These checks only de-duplicate presentation; they never determine the outcome.
+  const hasLegacyHeading = base.includes("合入结果待核实");
+  const uncertainGuidanceApplied = ["HEAD", "git status", "MERGE_HEAD", "切勿自动重试或强制回滚"]
+    .every(part => base.includes(part));
+  if (!base) return "合入结果待核实：" + UNCERTAIN_GUIDANCE;
+  const message = hasLegacyHeading ? base : "合入结果待核实：" + base;
+  return uncertainGuidanceApplied ? message : message + " " + UNCERTAIN_GUIDANCE;
+}
+
+function mergeSuccessKind(payload: Record<string, unknown>): "staged" | "committed" | null {
+  if (payload.outcome === "staged" || payload.outcome === "committed") return payload.outcome;
+  if (payload.staged === true) return "staged";
+  if (payload.committed === true) return "committed";
+  // Older success payloads did not distinguish the outcome; display their text as-is.
+  return null;
+}
+
+function formatStagedMergeMessage(message: string): string {
+  if (!message) return "已暂存到主工作区（尚未提交），请检查 git status 后提交。";
+  // An older server may already have supplied the Chinese staged heading.
+  return message.includes("已暂存") ? message : "已暂存（尚未提交）：" + message;
 }
 
 export function createManualWorktreeControls(ctx: ViewContext, task: UiTask): HTMLElement | null {
@@ -140,9 +157,14 @@ function build(ctx: ViewContext, workspaceRoot: string, boardId: string, generat
 
   let operationId = 0;
   const controls: Controls = {
-    wrap, status, strategy, checkBtn, mergeBtn, armed: null, busy: "idle", lastHead: null,
+    wrap, status, statusKind: "notice", strategy, checkBtn, mergeBtn, armed: null, busy: "idle", lastHead: null,
     refresh: () => refreshConfirmation(),
   };
+
+  function setStatus(message: string, kind: StatusKind = "notice"): void {
+    controls.statusKind = kind;
+    controls.status.textContent = message;
+  }
 
   function strategyValue(): MergeStrategy {
     return controls.strategy.value === "merge" ? "merge" : "squash";
@@ -169,11 +191,11 @@ function build(ctx: ViewContext, workspaceRoot: string, boardId: string, generat
     const armed = controls.armed;
     if (!armed) return;
     const current = currentTarget();
-    if (!current) { disarm(); controls.status.textContent = "任务或负责人已变更，请重新预检。"; return; }
+    if (!current) { disarm(); setStatus("任务或负责人已变更，请重新预检。"); return; }
     const issue = confirmationIssue(armed.target, current, armed.expiresAt);
     if (issue !== null) {
       disarm();
-      controls.status.textContent = issue;
+      setStatus(issue);
     }
   }
 
@@ -208,7 +230,7 @@ function build(ctx: ViewContext, workspaceRoot: string, boardId: string, generat
 
   function reportStaleOwner(): void {
     const current = ctx.findTask(taskId);
-    if (current && current.owner !== memberId) controls.status.textContent = "任务或负责人已变更，请重新预检。";
+    if (current && current.owner !== memberId) setStatus("任务或负责人已变更，请重新预检。");
   }
 
   async function runCheck(arm: boolean): Promise<void> {
@@ -219,11 +241,11 @@ function build(ctx: ViewContext, workspaceRoot: string, boardId: string, generat
     // can never leave a stale confirmation armed or break operationApplies matching.
     disarm();
     const target = currentTarget();
-    if (!target) { controls.status.textContent = "任务或负责人已变更，无法预检。"; return; }
+    if (!target) { setStatus("任务或负责人已变更，无法预检。"); return; }
     const stamp = nextOperation(operationId, "check", targetKey(target));
     operationId = stamp.id;
     setBusy("checking");
-    controls.status.textContent = "正在执行只读冲突预检（merge-tree）…";
+    setStatus("正在执行只读冲突预检（merge-tree）…", "checking_preflight");
     let applied = false;
     try {
       const result = await ctx.callServerTool("team_ui_worktree_check", {
@@ -234,7 +256,7 @@ function build(ctx: ViewContext, workspaceRoot: string, boardId: string, generat
       applied = now !== null && operationApplies(stamp, operationId, targetKey(now));
       if (!applied) return;
       if (result.isError || !payload) {
-        controls.status.textContent = readString(readRecord(payload?.error)?.message) || "冲突预检失败。";
+        setStatus(readString(readRecord(payload?.error)?.message) || "冲突预检失败。");
         disarm();
         return;
       }
@@ -247,36 +269,36 @@ function build(ctx: ViewContext, workspaceRoot: string, boardId: string, generat
       if (arm && ok && canMerge && confirmationId !== null) {
         const expiresAt = readString(payload.confirmation_expires_at) || null;
         const latest = currentTarget();
-        if (!latest) { disarm(); controls.status.textContent = "任务或负责人已变更，请重新预检。"; return; }
+        if (!latest) { disarm(); setStatus("任务或负责人已变更，请重新预检。"); return; }
         controls.armed = {
           target: worktreeTarget(boardId, memberId, { id: latest.taskId, revision: latest.revision, owner: latest.owner }, strategyValue(), {
             worktreeHead: controls.lastHead, confirmationId,
           }),
           confirmationId, expiresAt,
         };
-        controls.status.textContent = summary + " · 预检已绑定，再次点击合入主工作区（确认一次性有效）。";
+        setStatus(summary + " · 预检已绑定，再次点击合入主工作区（确认一次性有效）。");
         setBusy("idle");
       } else if (arm && ok && canMerge) {
         // A mergeable scoped task must come back with a one-shot token; arming without
         // one would only produce a guaranteed missing-confirmation rejection.
         disarm();
-        controls.status.textContent = summary + " · 服务端未返回一次性确认，本次预检未绑定合入。";
+        setStatus(summary + " · 服务端未返回一次性确认，本次预检未绑定合入。");
         setBusy("idle");
       } else {
         disarm();
         // An unscoped task is not a conflict: the server already explains that a
         // human must merge, so do not imply the pre-check itself failed.
-        controls.status.textContent = summary + (arm && scoped ? " · 预检未通过，未进入合入确认。" : "");
+        setStatus(summary + (arm && scoped ? " · 预检未通过，未进入合入确认。" : ""));
         setBusy("idle");
       }
     } catch {
       const now = currentTarget();
       applied = now !== null && operationApplies(stamp, operationId, targetKey(now));
-      if (applied) { controls.status.textContent = "冲突预检失败。"; disarm(); }
+      if (applied) { setStatus("冲突预检失败。"); disarm(); }
     } finally {
       if (busy() === "checking") setBusy("idle");
-      if (!applied && controls.busy === "idle" && controls.status.textContent === "正在执行只读冲突预检（merge-tree）…") {
-        controls.status.textContent = "任务或策略已变更，本次预检结果已丢弃。";
+      if (!applied && controls.busy === "idle" && controls.statusKind === "checking_preflight") {
+        setStatus("任务或策略已变更，本次预检结果已丢弃。");
       }
     }
   }
@@ -291,15 +313,15 @@ function build(ctx: ViewContext, workspaceRoot: string, boardId: string, generat
       return;
     }
     const current = currentTarget();
-    if (!current) { disarm(); controls.status.textContent = "任务或负责人已变更，请重新预检。"; return; }
+    if (!current) { disarm(); setStatus("任务或负责人已变更，请重新预检。"); return; }
     const issue = confirmationIssue(controls.armed.target, current, controls.armed.expiresAt);
-    if (issue !== null) { disarm(); controls.status.textContent = issue; return; }
+    if (issue !== null) { disarm(); setStatus(issue); return; }
     const confirmation = controls.armed;
     controls.armed = null; // One-shot: both success and failure consume the confirmation.
     const stamp = nextOperation(operationId, "merge", targetKey(current));
     operationId = stamp.id;
     setBusy("merging");
-    controls.status.textContent = "正在合入主工作区…";
+    setStatus("正在合入主工作区…");
     try {
       const params: Record<string, unknown> = {
         view_token: token, member_id: memberId, task_id: taskId,
@@ -309,7 +331,7 @@ function build(ctx: ViewContext, workspaceRoot: string, boardId: string, generat
       const result = await ctx.callServerTool("team_ui_worktree_merge", params, { timeout: 20_000 });
       const latest = currentTarget();
       if (latest === null || !operationApplies(stamp, operationId, targetKey(latest))) {
-        controls.status.textContent = "任务或策略已变更，本次合入结果未应用到当前界面。";
+        setStatus("任务或策略已变更，本次合入结果未应用到当前界面。");
         return;
       }
       const payload = payloadOf(result);
@@ -317,54 +339,45 @@ function build(ctx: ViewContext, workspaceRoot: string, boardId: string, generat
         const error = readRecord(payload?.error);
         const details = readRecord(error?.details);
         const confirmationState = readString(details?.confirmation);
-        const failureOutcome = readString(details?.outcome);
-        let message = readString(error?.message) || readString(payload?.message) || "Worktree 合入失败。";
+        const failure = mergeFailureKind(error, payload);
+        const rawMessage = readString(error?.message) || readString(payload?.message);
+        let message = rawMessage || "Worktree 合入失败。";
         if (confirmationState === "stale") {
           message = "预检绑定已失效（任务/负责人/策略/提交已变化），请重新执行冲突预检后再合入。";
         } else if (confirmationState === "expired") {
           message = "预检确认已过期或已被使用，请重新执行冲突预检后再合入。";
         } else if (confirmationState === "missing") {
           message = "缺少一次性预检确认，请先执行冲突预检后再合入。";
-        } else if (
-          failureOutcome === "uncertain"
-          || details?.timed_out === true
-          || timeoutFailure(error)
-          || timeoutFailure(payload)
-        ) {
-          message = formatUncertainMergeMessage(message);
-        } else if (failureOutcome === "failed" && !message.includes("失败")) {
+        } else if (failure === "timeout" || failure === "uncertain") {
+          message = formatUncertainMergeMessage(rawMessage || (failure === "timeout" ? "请求超时。" : ""));
+        } else if (failure === "failed" && !message.includes("失败")) {
+          // Keep the existing heading, without duplicating a legacy Chinese error.
           message = "合入失败：" + message;
         }
-        controls.status.textContent = message;
+        setStatus(message);
         ctx.showToast(message, "error");
       } else {
-        const outcome = readString(payload.outcome);
         const rawMessage = readString(payload.message);
-        let message: string;
-        if (outcome === "staged") {
-          message = rawMessage
-            ? (rawMessage.includes("已暂存") ? rawMessage : "已暂存（尚未提交）：" + rawMessage)
-            : "已暂存到主工作区（尚未提交），请检查 git status 后提交。";
-        } else if (outcome === "committed") {
-          message = rawMessage || "Worktree 已合入主工作区并提交。";
-        } else {
-          message = rawMessage || "Worktree 已安全合入主工作区。";
-        }
-        controls.status.textContent = message;
+        const outcome = mergeSuccessKind(payload);
+        const message = outcome === "staged"
+          ? formatStagedMergeMessage(rawMessage)
+          : rawMessage || (outcome === "committed" ? "Worktree 已合入主工作区并提交。" : "Worktree 已安全合入主工作区。");
+        setStatus(message);
         ctx.showToast(message, "ok");
       }
     } catch (error) {
       const latest = currentTarget();
       if (latest === null || !operationApplies(stamp, operationId, targetKey(latest))) {
-        controls.status.textContent = "任务或策略已变更，本次合入结果未应用到当前界面。";
+        setStatus("任务或策略已变更，本次合入结果未应用到当前界面。");
         return;
       }
       const record = readRecord(error);
-      const rawMessage = readString(record?.message) || (error instanceof Error ? error.message : "");
-      const message = uncertainFailure(error)
-        ? formatUncertainMergeMessage(timeoutFailure(error) ? (rawMessage || "请求超时。") : rawMessage)
+      const rawMessage = readString(record?.message);
+      const failure = mergeFailureKind(record);
+      const message = failure === "timeout" || failure === "uncertain"
+        ? formatUncertainMergeMessage(rawMessage || (failure === "timeout" ? "请求超时。" : ""))
         : "Worktree 合入失败。";
-      controls.status.textContent = message;
+      setStatus(message);
       ctx.showToast(message, "error");
     } finally {
       if (busy() === "merging") setBusy("idle");
@@ -375,7 +388,7 @@ function build(ctx: ViewContext, workspaceRoot: string, boardId: string, generat
   strategy.addEventListener("change", () => {
     controls.armed = null;
     if (controls.busy === "idle") controls.mergeBtn.textContent = "合入主工作区";
-    controls.status.textContent = "已切换合入策略，请重新执行冲突预检并再次确认合入。";
+    setStatus("已切换合入策略，请重新执行冲突预检并再次确认合入。");
   });
 
   return controls;

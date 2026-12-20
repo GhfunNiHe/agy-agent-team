@@ -1,3 +1,4 @@
+import { localizeAlt, t } from "./i18n/index.js";
 import {
   ACTIVITY_STATES, AVATAR_KEY_PATTERN, AVATAR_PACK_ID_PATTERN, AVATAR_PACK_LIMITS,
   type ActivityState, type AvatarAsset, type AvatarBindingRole, type AvatarPackBindings,
@@ -11,15 +12,15 @@ const PNG_PREFIX = "data:image/png;base64,";
 const MAX_AVATAR_ASSETS = 200;
 
 export const STATE_LABEL: Record<ActivityState, string> = {
-  idle: "待命",
-  thinking: "思考中",
-  reading: "读取中",
-  coding: "编码中",
-  running_cmd: "执行命令",
-  messaging: "传递消息",
-  blocked: "受阻",
-  completed: "已完成",
-  error: "错误",
+  get idle() { return t("topology.state.idle"); },
+  get thinking() { return t("topology.state.thinking"); },
+  get reading() { return t("topology.state.reading"); },
+  get coding() { return t("topology.state.coding"); },
+  get running_cmd() { return t("topology.state.runningCommand"); },
+  get messaging() { return t("topology.state.messaging"); },
+  get blocked() { return t("topology.state.blocked"); },
+  get completed() { return t("board.status.completed"); },
+  get error() { return t("topology.state.error"); },
 };
 
 export const STATE_COLOR: Record<ActivityState, string> = {
@@ -79,7 +80,7 @@ export function readAvatarAsset(value: unknown): AvatarAsset | null {
   const portraitSrc = typeof original === "string" && original.trimEnd() === original && /^[a-z0-9_-][a-z0-9._-]{0,123}\.png$/i.test(original)
     ? original : undefined;
   return {
-    label: typeof avatar.label === "string" && avatar.label ? avatar.label : "成员",
+    label: typeof avatar.label === "string" && avatar.label ? avatar.label : t("topology.memberFallback"),
     accent: readAvatarAccent(avatar.accent) ?? DEFAULT_ACCENT,
     size: Math.round(readBoundedNumber(avatar.size, 46, 8, 128)),
     mode: hasSprites ? "spritesheet" : "single",
@@ -255,7 +256,8 @@ export function renderAvatar(host: HTMLElement, options: {
   if (sprite || asset?.src) {
     const image = document.createElement("img");
     image.className = sprite ? "sprite-strip" : "avatar-img";
-    image.alt = portrait ? label + "原画" : "";
+    if (portrait) localizeAlt(image, "topology.portraitAlt", { member: label });
+  else image.alt = "";
     image.decoding = "async";
     image.addEventListener("error", () => {
       if (!host.contains(art)) return;
