@@ -6,28 +6,28 @@
 
 <h1>Agent Team</h1>
 
-<p><strong>在 Google Antigravity 里组建一支分工明确的 AI 开发团队。</strong><br />
-<sub>给 API 客户端加重试时，成员分头写实现和回归测试，验证通过后再更新文档。</sub></p>
+<p><strong>把计划审批、任务依赖、并行开发、独立复核与实时协作看板带进 Google Antigravity。</strong><br />
+<sub>原生成员零配置即可使用，也能按需编排多家供应商的外部模型。</sub></p>
 
 <p>
   <a href="https://github.com/rein1t/agy-agent-team/releases"><img src="https://img.shields.io/badge/version-v1.0.2-f59e0b?style=flat-square" alt="版本 v1.0.2" /></a>
   <a href="https://antigravity.google/"><img src="https://img.shields.io/badge/Antigravity-Plugin%20%2B%20MCP%20App-4285f4?style=flat-square" alt="Antigravity Plugin + MCP App" /></a>
   <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/Node.js-%3E%3D22.19.0-339933?style=flat-square&amp;logo=nodedotjs&amp;logoColor=white" alt="Node.js >= 22.19.0" /></a>
-  <a href="../../LICENSE"><img src="https://img.shields.io/badge/license-MIT-3da639?style=flat-square" alt="MIT 许可证" /></a>
+  <a href="../../LICENSE"><img src="https://img.shields.io/badge/license-MITNC--1.0-red?style=flat-square" alt="MITNC-1.0 许可证" /></a>
 </p>
 
-<p><a href="#安装">安装</a> &nbsp;·&nbsp; <a href="#一次协作示例">协作示例</a> &nbsp;·&nbsp; <a href="#常用能力">常用能力</a> &nbsp;·&nbsp; <a href="#看板与设置">看板与设置</a> &nbsp;·&nbsp; <a href="#外部模型与隐私">外部模型</a> &nbsp;·&nbsp; <a href="#进阶契约">进阶契约</a> &nbsp;·&nbsp; <a href="#排障速查">排障</a> &nbsp;·&nbsp; <a href="#开发与自验">开发</a> &nbsp;·&nbsp; <a href="#文档与许可">文档</a> &nbsp;·&nbsp; <a href="CHANGELOG.md">更新日志</a></p>
+<p><a href="#安装">安装</a> &nbsp;·&nbsp; <a href="#一次协作示例">协作示例</a> &nbsp;·&nbsp; <a href="#常用能力">常用能力</a> &nbsp;·&nbsp; <a href="#看板与设置">看板与设置</a> &nbsp;·&nbsp; <a href="#外部模型与隐私">外部模型</a> &nbsp;·&nbsp; <a href="#排障速查">排障</a> &nbsp;·&nbsp; <a href="CHANGELOG.md">更新日志</a></p>
 
 </div>
 
-版本 `1.0.2`。Lead 先提交计划，计划获批后系统创建任务。成员在同一块持久化任务板上按依赖、任务版本和写入范围协作；验证与必要的独立复核通过后才放行下游。原生成员无需额外 API Key；外部模型须经项目级明确授权。1.0.2 的正式状态与最终附件以 [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) 的 `v1.0.2` 条目为准。
+版本 `1.0.2`。Lead 提交计划，获批后任务进入共享的持久化看板，依赖、任务修订和写入范围都在板上可查。验证及必要的独立复核通过后，下游任务才会启动。原生成员无需额外的 API Key；外部模型须按项目明确授权。
 
-> **最快上手**：`v1.0.2` 正式发布后，从 [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) 的对应条目下载 `agent-team-v1.0.2.zip`（手动安装首选，不要选 Source code）→ 解压到直接包含 `plugin.json` 和 `dist/` 的目录 → 在该目录运行 `agy plugin validate . --strict` 与 `agy plugin install .` → 重启 MCP 并新开对话。详细步骤见[安装](#安装)，随后可直接复制[示例提示词](#一次协作示例)发起首次协作。
+> **最快上手**：从 [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) 的 `v1.0.2` 条目下载 `agent-team-v1.0.2.zip`（手动安装首选，不要选 Source code）→ 解压到直接包含 `plugin.json` 和 `dist/` 的目录 → 在该目录运行 `agy plugin validate . --strict` 与 `agy plugin install .` → 重启 MCP 并新开对话。详细步骤见[安装](#安装)，随后可直接复制[示例提示词](#一次协作示例)发起首次协作。
 
 <p align="center">
-  <img src="../../assets/screenshots/board.png" alt="深色协作看板：团队拓扑和任务分列" width="100%" />
+  <img src="../../assets/screenshots/zh-CN/board.png" alt="深色协作看板：任务分列与团队拓扑，展示 Team Lead、Claude 娘、DeepSeek 娘、GPT 娘和 Qwen 娘" width="100%" />
   <br />
-  <sub><strong>团队协作全景</strong> · Skyglass 离线示例，使用模拟数据，不代表真实模型运行。 · <a href="https://github.com/rein1t/agy-agent-team/blob/v1.0.0/assets/screenshots/board.png">在 GitHub 查看原图</a></sub>
+  <sub><strong>团队协作全景</strong> · 基于 <code>panel-wake-fixes</code> 修复任务重构的脱敏离线演示，未运行真实模型，不含私人凭据。 · <a href="https://github.com/rein1t/agy-agent-team/blob/main/assets/screenshots/zh-CN/board.png">在 GitHub 查看原图</a></sub>
 </p>
 
 ## 安装
@@ -36,7 +36,7 @@
 
 ### 预构建 ZIP（手动安装首选）
 
-1. `v1.0.2` 正式发布后，从 [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) 的对应条目的 **Assets** 下载 `agent-team-v1.0.2.zip`；**不要选 GitHub 自动生成的 `Source code (zip)` / `Source code (tar.gz)`**（二者只是未构建的源码快照，不含 `dist/`）。1.0.2 的四件附件固定为 `agent-team-v1.0.2.zip`、`agent-team-v1.0.2.zip.sha256`、`agent-team.tar.gz`、`agent-team.tar.gz.sha256`。
+1. 从 [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) 的 `v1.0.2` **Assets** 下载 `agent-team-v1.0.2.zip`；**不要选 GitHub 自动生成的 `Source code (zip)` / `Source code (tar.gz)`**（二者只是未构建的源码快照，不含 `dist/`）。1.0.2 的四件附件固定为 `agent-team-v1.0.2.zip`、`agent-team-v1.0.2.zip.sha256`、`agent-team.tar.gz`、`agent-team.tar.gz.sha256`。
 2. 建议先校验：用 `Get-FileHash .\agent-team-v1.0.2.zip -Algorithm SHA256`（或 `sha256sum -c agent-team-v1.0.2.zip.sha256`）比对同目录的 `agent-team-v1.0.2.zip.sha256`；tar.gz 使用 `agent-team.tar.gz.sha256`。每个校验文件只对应自己的归档。
 3. 解压到独立目录，确认该目录**直接包含** `plugin.json`、`mcp_config.json` 与 `dist/`。若解压多出一层目录，进入里层再执行命令。
 4. 在该目录运行：
@@ -48,7 +48,10 @@
    ```
 
 5. 在 Antigravity 中打开 **Customizations → Installed → Agent Team → MCP** 重启服务，然后**新开对话**。看板可从左侧栏 **Plugins → Agent Team** 或右侧 **Aux Pane** 打开；也可让 Lead 调用 `team_ui_open` 指定 `workspace_root` 和 `board_id`。首次手动打开仅恢复已发现的看板，请先在对话中发起一次协作。
-6. **更新插件**：下载新版 ZIP、解压重装，再重启 MCP 并新开对话。
+6. **更新插件**：下载新版 ZIP、解压重装，再重启 MCP 并新开对话。Windows 下若提示文件被占用，先退出 Antigravity，再运行 `agy plugin install .`。
+
+<details>
+<summary><b>预构建包结构与 tar.gz 说明</b></summary>
 
 `agent-team.tar.gz` 与 `agent-team-v1.0.2.zip` 是**同一载荷**的两种归档：解包后的文件集合与逐文件字节一致，供要求 `.tar.gz` 附件的市场渠道使用（手动安装首选 ZIP）；`tar -xzf agent-team.tar.gz` 解压后按同样步骤安装。它不是 GitHub 自动生成的 `Source code (tar.gz)` 源码快照。生成时两包分别独立解包校验，并各自执行一次独立 MCP 握手；全部通过后才写入四件，任一校验或握手失败均不产出，且不覆盖已有同名输出。
 
@@ -56,6 +59,8 @@
 > 预构建 ZIP 与 tar.gz 都包含完整 `dist/`，**不要**在解压目录执行 `npm ci`、`npm run build` 或 `npm test`：包内没有 `mcp-server/src`、测试、`node_modules` 或构建依赖，不是源码 checkout；也不要只单独替换 `dist/ui/task-board.html`。
 >
 > 包内 `package.json` 仅保留 `name`、`version`、`type`、`license`、`engines`、`private`、`description`，不含 `scripts` 与依赖声明；打包不改写源码清单。可选 `sharp` 也不在预构建包中：插件、任务板、内置头像与静态头像包不依赖它，缺少时仅头像上传的可选 PNG 像素化（`pixelate`）和源码 `scripts/pixelize-avatars.mjs` 不可用。`typescript`、`esbuild`、`vitest` 等构建与测试依赖只在源码 `npm ci` 安装。
+
+</details>
 
 ### 源码安装
 
@@ -85,9 +90,9 @@ npm run build
 | **验收时** | 任务详情展示交付说明、验证记录、逐轮审阅判词与本次 Diff | `verify_cmd` 运行通过；**配置 `review_model` 且审阅轮数非零时**才要求独立复核；当前修订满足 `accepted: true` 后才放行下游文档任务 |
 
 <p align="center">
-  <img src="../../assets/screenshots/review.png" alt="两轮复核：退回返工、通过及验证证据" width="100%" />
+  <img src="../../assets/screenshots/zh-CN/review.png" alt="「多项目防抢占与异步竞态修复」的两轮复核：首轮退回返工，第二轮通过并附 Vitest 验证命令" width="100%" />
   <br />
-  <sub><strong>两轮复核</strong> · Skyglass 离线示例中的跨午夜观星算法先返工再通过，附验证命令；不是上面的 API 重试示例。 · <a href="https://github.com/rein1t/agy-agent-team/blob/v1.0.0/assets/screenshots/review.png">在 GitHub 查看原图</a></sub>
+  <sub><strong>用插件复核自己的改动：两轮独立复核</strong> · 这是本插件 <code>panel-wake-fixes</code> 修复任务的脱敏离线复现，展示同样的复核闭环：首轮发现跨项目看板竞态并要求修改，第二轮确认修复、附上 Vitest 验证命令。上面的 API 重试提示词可作为你自己项目的入门模板。 · <a href="https://github.com/rein1t/agy-agent-team/blob/main/assets/screenshots/zh-CN/review.png">在 GitHub 查看原图</a></sub>
 </p>
 
 协作过程中的几条关键边界：
@@ -114,27 +119,36 @@ npm run build
 手动打开只恢复已发现的看板，不会自动新建或记住默认看板。可通过顶栏切换项目/看板、点击「显示归档」或「重试」；尚未建板时，先在对话里指定项目与 `board_id`。独立全页不绑定当前对话，无法发快捷消息或请求转达，但未发送的草稿会保留并支持复制回对话。外部成员的实时操作仍受运行时权限约束。
 
 - **主视图与筛选**：顶栏汇集统计信息与「待你处理」（权限/高风险、写域冲突、计划草稿、阻塞/中断）；主区域可在「合屏 / 仅拓扑 / 仅任务」间切换，任务按状态筛选，底部动态按「全部 / Team Lead / 其他」过滤。右侧详情在宽屏 ≥760px 时与左侧看板并行操作，窄屏时覆盖展开。
-- **详情与 Diff**：默认速览，点「最大化」阅读完整交付、逐轮审阅、验证记录或队友对话；按一次 Esc 还原，再按一次关闭。文件列表可直接跳转 Diff（支持折叠、换行与在编辑器中打开）。汇总补丁上限 16 KiB，单文件按需读取上限 64 KiB；旧记录缺少逐轮正文时仅展示已有证据。
-- **费用与缓存统计**：费用为估算值或供应商回报（USD，非最终账单）；存在缓存读写时展示读取量与命中率（`读取 / max(未缓存输入 + 读取, 1)`，按全板总量计算）。未显示计价不代表免费。
+- **看板焦点与告警静音**：其他项目的活动不会抢占有成员正在运行或你手动切换到的看板。关闭告警横幅后，静音设置保存在本地，重新加载仍然有效；同一看板上的告警解除后，自动清理对应的静音记录。
+- **详情与 Diff**：默认速览，点「最大化」阅读完整交付、逐轮审阅、验证记录或队友对话；按一次 Esc 还原，再按一次关闭。文件列表可直接跳转 Diff；可折叠的文件目录按父目录分组，至少有 8 个文件时提供路径筛选。补丁可折叠，也可切换换行。如果 MCP App 宿主不支持在编辑器中直接打开文件，则改为复制绝对路径并弹出提示。汇总补丁上限 16 KiB，单文件按需读取上限 64 KiB；旧记录缺少逐轮正文时仅展示已有证据。
+- **费用与缓存统计**：费用为估算值或供应商回报（USD，非最终账单）；存在缓存读写时展示读取量与命中率（`读取 / max(未缓存输入 + 读取, 1)`，按全板总量计算）。未计价或未报告费用不等于免费。
 
 <p align="center">
-  <img src="../../assets/screenshots/sidebar.png" alt="浅色窄屏看板上四位成员的任务进度" width="360" />
+  <img src="../../assets/screenshots/zh-CN/sidebar.png" alt="panel-wake-fixes 浅色窄屏看板上四位成员的任务进度" width="360" />
   <br />
-  <sub><strong>四位成员的进度</strong> · Skyglass 离线示例的浅色窄屏预览，不是实际 IDE 截图。 · <a href="https://github.com/rein1t/agy-agent-team/blob/v1.0.0/assets/screenshots/sidebar.png">在 GitHub 查看原图</a></sub>
+  <sub><strong>四位成员的进度</strong> · <code>panel-wake-fixes</code> 脱敏离线演示的浅色窄屏预览，不是实际 IDE 截图。 · <a href="https://github.com/rein1t/agy-agent-team/blob/main/assets/screenshots/zh-CN/sidebar.png">在 GitHub 查看原图</a></sub>
 </p>
 
 | 设置页签 | 主要配置项 |
 | --- | --- |
-| **外观与头像** | 材质可选液态玻璃（默认）或极简实色；主题默认跟随宿主，也可锁定浅色或深色；内置头像包 `chibi-doll`（默认）、「原厂商 Logo（社区测试包）」1.0.0 或全局 ZIP 导入（切换不改已有成员绑定）；「显示手动 Worktree 合入控件」默认关闭；「界面语言」可选自动（「跟随系统（自动）」）、简体中文或 English，保存于 `~/.gemini/config/agent-team/ui-preferences.json`，MCP App 与 Sidecar 共用该偏好并跨通道同步。 |
+| **外观与头像** | 材质可选液态玻璃（默认）或极简实色；主题默认「跟随宿主（实验性）」，也可锁定浅色或深色；内置头像包 `chibi-doll`（默认）、「原厂商 Logo（社区测试包）」1.0.0 或全局 ZIP 导入（切换不改已有成员绑定）；「显示手动 Worktree 合入控件」默认关闭；「界面语言」可选「跟随系统（自动）」、简体中文或 English。 |
 | **模型与联网** | 「模型供应商」与「搜索与抓取」，支持保存至全局或当前项目；受保护的 Web 自定义凭证绑定只能在用户控制且工作区不可改写的全局 `~/.gemini/config/agent-team/web-tools.json` 中管理。 |
-| **编排与策略** | 审批模式与作用域、启用 `team-wake` Sidecar、运行策略。 |
+| **编排与策略** | 审批模式与作用域、为 `team-wake` Sidecar「一键写入配置启用」（再点一次确认）、运行策略。 |
 | **诊断与维护** | 一键体检（比较运行中插件自身的 `plugin.json`、`package.json` 与独立 MCP 运行时版本，以及 Sidecar / 运行时控制通道、代理与配置）、归档当前看板、清理已完成看板、清理残留 Worktree。 |
+
+- **界面语言**：偏好保存于全局 `~/.gemini/config/agent-team/ui-preferences.json`，由 MCP App 与 Sidecar 共享。显式保存的语言优先；在「自动」模式下，依次检查 URL 的 `?lang=` → `hostContext.locale` → 浏览器语言偏好 → 回退到 `zh-CN`。
+
+<details>
+<summary><b>审批优先级、受保护凭证与运行策略细节</b></summary>
 
 - **受保护的搜索与抓取凭证**：设置界面不能新增、改绑、清除或删除这类全局绑定，也不能改动全局复用授权；保存项目不会复制全局手填凭证。「待全局确认」表示该绑定未获全局授权，并非缺少 Key。启用或保留受保护凭证前，先核实已有全局配置的来源与授权；未获准的旧项目项不会自动迁移或复制凭据，可在原条目上修正为受支持的绑定或删除。
 - **审批优先级**：配置无误时，只有用户或可信宿主显式设置到 MCP 服务进程中的有效 `AGENT_TEAM_APPROVAL_MODE`，才能让已设为 `strict` 的全局策略以较宽松的模式生效。该覆盖来自实际进程环境，不从项目策略文件、项目 `.env` 或请求参数读取；服务不能仅凭变量值验证注入来源，不要把项目可控制的启动环境当成可信来源。已设置但为空或非法的值是配置错误：按 `strict` 处理并在界面或日志报告，不静默回退。
 - **环境变量未设置时**：全局 `strict` 是下限；否则按项目、全局、默认 `follow-host` 的顺序取值。项目设置不能用 `follow-host` 或 `auto` 降低全局 `strict`，发生冲突时按全局 `strict` 执行。配置文件缺失或未设置审批模式不是错误；任一作用域的文件读取失败、解析失败或模式非法时，即使环境变量有效，也按 `strict` 处理并报告配置错误，不回退。使用设置页查看实际生效模式与约束原因；三种模式的行为见[一次协作示例](#一次协作示例)。
 - **1.0.1 审批兼容性**：请在看板的「编排与策略」设置中修改审批模式；旧模型工具 `team_approval_set_mode` 已移除，`confirmed_by_user` 不再具有授权效力。`strict` 下计划决定和符合条件的人工复核均走看板，而不是模型工具。这是流程控制，不是已验证的宿主安全隔离。
 - **运行策略**：自动续跑参考护栏为最多 2 次 / 累计 120 轮。全局表单不展示项目覆盖，项目表单在全局值之上展示覆盖；勾选自动续跑仅更新草稿，点「保存策略」才会提交；编辑期间暂缓自动跟随看板。
+
+</details>
+
 - **手动合入控件**：该开关仅控制界面显示，本身不触发合入。开启后，外部成员及其任务详情中会出现「冲突预检」与「合入主工作区」，可选择 Squash 或 Merge 并确认执行。
 
 ## 外部模型与隐私
@@ -144,7 +158,7 @@ npm run build
 - **配置方式**：在 **设置 → 模型与联网 → 模型供应商** 中添加，或参照 [models.example.json](../../examples/models.example.json) 编辑 `~/.gemini/config/agent-team/models.json`（示例文件不会自动加载）。支持协议：`openai-completions`、`openai-responses`、`anthropic-messages`、`google-generative-ai`。优先使用 `apiKeyEnv`；环境变量在 MCP 启动时读取，修改后须重启 MCP。**切勿将密钥写入对话、任务、产物或代码仓库。**
 - **项目级覆盖限制**：`.agent-team/models.json` 可新增别名或调整参数，但不能覆盖已有全局别名的 `baseUrl` / `apiKeyEnv` / `apiKey`；新别名只能引用已与目标 origin（协议、主机、端口）配对的环境变量。错误配置会被直接拒绝，不会静默回退。新增模型默认勾选全部工具，保存前请按需收紧；已有模型保留原配置。
 - **派发授权与最小权限**：派发前先用 `team_external_list_models` 核对别名与 origin，并取得用户对**具体项目、模型别名与端点**的明确许可。外部供应商会收到提示词、任务、消息和工具返回结果。请按最小权限配置 `allowed_tools`，只读/审阅成员设为 `read_only: true`，仅在可信项目中显式开放 `run_command`。工作区工具只约束路径，**不是操作系统沙箱**；Hooks 仅做辅助审计，不能替代宿主权限控制。
-- **预算控制**：可配置 `max_turns`、`max_total_tokens`、`max_cost_usd`（费用上限需配置模型单价）。用 `team_external_status` 查看 `prompt_usage`（本次）、`usage`（累计）与 `budget.exhausted`。加轮使用 `continue_turns`；追加 `continue_tokens` / `continue_cost_usd` 须经明确授权。加轮无法解除 Token、费用、验证或审阅阻塞；未报告费用不等于免费。
+- **预算控制**：可配置 `max_turns`、`max_total_tokens`、`max_cost_usd`（费用上限需配置模型单价）。用 `team_external_status` 查看 `prompt_usage`（本次）、`usage`（累计）与 `budget.exhausted`。加轮使用 `continue_turns`；追加 `continue_tokens` / `continue_cost_usd` 须经明确授权。加轮无法解除 Token、费用、验证或审阅阻塞。
 - **本机数据位置**：任务板状态存于项目 `.agent-team/`，全局配置存于 `~/.gemini/config/agent-team/`。不要手改或删除日志与状态文件；触发 `TEAM_STATE_CORRUPT` 时立即停止写入，并保留 `journal.jsonl` 与诊断信息。
 
 ## 进阶契约
@@ -184,7 +198,7 @@ npm run build
 | 右侧 Aux Pane 不显示 | 此入口由 MCP App 提供，不由 `team-wake` Sidecar 提供。确认使用 1.0.2 包，重启 MCP 并新开对话。 |
 | 成员暂停或中断 | 用 `team_external_status` 检查 `prompt_usage`、`usage`、`budget.exhausted`；追加轮数不能解除 Token、费用、验证或审阅阻塞；经授权才追加 `continue_tokens` / `continue_cost_usd`。 |
 | 自动摘要失败 | `compaction_failed` 不等于轮数耗尽；按上文传 `retry_compaction: true` + `continue_turns` 重试。 |
-| 自动唤醒不可用 | 仅在消费者健康、Lead 已绑定、提醒/缺口已处理且只剩等待时才结束回合等唤醒；否则改用 `team_external_wait`，不要轮询。 |
+| 自动唤醒不可用 | 若持久化看板的 `team_external_wait` 返回 `wake_inactive_reason: lead_not_bound`，请让 Lead 用 `team_native_bind` 绑定当前会话。同一 Lead 会话可从一个看板重绑到另一个。仅在消费者健康、Lead 已绑定到本板、提醒和缺口已处理且只剩等待时才结束回合等唤醒；否则使用 `team_external_wait`，不要轮询。 |
 | 版本过期或持久化未确认 | 重读任务或计划，核实实际状态后再继续操作。 |
 | 计划或审批失败 | 先读 `team_plan_get` 获取草稿和 `revision`。`draft` 状态下不重复提案；`strict` 下打开看板，确认完整草案与当前修订后再在界面决定。`rejected` 已经决定，须改稿重提。 |
 | `TEAM_STATE_CORRUPT` | 立即停止写入，保留 `.agent-team/<board_id>/journal.jsonl` 与诊断信息；不要删板或手改日志。 |
@@ -200,10 +214,11 @@ npm run typecheck
 npm run build
 npm test
 npm test -- e2e-golden-lifecycle
+node scripts/verify-i18n.mjs
 python -B -m unittest discover -s scripts/tests -p "test_*.py"
 ```
 
-`npm test` 只收集根 `mcp-server/tests`；`--` 后为 Vitest 过滤器（上例覆盖离线派工、审阅、快照与 Git 合并），跑完整套件时去掉过滤器。`npm run build` 会先执行类型检查，再产出 `dist/`。
+`npm test` 只收集根 `mcp-server/tests`；`--` 后为 Vitest 过滤器（上例覆盖离线派工、审阅、快照与 Git 合并），跑完整套件时去掉过滤器。`npm run build` 会先执行类型检查，再产出 `dist/`。`node scripts/verify-i18n.mjs` 检查界面翻译的键、占位符与术语表是否一致。
 
 <details>
 <summary><b>浏览器冒烟脚本（需先构建）</b></summary>
@@ -229,8 +244,28 @@ node scripts/smoke-reading.mjs             # 速览、全屏、Diff、排版和�
 下面的链接在源码仓库与两个预构建归档中均有效。贡献指南 `CONTRIBUTING.md`（英文）与 `i18n/zh-CN/CONTRIBUTING.md`（中文）仅随源码分发，不放入预构建 ZIP 或 tar.gz。
 
 - [协作协议（SKILL.md）](../../skills/agent-team/SKILL.md) · [Hooks、CLI 与排障](../../skills/agent-team/references/hooks-and-cli.md) · [看板、Aux Pane 与像素头像](../../skills/agent-team/references/ui-and-avatars.md)
-- [头像包规范](AVATAR-PACK-SPEC.md) · [外部模型示例配置](../../examples/models.example.json) · [team-worker](../../agents/team-worker.md) / [team-reviewer](../../agents/team-reviewer.md) · [MIT 许可证](../../LICENSE)
+- [头像包规范](AVATAR-PACK-SPEC.md) · [外部模型示例配置](../../examples/models.example.json) · [team-worker](../../agents/team-worker.md) / [team-reviewer](../../agents/team-reviewer.md) · [MIT + NO CLAUDE License](../../LICENSE)（`MITNC-1.0`、`LicenseRef-MITNC-1.0`；源码可用） · [第三方许可与版权声明](../../THIRD_PARTY_NOTICES.md)
 
-本项目原创代码按 [MIT 许可证](../../LICENSE) 许可；第三方素材保留各自许可，商标与品牌标识归各自权利人所有，不因 MIT 许可而授予。内置「原厂商 Logo（社区测试包）」的 LobeHub Icons 来源、MIT 与商标声明见 [NOTICE（上游）](https://github.com/rein1t/agy-agent-team/blob/main/mcp-server/src/assets/avatar-packs/community-vendor-logos/NOTICE.txt)。NOTICE 本地路径：源码 `mcp-server/src/assets/avatar-packs/community-vendor-logos/NOTICE.txt`，预构建包 `dist/assets/avatar-packs/community-vendor-logos/NOTICE.txt`。该皮肤包与所列公司无关联，未获背书或赞助。
+本项目原创代码与文档采用源码可用（source-available）的 [MIT + NO CLAUDE License](../../LICENSE)（`MITNC-1.0`，SPDX 标识符 `LicenseRef-MITNC-1.0`）。打包进 `dist/` 的第三方开源依赖的完整许可与版权声明见 [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md)。第三方素材保留各自许可；商标与品牌标识归各自权利人所有，不授予任何商标权。内置「原厂商 Logo（社区测试包）」的 LobeHub Icons 来源、MIT 与商标声明见 [NOTICE（上游）](https://github.com/rein1t/agy-agent-team/blob/main/mcp-server/src/assets/avatar-packs/community-vendor-logos/NOTICE.txt)。NOTICE 本地路径：源码 `mcp-server/src/assets/avatar-packs/community-vendor-logos/NOTICE.txt`，预构建包 `dist/assets/avatar-packs/community-vendor-logos/NOTICE.txt`。该皮肤包与所列公司无关联，未获背书或赞助。
 
-<div align="center"><sub>为 Google Antigravity 而做 · <a href="../../LICENSE">MIT License</a></sub></div>
+## 致谢与声明
+
+### 核心引擎与素材
+
+- [earendil-works/pi](https://github.com/earendil-works/pi) (`pi-ai` / `pi-agent-core`)
+- [Model Context Protocol TypeScript SDK](https://github.com/modelcontextprotocol/typescript-sdk) & [@modelcontextprotocol/ext-apps](https://github.com/modelcontextprotocol/ext-apps)
+- [node-proper-lockfile](https://github.com/moxystudio/node-proper-lockfile) & [Zod](https://github.com/colinhacks/zod)
+- [LobeHub Icons](https://github.com/lobehub/lobe-icons)
+
+打包进 `dist/` 的第三方开源包完整清单与原始许可声明见 [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md)。
+
+### 架构灵感与参考
+
+- [deepseek-ai/deepseek-harness](https://github.com/deepseek-ai/deepseek-harness) (`dsh-agent-team`)
+- [NanmiCoder/dsh-agent-teams](https://github.com/NanmiCoder/dsh-agent-teams)
+- [limuyang2/agent-team](https://github.com/limuyang2/agent-team)
+- [WhiteBr1ck/agy-powertools](https://github.com/WhiteBr1ck/agy-powertools)
+
+> 本项目为独立社区插件，与 Google 及 Antigravity 官方无隶属、赞助或背书关系。
+
+<div align="center"><sub>为 Google Antigravity 而做 · <a href="../../LICENSE">MIT + NO CLAUDE License</a>（<code>MITNC-1.0</code>、<code>LicenseRef-MITNC-1.0</code>；源码可用）</sub></div>

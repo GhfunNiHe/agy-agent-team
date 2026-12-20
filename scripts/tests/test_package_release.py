@@ -30,15 +30,18 @@ TAR_SHA_NAME = "agent-team.tar.gz.sha256"
 ASSET_NAMES = (ZIP_NAME, SHA_NAME, TAR_NAME, TAR_SHA_NAME)
 NOTICE = "dist/assets/avatar-packs/community-vendor-logos/NOTICE.txt"
 SCREENSHOTS = (
-    "assets/screenshots/board.png",
-    "assets/screenshots/review.png",
-    "assets/screenshots/sidebar.png",
+    "assets/screenshots/en/board.png",
+    "assets/screenshots/en/review.png",
+    "assets/screenshots/en/sidebar.png",
+    "assets/screenshots/zh-CN/board.png",
+    "assets/screenshots/zh-CN/review.png",
+    "assets/screenshots/zh-CN/sidebar.png",
 )
 
 # Explicit expected release contents; do not generate fixtures from the
 # implementation under test, or a mistaken allowlist could pass silently.
 EXPECTED_FILES = {
-    "AVATAR-PACK-SPEC.md", "CHANGELOG.md", "LICENSE", "README.md",
+    "AVATAR-PACK-SPEC.md", "CHANGELOG.md", "LICENSE", "README.md", "THIRD_PARTY_NOTICES.md",
     "i18n/zh-CN/AVATAR-PACK-SPEC.md", "i18n/zh-CN/CHANGELOG.md", "i18n/zh-CN/README.md",
     "assets/logo.png", *SCREENSHOTS,
     "agents/team-reviewer.md", "agents/team-worker.md", "examples/models.example.json",
@@ -169,6 +172,7 @@ class PackagingTests(unittest.TestCase):
             "skills/agent-team/references/private.md", "mcp-server/src/private.ts",
             "CONTRIBUTING.md", "i18n/zh-CN/CONTRIBUTING.md", "README.en.md", "CHANGELOG.en.md",
             "artifacts/older.zip",
+            "assets/screenshots/board.png", "assets/screenshots/review.png", "assets/screenshots/sidebar.png",
             "assets/screenshots/board.png.orig", "assets/screenshots/dependencies.png",
             "assets/screenshots/extra.png", "assets/screenshots/nested/board.png",
             "assets/screenshots/team.png",
@@ -230,8 +234,9 @@ class PackagingTests(unittest.TestCase):
     def test_missing_required_screenshots_each_fail_without_outputs_or_handshake(self) -> None:
         for screenshot in SCREENSHOTS:
             with self.subTest(screenshot=screenshot):
-                # A fresh checkout per case: an omitted file must not be satisfied by leftovers.
-                case = self.scratch / Path(screenshot).stem
+                # A fresh checkout per locale and image: no omitted file can be left over.
+                image = Path(screenshot)
+                case = self.scratch / f"{image.parent.name}-{image.stem}"
                 self.repo = case / "checkout"
                 self.output = case / "output"
                 self.repo.mkdir(parents=True)
