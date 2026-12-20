@@ -38,7 +38,8 @@ SCREENSHOTS = (
 # Explicit expected release contents; do not generate fixtures from the
 # implementation under test, or a mistaken allowlist could pass silently.
 EXPECTED_FILES = {
-    "AVATAR-PACK-SPEC.md", "CHANGELOG.md", "CHANGELOG.en.md", "LICENSE", "README.md", "README.en.md",
+    "AVATAR-PACK-SPEC.md", "CHANGELOG.md", "LICENSE", "README.md",
+    "i18n/zh-CN/AVATAR-PACK-SPEC.md", "i18n/zh-CN/CHANGELOG.md", "i18n/zh-CN/README.md",
     "assets/logo.png", *SCREENSHOTS,
     "agents/team-reviewer.md", "agents/team-worker.md", "examples/models.example.json",
     "hooks.json", "mcp_config.json", "package.json", "plugin.json",
@@ -83,8 +84,8 @@ class PackagingTests(unittest.TestCase):
             "mcpServers": {"task-board": {"env": {"AGENT_TEAM_PLUGIN_VERSION": VERSION}}},
         })
         self.put("mcp-server/src/ui/contract.ts", f'export const PLUGIN_VERSION = "{VERSION}";\r\n'.encode())
-        self.put("README.md", f"# Agent Team\n\n版本 `{VERSION}`。说明。\n\n2.0.0 历史条目。\n".encode("utf-8"))
-        self.put("README.en.md", f"# Agent Team\n\nVersion `{VERSION}`. Notes.\n\n2.0.0 history entry.\n".encode("utf-8"))
+        self.put("README.md", f"# Agent Team\n\nVersion `{VERSION}`. Notes.\n\n2.0.0 history entry.\n".encode("utf-8"))
+        self.put("i18n/zh-CN/README.md", f"# Agent Team\n\n版本 `{VERSION}`。说明。\n\n2.0.0 历史条目。\n".encode("utf-8"))
         self.put("skills/agent-team/SKILL.md", f"---\nname: agent-team\n---\n\n# Agent Team Protocol (v{VERSION})\n".encode())
 
     def build_fixture(self, *, omit: str | None = None) -> dict[str, bytes]:
@@ -123,8 +124,8 @@ class PackagingTests(unittest.TestCase):
             ("plugin.json", json.dumps({"version": old}).encode(), "plugin.json"),
             ("mcp_config.json", json.dumps(mcp).encode(), "AGENT_TEAM_PLUGIN_VERSION"),
             ("mcp-server/src/ui/contract.ts", f'export const PLUGIN_VERSION = "{old}";'.encode(), "contract.ts"),
-            ("README.md", f"版本 `{old}`。\n\n旧小节里的 `{VERSION}`。".encode(), "README.md"),
-            ("README.en.md", f"Version `{old}`.\n\nOld section mentions `{VERSION}`.".encode(), "README.en.md"),
+            ("README.md", f"Version `{old}`.\n\nOld section mentions `{VERSION}`.".encode(), "README.md"),
+            ("i18n/zh-CN/README.md", f"版本 `{old}`。\n\n旧小节里的 `{VERSION}`。".encode(), "i18n/zh-CN/README.md"),
             ("skills/agent-team/SKILL.md", f"# Agent Team Protocol (v{old})\n{VERSION}".encode(), "SKILL.md"),
         ):
             with self.subTest(path=relative, expected_error=expected_error):
@@ -166,7 +167,8 @@ class PackagingTests(unittest.TestCase):
             "dist/spare.js", "dist/assets/avatar-packs/chibi-doll/forgotten.png",
             "dist/local-checkout/.git", "dist/local-checkout/dist/mcp-server/index.js",
             "skills/agent-team/references/private.md", "mcp-server/src/private.ts",
-            "CONTRIBUTING.md", "artifacts/older.zip",
+            "CONTRIBUTING.md", "i18n/zh-CN/CONTRIBUTING.md", "README.en.md", "CHANGELOG.en.md",
+            "artifacts/older.zip",
             "assets/screenshots/board.png.orig", "assets/screenshots/dependencies.png",
             "assets/screenshots/extra.png", "assets/screenshots/nested/board.png",
             "assets/screenshots/team.png",

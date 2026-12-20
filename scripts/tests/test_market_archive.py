@@ -36,7 +36,8 @@ SCREENSHOTS = (
 
 # Explicit market release payload; do not derive it from the implementation.
 EXPECTED_FILES = {
-    "AVATAR-PACK-SPEC.md", "CHANGELOG.md", "CHANGELOG.en.md", "LICENSE", "README.md", "README.en.md",
+    "AVATAR-PACK-SPEC.md", "CHANGELOG.md", "LICENSE", "README.md",
+    "i18n/zh-CN/AVATAR-PACK-SPEC.md", "i18n/zh-CN/CHANGELOG.md", "i18n/zh-CN/README.md",
     "assets/logo.png", *SCREENSHOTS,
     "agents/team-reviewer.md", "agents/team-worker.md", "examples/models.example.json",
     "hooks.json", "mcp_config.json", "package.json", "plugin.json",
@@ -125,8 +126,8 @@ class MarketArchiveTests(unittest.TestCase):
             "mcpServers": {"task-board": {"env": {"AGENT_TEAM_PLUGIN_VERSION": VERSION}}},
         })
         self.put("mcp-server/src/ui/contract.ts", f'export const PLUGIN_VERSION = "{VERSION}";\r\n'.encode())
-        self.put("README.md", f"# Agent Team\n\n版本 `{VERSION}`。说明。\n".encode("utf-8"))
-        self.put("README.en.md", f"# Agent Team\n\nVersion `{VERSION}`. Notes.\n".encode("utf-8"))
+        self.put("README.md", f"# Agent Team\n\nVersion `{VERSION}`. Notes.\n".encode("utf-8"))
+        self.put("i18n/zh-CN/README.md", f"# Agent Team\n\n版本 `{VERSION}`。说明。\n".encode("utf-8"))
         self.put("skills/agent-team/SKILL.md", f"---\nname: agent-team\n---\n\n# Agent Team Protocol (v{VERSION})\n".encode())
 
     def build_fixture(self) -> dict[str, bytes]:

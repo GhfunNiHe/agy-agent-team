@@ -32,10 +32,8 @@ RUNTIME_PACKAGE_FIELDS = ("name", "version", "type", "license", "engines", "priv
 PLUGIN_FILES = (
     "AVATAR-PACK-SPEC.md",
     "CHANGELOG.md",
-    "CHANGELOG.en.md",
     "LICENSE",
     "README.md",
-    "README.en.md",
     "agents/team-reviewer.md",
     "agents/team-worker.md",
     "assets/logo.png",
@@ -44,6 +42,9 @@ PLUGIN_FILES = (
     "assets/screenshots/sidebar.png",
     "examples/models.example.json",
     "hooks.json",
+    "i18n/zh-CN/AVATAR-PACK-SPEC.md",
+    "i18n/zh-CN/CHANGELOG.md",
+    "i18n/zh-CN/README.md",
     "mcp_config.json",
     "package.json",
     "plugin.json",
@@ -143,8 +144,8 @@ def check_version(read_input: Callable[[str], bytes], tag: str | None) -> str:
 
     for relative, pattern in (
         ("mcp-server/src/ui/contract.ts", r"^export const PLUGIN_VERSION[ \t]*=[ \t]*[\"']([^\"'\n]+)[\"'];[ \t]*$"),
-        ("README.md", r"^版本[ \t]+`([^`\n]+)`。"),
-        ("README.en.md", r"^Version[ \t]+`([^`\n]+)`\."),
+        ("README.md", r"^Version[ \t]+`([^`\n]+)`\."),
+        ("i18n/zh-CN/README.md", r"^版本[ \t]+`([^`\n]+)`。"),
         ("skills/agent-team/SKILL.md", r"^# Agent Team Protocol \(v([^()\n]+)\)[ \t]*$"),
     ):
         if version_from_text(read_input, relative, pattern) != version:

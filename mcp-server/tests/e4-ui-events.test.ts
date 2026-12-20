@@ -5,6 +5,7 @@ import { Script } from "node:vm";
 import { crc32 } from "node:zlib";
 import { build } from "esbuild";
 import { beforeAll, describe, expect, it, vi } from "vitest";
+import { EN } from "../ui/i18n/locales/en.js";
 import { ZH_CN } from "../ui/i18n/locales/zh-CN.js";
 
 // E4 P3-4 / P3-6 / P3-8(3): real browser UI modules in the tiny fake DOM used by
@@ -498,16 +499,18 @@ function avatarFixture(workspaceActive?: string) {
 describe("E4 P3-4 ZIP import activation contract and drawer file URIs", () => {
   it("keeps ui-and-avatars.md aligned with the UI's immediate global ZIP activation", () => {
     const docSource = readFileSync(resolve(import.meta.dirname, "../../skills/agent-team/references/ui-and-avatars.md"), "utf8");
-    const start = docSource.indexOf("Settings → 外观与头像");
-    const end = docSource.indexOf("### Local pixelizer script", start);
-    expect(start).toBeGreaterThan(-1);
+    const section = docSource.indexOf("## Pixel avatar topology & v2 packs");
+    expect(section).toBeGreaterThan(-1);
+    const start = docSource.indexOf(`${EN["settings.title"]} → ${EN["settings.tab.appearance"]}`, section);
+    const end = docSource.indexOf("### Local pixelizer script", section);
+    expect(start).toBeGreaterThan(section);
     expect(end).toBeGreaterThan(start);
     const paragraph = docSource.slice(start, end).replace(/\s+/g, " ").trim();
     expect(paragraph).not.toContain("not activated until selected");
     expect(paragraph).toMatch(/activates it immediately|immediately activates the pack|立即在全局启用/i);
     expect(paragraph).toContain("activate: true");
     expect(paragraph).toMatch(/project selection[^.]*overrides the global/i);
-    expect(paragraph).toContain("清除项目单独设置");
+    expect(paragraph).toContain(EN["avatarSettings.createAvatarSettingsPanel.clearProjectOverride"]);
     expect(paragraph).toContain("without a second confirmation");
 
     const uiSource = readFileSync(resolve(import.meta.dirname, "../ui/avatar-settings.ts"), "utf8");
