@@ -31,7 +31,7 @@
 - **Diff 导航**：`.diff-file-nav` 按父目录将文件归入可折叠的 `<details>` 清单，达到八个文件时提供路径筛选。未跟踪（`??`）文件缺少数据时不显示伪造的 `+0 −0`；Diff 按需加载时更新计数。展开的抽屉不再重复显示标题。
 - **Diff 文件打开与剪贴板回退**：界面检查宿主是否支持 `app.openLink`；不支持时复制绝对路径并显示本地化 Toast，保留 `[redacted]` 守卫。全站统一使用 `copyText` 剪贴板回退实现。
 
-**验证边界：** 本版未重新执行真实 Antigravity 宿主中的 SEC-002A 隔离测试，不对此作出新的验证声明。
+**验证边界：** 已在当前 Antigravity 桌面宿主实测确认 3 个 `app-only` 写工具（`team_ui_approval_save`、`team_ui_plan_decide`、`team_ui_task_review`）均被宿主层拦截（`is not enabled`）。
 
 ## 1.0.2
 

@@ -31,7 +31,7 @@ These are the changes in 1.1.0. See [GitHub Releases](https://github.com/rein1t/
 - **Diff navigation**: `.diff-file-nav` groups files by parent directory in collapsible `<details>` lists and offers a path filter at eight or more files. Untracked (`??`) files do not get fabricated `+0 −0` counts when data is unavailable; counts update as diffs load on demand. The expanded drawer no longer repeats its title.
 - **Diff file opening and clipboard fallback**: The UI checks host support for `app.openLink`; otherwise it copies the absolute path and shows a localized toast, retaining the `[redacted]` guard. The UI now shares one `copyText` clipboard fallback.
 
-**Verification boundary:** SEC-002A isolation testing in the real Antigravity host was not rerun for this release. This release makes no new verification claim about SEC-002A.
+**Verification boundary:** Verified in the current Antigravity desktop host that all three `app-only` write tools (`team_ui_approval_save`, `team_ui_plan_decide`, and `team_ui_task_review`) are blocked by the host layer (`is not enabled`).
 
 ## 1.0.2
 

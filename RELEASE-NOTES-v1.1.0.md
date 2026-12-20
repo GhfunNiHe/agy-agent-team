@@ -27,7 +27,7 @@
 - **Diff 导航**：`.diff-file-nav` 按父目录将文件归入可折叠的 `<details>` 清单，达到八个文件时提供路径筛选。未跟踪（`??`）文件缺少数据时不显示伪造的 `+0 −0`；Diff 按需加载时更新计数。展开的抽屉不再重复显示标题。
 - **Diff 文件打开与剪贴板回退**：界面检查宿主是否支持 `app.openLink`；不支持时复制绝对路径并显示本地化 Toast，保留 `[redacted]` 守卫。全站统一使用 `copyText` 剪贴板回退实现。
 
-**验证边界：** 本版未重新执行真实 Antigravity 宿主中的 SEC-002A 隔离测试，不对此作出新的验证声明。
+**验证边界：** 已在当前 Antigravity 桌面宿主实测确认 3 个 `app-only` 写工具（`team_ui_approval_save`、`team_ui_plan_decide`、`team_ui_task_review`）均被宿主层拦截（`is not enabled`）。
 
 ---
 
@@ -60,4 +60,4 @@
 - **Diff navigation**: `.diff-file-nav` groups files by parent directory in collapsible `<details>` lists and offers a path filter at eight or more files. Untracked (`??`) files do not get fabricated `+0 −0` counts when data is unavailable; counts update as diffs load on demand. The expanded drawer no longer repeats its title.
 - **Diff file opening and clipboard fallback**: The UI checks host support for `app.openLink`; otherwise it copies the absolute path and shows a localized toast, retaining the `[redacted]` guard. The UI now shares one `copyText` clipboard fallback.
 
-**Verification boundary:** SEC-002A isolation testing in the real Antigravity host was not rerun for this release. This release makes no new verification claim about SEC-002A.
+**Verification boundary:** Verified in the current Antigravity desktop host that all three `app-only` write tools (`team_ui_approval_save`, `team_ui_plan_decide`, and `team_ui_task_review`) are blocked by the host layer (`is not enabled`).
