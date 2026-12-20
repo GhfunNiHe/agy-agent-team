@@ -1,22 +1,18 @@
+import { getLocale, t, tCompact, type I18nKey } from "./i18n/index.js";
 import type { AvatarAsset, UiNode, UiTask } from "../src/ui/contract";
 import { extractTurnBadge } from "./attention.js";
 import { renderAvatar, STATE_LABEL } from "./avatar-view.js";
 import { animateKanbanFlip, syncFilterPill } from "./shared-transition.js";
+import { TASK_STATUS_LABEL } from "./view-utils.js";
 import { flipLayout } from "./interaction-motion.js";
 
 // Blocked and interrupted tasks stay in the active bucket: they still hold an
 // owner and still need attention, so hiding them under "pending" would lie.
 const COLUMN_ORDER = ["pending", "in_progress", "completed"] as const;
 const FILTER_ORDER = ["all", "in_progress", "pending", "completed"] as const;
-const LABELS = {
-  all: "全部",
-  in_progress: "进行中",
-  pending: "待办",
-  completed: "已完成",
-  blocked: "已阻塞",
-  interrupted: "已中断",
-};
 type Filter = typeof FILTER_ORDER[number];
+const FILTER_KEYS = { all: "board.filter.all", pending: "board.status.pending", in_progress: "board.status.inProgress", completed: "board.status.completed" } as const satisfies Record<Filter, I18nKey>;
+
 type TaskStatus = UiTask["status"];
 type BucketStatus = typeof COLUMN_ORDER[number];
 
@@ -203,12 +199,13 @@ export function createTaskBoardView(options: BoardOptions) {
     root.dataset.status = status;
     const title = el("h3", "board-title");
     const count = el("span", "board-count");
-    title.append(LABELS[status] + " ", count);
+    const label = el("span", "board-column-label");
+    title.append(label, " ", count);
     const items = list("board-list");
     const empty = el("p", "board-empty");
-    empty.textContent = "暂无任务";
+    empty.textContent = t("board.empty.column");
     root.append(title, items, empty);
-    return [status, { root, count, items, empty }] as const;
+    return [status, { root, label, count, items, empty }] as const;
   }));
   let state: BoardState = { tasks: [], nodes: [], focusedMemberId: null, focusedTaskId: null };
   let filter: Filter = "all";
@@ -223,7 +220,6 @@ export function createTaskBoardView(options: BoardOptions) {
     control.dataset.filter = status;
     control.setAttribute("aria-controls", board.id);
     const label = el("span", "board-filter-label");
-    label.textContent = LABELS[status];
     const count = el("span", "board-filter-count");
     control.append(label, " ", count);
     onClick(control, () => {
@@ -233,14 +229,14 @@ export function createTaskBoardView(options: BoardOptions) {
       else flipLayout(board, ".task-card", () => paint(true));
       board.scrollTop = 0;
     });
-    return [status, { control, count }] as const;
+    return [status, { control, label, count }] as const;
   }));
   const pill = el("span", "filter-pill-bg");
   pill.setAttribute("aria-hidden", "true");
   filters.replaceChildren(pill, ...[...filterViews.values()].map(({ control }) => control));
   const alignPill = (immediate = true) => syncFilterPill(pill, filterViews.get(filter)!.control, immediate);
   layoutToggle.type = "button";
-  layoutToggle.textContent = "看板视图";
+  layoutToggle.textContent = t("board.layout.kanban");
   layoutToggle.setAttribute("aria-controls", board.id);
   clearFocus.type = "button";
   onClick(layoutToggle, () => {
@@ -286,7 +282,7 @@ export function createTaskBoardView(options: BoardOptions) {
         renderAvatar(avatar, { label: member.label, state: member.state, asset, accent: member.accent });
       }
       setText(name, member.label);
-      owner.title = "聚焦负责人：" + member.label;
+      owner.title = t("board.focus.owner", { member: member.label });
       owner.setAttribute("aria-label", owner.title);
       owner.setAttribute("aria-pressed", String(memberMatch));
     } else if (task.owner) {
@@ -294,18 +290,19 @@ export function createTaskBoardView(options: BoardOptions) {
       fallbackOwner.title = task.owner;
     }
     blocked.hidden = blockers.length === 0 && !statusBadge;
-    setText(blocked, statusBadge ? LABELS[task.status] : blockers.length ? "阻塞 " + blockers.length : "");
+    setText(blocked, statusBadge ? TASK_STATUS_LABEL[task.status] : blockers.length ? t("board.blockers.count", { count: blockers.length }) : "");
+    const reason = task.status_reason ?? TASK_STATUS_LABEL[task.status];
     blocked.title = statusBadge
-      ? (task.status_reason ?? LABELS[task.status]) + (blockers.length ? " · 等待 " + blockers.length + " 个任务" : "")
-      : blockers.length ? "等待任务：" + blockers.map(idLabel).join("、") : "";
+      ? (blockers.length ? t("board.blockers.waitingCount", { reason, count: blockers.length }) : reason)
+      : blockers.length ? t("board.blockers.waitingList", { tasks: blockers.map(idLabel).join(getLocale() === "en" ? ", " : "、") }) : "";
     overlap.hidden = !task.has_overlap && !task.has_scope_conflict;
-    setText(overlap, overlap.hidden ? "" : "写域冲突");
-    overlap.title = [task.has_overlap ? "写域重叠" : "", task.has_scope_conflict ? "写入越界" : ""]
+    setText(overlap, overlap.hidden ? "" : t("board.scope.conflict"));
+    overlap.title = [task.has_overlap ? t("board.scope.overlap") : "", task.has_scope_conflict ? t("board.scope.outside") : ""]
       .filter(Boolean).join(" · ");
-    const reviewLabel = task.review_status === "passed" ? "审阅通过"
-      : task.review_status === "caught_and_fixed" ? "已拦截并修复"
-      : task.review_status === "in_review" ? "审阅中"
-      : task.review_status === "changes_requested" ? "待返工"
+    const reviewLabel = task.review_status === "passed" ? t("board.review.passed")
+      : task.review_status === "caught_and_fixed" ? t("board.review.fixed")
+      : task.review_status === "in_review" ? t("board.review.inProgress")
+      : task.review_status === "changes_requested" ? t("board.review.changesRequested")
       : "";
     review.hidden = reviewLabel === "";
     if (!review.hidden) {
@@ -315,8 +312,8 @@ export function createTaskBoardView(options: BoardOptions) {
       const maxRounds = task.max_review_rounds ?? 2;
       review.title = [
         reviewLabel,
-        task.review_model ? "审阅模型：" + task.review_model : "",
-        rounds > 0 ? `第 ${rounds}/${maxRounds} 轮` : "",
+        task.review_model ? t("board.review.model", { model: task.review_model }) : "",
+        rounds > 0 ? t("board.review.round", { round: rounds, maxRounds }) : "",
       ].filter(Boolean).join(" · ");
     } else {
       delete review.dataset.review;
@@ -326,21 +323,21 @@ export function createTaskBoardView(options: BoardOptions) {
     if (task.status === "completed" && task.write_scopes.length > 0) {
       ctxAction.hidden = false;
       ctxAction.dataset.kind = "diff";
-      setText(ctxAction, "查看 Diff");
-      ctxAction.title = "直接打开抽屉并定位到该任务的 Git Diff";
+      setText(ctxAction, t("board.task.diff"));
+      ctxAction.title = t("board.task.diffHint");
       ctxBadge.hidden = true;
     } else if (task.status === "blocked" || task.status === "interrupted") {
       ctxAction.hidden = false;
       ctxAction.dataset.kind = "intervene";
-      setText(ctxAction, "继续 / 介入");
-      ctxAction.title = "直达成员聚焦页或任务详情进行介入";
+      setText(ctxAction, t("board.task.intervene"));
+      ctxAction.title = t("board.task.interveneHint");
       ctxBadge.hidden = true;
     } else if (task.status === "in_progress") {
       ctxAction.hidden = true;
       delete ctxAction.dataset.kind;
       const turn = member ? extractTurnBadge(member) : "";
-      const phase = member ? STATE_LABEL[member.state] : "进行中";
-      const badgeText = turn ? `${turn} 轮 · ${phase}` : phase;
+      const phase = member ? STATE_LABEL[member.state] : t("board.status.inProgress");
+      const badgeText = turn ? t("board.task.phase", { turn, phase }) : phase;
       ctxBadge.hidden = !badgeText;
       setText(ctxBadge, badgeText);
     } else {
@@ -349,7 +346,7 @@ export function createTaskBoardView(options: BoardOptions) {
       ctxBadge.hidden = true;
     }
     meta.hidden = !ownerControl && blocked.hidden && overlap.hidden && review.hidden && ctxAction.hidden && ctxBadge.hidden;
-    main.setAttribute("aria-label", [idLabel(task.id), task.subject, LABELS[task.status], blocked.textContent, overlap.title, reviewLabel]
+    main.setAttribute("aria-label", [idLabel(task.id), task.subject, TASK_STATUS_LABEL[task.status], blocked.textContent, overlap.title, reviewLabel]
       .filter(Boolean).join(" · "));
   }
 
@@ -385,23 +382,29 @@ export function createTaskBoardView(options: BoardOptions) {
       if (!taskStatus.has(id)) { rows.get(id)?.item.remove(); rows.delete(id); }
     }
     focusRow.hidden = !focus;
-    setText(focusLabel, focus ? "已聚焦：" + focus.label : "");
+    setText(focusLabel, focus ? t("board.focus.active", { member: focus.label }) : "");
     board.dataset.filter = filter;
     for (const [status, view] of filterViews) {
       view.control.setAttribute("aria-pressed", String(filter === status));
+      const key = FILTER_KEYS[status];
+      const compact = board.closest("[data-compact=true]") !== null;
+      setText(view.label, compact ? tCompact(key) : t(key));
+      view.control.title = compact ? t(key) : "";
       setText(view.count, "(" + counts[status] + ")");
     }
     const total = state.taskCount ?? state.tasks.length;
     const capped = total > state.tasks.length;
     truncated.hidden = !capped;
     setText(truncated, capped
-      ? "当前仅展示 " + state.tasks.length + " / 共 " + total + " 项任务（已达看板单次展示上限）"
+      ? t("board.list.capped", { shown: state.tasks.length, total })
       : "");
 
     if (kanban) {
       const visibleColumns: HTMLElement[] = [];
       for (const [status, column] of columns) {
         if (filter !== "all" && filter !== status) continue;
+        setText(column.label, t(FILTER_KEYS[status]));
+        setText(column.empty, t("board.empty.column"));
         setText(column.count, String(counts[status]));
         column.empty.hidden = counts[status] > 0;
         syncChildren(column.items, entries.filter((entry) => bucketOf(entry.task.status) === status).map(({ item }) => item));
@@ -410,7 +413,7 @@ export function createTaskBoardView(options: BoardOptions) {
       syncChildren(board, [truncated, ...visibleColumns]);
     } else {
       syncChildren(flow, entries.map(({ item }) => item));
-      setText(empty, filter === "all" ? "暂无共享任务" : "暂无" + LABELS[filter] + "任务");
+      setText(empty, filter === "all" ? t("board.empty.shared") : t("board.empty.filtered", { status: t(FILTER_KEYS[filter]) }));
       syncChildren(board, [truncated, ...(entries.length ? [flow] : [empty])]);
     }
     alignPill(!animate);
@@ -430,8 +433,8 @@ export function createTaskBoardView(options: BoardOptions) {
     layoutToggle.hidden = !wide;
     const isKanban = layout === "kanban";
     layoutToggle.setAttribute("aria-pressed", String(isKanban));
-    layoutToggle.textContent = isKanban ? "看板视图" : "列表视图";
-    const toggleHint = isKanban ? "当前为看板视图，点击切换为列表视图" : "当前为列表视图，点击切换为看板视图";
+    layoutToggle.textContent = isKanban ? t("board.layout.kanban") : t("board.layout.list");
+    const toggleHint = isKanban ? t("board.layout.switchToList") : t("board.layout.switchToKanban");
     layoutToggle.setAttribute("aria-label", toggleHint);
     layoutToggle.title = toggleHint;
     if (board.dataset.layout !== layout) {
@@ -448,6 +451,7 @@ export function createTaskBoardView(options: BoardOptions) {
   resize();
 
   return {
+    refreshLocale() { resize(); paint(); },
     render(next: BoardState): void {
       if (disposed) return;
       state = next;

@@ -1,6 +1,7 @@
 import { isIP } from 'node:net';
 import { ConfigFiles, type ConfigScope, type JsonObject } from '../state-files.js';
 import { TeamError } from '../types.js';
+import { uiI18n, type UiI18nDescriptor } from '../ui/display-helpers.js';
 import type { Redactor } from './config.js';
 import { isLoopbackHost, parseConfiguredEndpoint, requestConfiguredJson, type ConfiguredJsonRequest } from './configured-json.js';
 import { ConfiguredJsonError } from './provider-diagnostic.js';
@@ -23,6 +24,7 @@ export interface WebProviderSummary extends Omit<WebDraft, 'apiKey' | 'clearKey'
   /** The layer supplying the effective row, independent of whether its ID has a preset. */
   readonly configOrigin: ConfigScope | 'builtin';
   preset?: boolean;
+  displayName_i18n?: UiI18nDescriptor;
 }
 export interface WebConfig { search: WebProviderSummary[]; fetch: WebProviderSummary[]; routes: WebRoutes }
 
@@ -104,7 +106,9 @@ const PRESETS: Record<WebKind, readonly Provider[]> = {
   ],
 };
 
-function invalid(message: string): never { throw new TeamError('TEAM_INVALID_ARGUMENT', message); }
+function invalid(message: string, key: string): never {
+  throw new TeamError('TEAM_INVALID_ARGUMENT', message, { message_i18n: uiI18n(key) });
+}
 function isRecord(value: unknown): value is JsonObject {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
   const proto: unknown = Object.getPrototypeOf(value);
@@ -117,16 +121,16 @@ function own(value: unknown, key: string): unknown {
 }
 function findPreset(kind: WebKind, id: string): Provider | undefined { return PRESETS[kind].find((row) => row.id === id); }
 function normalizeId(value: unknown): string {
-  if (typeof value !== 'string' || !ID.test(value) || BAD_PATH_PART.has(value.toLowerCase())) invalid('Invalid Web provider ID.');
+  if (typeof value !== 'string' || !ID.test(value) || BAD_PATH_PART.has(value.toLowerCase())) invalid('Invalid Web provider ID.', 'backend.webConfig.error.providerId');
   return value.toLowerCase();
 }
 function normalizeKind(value: unknown): WebKind {
-  if (value !== 'search' && value !== 'fetch') invalid('Invalid Web provider kind.');
+  if (value !== 'search' && value !== 'fetch') invalid('Invalid Web provider kind.', 'backend.webConfig.error.providerKind');
   return value;
 }
 function bool(value: unknown): boolean | undefined {
   if (value === undefined || typeof value === 'boolean') return value;
-  return invalid('Web settings contain an invalid boolean.');
+  return invalid('Web settings contain an invalid boolean.', 'backend.webConfig.error.invalidBoolean');
 }
 function pathParts(value: string): string[] | undefined {
   if (!value || value.length > 180) return undefined;
@@ -146,23 +150,23 @@ function fieldAt(value: unknown, path: string | undefined): unknown {
 function tokenNames(kind: WebKind): readonly string[] { return kind === 'search' ? ['query', 'count'] : ['url']; }
 function validateTokens(value: string, kind: WebKind): void {
   const rest = value.replace(/\{\{([a-z]+)\}\}/gu, (match, name: string) => tokenNames(kind).includes(name) ? '' : match);
-  if (rest.includes('{{') || rest.includes('}}')) invalid('Web templates contain an unsupported placeholder.');
+  if (rest.includes('{{') || rest.includes('}}')) invalid('Web templates contain an unsupported placeholder.', 'backend.webConfig.error.unsupportedPlaceholder');
 }
 function parseTemplate(value: string, kind: WebKind, method: WebDraft['method']): TemplateData {
   let parsed: unknown;
-  try { parsed = JSON.parse(value); } catch { return invalid('Web request template must be valid JSON.'); }
+  try { parsed = JSON.parse(value); } catch { return invalid('Web request template must be valid JSON.', 'backend.webConfig.error.invalidJson'); }
   if (!isRecord(parsed) && (method !== 'POST' || !Array.isArray(parsed))) {
-    return invalid('A GET template must be a JSON object; a POST template must be a JSON object or array.');
+    return invalid('A GET template must be a JSON object; a POST template must be a JSON object or array.', 'backend.webConfig.error.invalidTemplateShape');
   }
   let nodes = 0;
   const visit = (part: unknown, depth: number): void => {
-    if (++nodes > MAX_TEMPLATE_NODES || depth > MAX_TEMPLATE_DEPTH) invalid('Web request template is too complex.');
-    if (typeof part === 'number' && !Number.isFinite(part)) invalid('Web request template contains an invalid number.');
+    if (++nodes > MAX_TEMPLATE_NODES || depth > MAX_TEMPLATE_DEPTH) invalid('Web request template is too complex.', 'backend.webConfig.error.templateComplexity');
+    if (typeof part === 'number' && !Number.isFinite(part)) invalid('Web request template contains an invalid number.', 'backend.webConfig.error.invalidTemplateNumber');
     if (typeof part === 'string') validateTokens(part, kind);
     else if (Array.isArray(part)) part.forEach((entry) => visit(entry, depth + 1));
     else if (isRecord(part)) for (const [key, entry] of Object.entries(part)) {
       if (BAD_PATH_PART.has(key) || key.includes('{{') || key.includes('}}') || CONTROL.test(key) || key.length > 128) {
-        invalid('Web template placeholders are only allowed in values.');
+        invalid('Web template placeholders are only allowed in values.', 'backend.webConfig.error.templatePlaceholderPosition');
       }
       visit(entry, depth + 1);
     }
@@ -170,7 +174,7 @@ function parseTemplate(value: string, kind: WebKind, method: WebDraft['method'])
   if (method === 'GET') {
     for (const [name, entry] of Object.entries(parsed)) {
       if (!PARAM.test(name) || CREDENTIAL_PARAM.test(name) || !['boolean', 'string', 'number'].includes(typeof entry)) {
-        invalid('GET template entries must be safe named query parameters with scalar values.');
+        invalid('GET template entries must be safe named query parameters with scalar values.', 'backend.webConfig.error.invalidQueryEntries');
       }
     }
   }
@@ -182,9 +186,9 @@ function decodePercent(value: string): string {
 }
 function normalizedEndpoint(value: unknown, kind: WebKind): URL {
   const url = parseConfiguredEndpoint(value, { query: true });
-  if (/\{\{|\}\}/u.test(decodePercent(url.origin + url.pathname))) invalid('Web template placeholders are only allowed in values.');
+  if (/\{\{|\}\}/u.test(decodePercent(url.origin + url.pathname))) invalid('Web template placeholders are only allowed in values.', 'backend.webConfig.error.templatePlaceholderPosition');
   for (const [name, param] of url.searchParams) {
-    if (!PARAM.test(name) || (CREDENTIAL_PARAM.test(name) && param !== '')) invalid('Keep Web endpoint credentials in the credential settings.');
+    if (!PARAM.test(name) || (CREDENTIAL_PARAM.test(name) && param !== '')) invalid('Keep Web endpoint credentials in the credential settings.', 'backend.webConfig.error.endpointCredential');
     validateTokens(param, kind);
   }
   return url;
@@ -192,13 +196,13 @@ function normalizedEndpoint(value: unknown, kind: WebKind): URL {
 function validateHeader(value: string): void {
   const lower = value.toLowerCase();
   if (!TOKEN.test(value) || FORBIDDEN_HEADERS.has(lower) || /^(?:proxy-|sec-|x-forwarded-)/u.test(lower)) {
-    invalid('Web authentication header is reserved or invalid.');
+    invalid('Web authentication header is reserved or invalid.', 'backend.webConfig.error.reservedAuthHeader');
   }
 }
 function readKey(value: unknown): string | undefined {
   if (value === undefined || value === '') return undefined;
   if (typeof value !== 'string' || value.length > MAX_KEY_LENGTH || !/^[\x20-\x7e]+$/u.test(value)) {
-    invalid('Web API key is invalid or too long.');
+    invalid('Web API key is invalid or too long.', 'backend.webConfig.error.invalidApiKey');
   }
   return value.trim() || undefined;
 }
@@ -220,32 +224,32 @@ function suppliedLiteral(value: unknown): string | undefined {
   return typeof key === 'string' && key.length <= MAX_KEY_LENGTH ? key.trim() || undefined : undefined;
 }
 function normalizeProvider(value: unknown): Provider {
-  if (!isRecord(value)) invalid('Web provider must be an object.');
+  if (!isRecord(value)) invalid('Web provider must be an object.', 'backend.webConfig.error.providerObject');
   const kind = normalizeKind(own(value, 'kind'));
   const id = normalizeId(own(value, 'id'));
-  if (id === 'auto' || id === 'http') invalid('The built-in Web route cannot be changed.');
+  if (id === 'auto' || id === 'http') invalid('The built-in Web route cannot be changed.', 'backend.webConfig.error.builtinRouteChange');
   const builtin = findPreset(kind, id);
   const displayName = own(value, 'displayName');
   if (typeof displayName !== 'string' || !displayName.trim() || displayName.length > 120 || CONTROL.test(displayName)) {
-    invalid('Web provider display name must be 1–120 characters.');
+    invalid('Web provider display name must be 1–120 characters.', 'backend.webConfig.error.displayNameLength');
   }
   const url = normalizedEndpoint(own(value, 'endpoint'), kind);
   const method = own(value, 'method');
-  if (method !== 'GET' && method !== 'POST') invalid('Web request method must be GET or POST.');
+  if (method !== 'GET' && method !== 'POST') invalid('Web request method must be GET or POST.', 'backend.webConfig.error.method');
   let authType = own(value, 'authType');
-  if (authType !== 'bearer' && authType !== 'header' && authType !== 'query' && authType !== 'none') invalid('Invalid Web authentication mode.');
+  if (authType !== 'bearer' && authType !== 'header' && authType !== 'query' && authType !== 'none') invalid('Invalid Web authentication mode.', 'backend.webConfig.error.authMode');
   const loopback = isLoopbackHost(url.hostname);
   if (loopback) authType = 'none';
   const enabled = bool(own(value, 'enabled')) ?? true;
   const row: Provider = { kind, id, displayName: displayName.trim(), endpoint: url.href, method, authType: authType as WebDraft['authType'], enabled };
   const reuse = bool(own(value, 'reuseDeepSeekKey'));
   if (authType !== 'none') {
-    if (url.protocol !== 'https:') invalid('Web credentials require HTTPS.');
+    if (url.protocol !== 'https:') invalid('Web credentials require HTTPS.', 'backend.webConfig.error.credentialHttps');
     const apiKey = readKey(own(value, 'apiKey'));
     if (apiKey !== undefined) row.apiKey = apiKey;
     const env = own(value, 'apiKeyEnv');
     if (env !== undefined && env !== '') {
-      if (typeof env !== 'string' || !ENV.test(env)) invalid('Invalid Web API key environment variable name.');
+      if (typeof env !== 'string' || !ENV.test(env)) invalid('Invalid Web API key environment variable name.', 'backend.webConfig.error.credentialEnvName');
       row.apiKeyEnv = env;
     } else if (env === '') {
       // Persist an explicit opt-out instead of silently restoring the preset's ENV on the next read.
@@ -255,46 +259,46 @@ function normalizeProvider(value: unknown): Provider {
     }
     if (reuse) {
       if (!builtin || id !== 'deepseek' || url.origin !== 'https://api.deepseek.com' || authType !== 'bearer') {
-        invalid('Model credential reuse is limited to the official DeepSeek HTTPS provider.');
+        invalid('Model credential reuse is limited to the official DeepSeek HTTPS provider.', 'backend.webConfig.error.reuseDeepSeekOnly');
       }
       row.reuseDeepSeekKey = true;
     }
     const builtinAuthName = builtin && builtin.authType === authType ? builtin.authName : undefined;
     if (authType === 'header' || authType === 'query') {
       const name = own(value, 'authName') ?? builtinAuthName;
-      if (typeof name !== 'string') invalid('Web authentication requires a header or query parameter name.');
+      if (typeof name !== 'string') invalid('Web authentication requires a header or query parameter name.', 'backend.webConfig.error.authName');
       if (authType === 'header') validateHeader(name);
       else if (!PARAM.test(name) || [...url.searchParams.keys()].some((param) => param.toLowerCase() === name.toLowerCase())) {
-        invalid('Web authentication query parameter is invalid or already present.');
+        invalid('Web authentication query parameter is invalid or already present.', 'backend.webConfig.error.authQuery');
       }
       row.authName = name;
     }
   } else if (reuse && !loopback) {
-    invalid('Model credential reuse requires official DeepSeek bearer authentication.');
+    invalid('Model credential reuse requires official DeepSeek bearer authentication.', 'backend.webConfig.error.reuseDeepSeekBearer');
   }
   const template = own(value, 'requestTemplate');
   if (template !== undefined && template !== '') {
-    if (typeof template !== 'string' || Buffer.byteLength(template) > MAX_TEMPLATE_BYTES) invalid('Web request template is too large.');
+    if (typeof template !== 'string' || Buffer.byteLength(template) > MAX_TEMPLATE_BYTES) invalid('Web request template is too large.', 'backend.webConfig.error.templateSize');
     const parsed = parseTemplate(template, kind, method);
     if (method === 'GET' && row.authType === 'query' && Object.keys(parsed as JsonObject).some((name) => name.toLowerCase() === row.authName!.toLowerCase())) {
-      invalid('Keep Web template credentials in the credential settings.');
+      invalid('Keep Web template credentials in the credential settings.', 'backend.webConfig.error.templateCredential');
     }
     row.requestTemplate = template;
   }
   for (const field of PATH_FIELDS) {
     const path = own(value, field);
     if (path === undefined || path === '') continue;
-    if (typeof path !== 'string' || !pathParts(path)) invalid('Invalid dotted path in Web response mapping.');
+    if (typeof path !== 'string' || !pathParts(path)) invalid('Invalid dotted path in Web response mapping.', 'backend.webConfig.error.responsePath');
     row[field] = path;
   }
-  if (kind === 'search' && !builtin && !row.resultsPath) invalid('Custom search providers require a results path.');
-  if (kind === 'fetch' && !builtin && !row.contentPath) invalid('Custom fetch providers require a content path.');
+  if (kind === 'search' && !builtin && !row.resultsPath) invalid('Custom search providers require a results path.', 'backend.webConfig.error.resultsPath');
+  if (kind === 'fetch' && !builtin && !row.contentPath) invalid('Custom fetch providers require a content path.', 'backend.webConfig.error.contentPath');
   return row;
 }
 
 function parseRoutes(value: unknown): Partial<WebRoutes> {
   if (value === undefined) return {};
-  if (!isRecord(value)) invalid('Web routes must be an object.');
+  if (!isRecord(value)) invalid('Web routes must be an object.', 'backend.webConfig.error.routesObject');
   const result: Partial<WebRoutes> = {};
   for (const kind of KINDS) {
     const id = own(value, kind);
@@ -310,15 +314,15 @@ function emptyLayer(): Layer { return { search: new Map(), fetch: new Map(), rou
 function readDocument(value: JsonObject | null): Layer {
   const layer = emptyLayer();
   if (value === null) return layer;
-  if (Buffer.byteLength(JSON.stringify(value)) > MAX_FILE_BYTES) invalid('Web settings file is too large.');
+  if (Buffer.byteLength(JSON.stringify(value)) > MAX_FILE_BYTES) invalid('Web settings file is too large.', 'backend.webConfig.error.fileSize');
   layer.routes = parseRoutes(own(value, 'routes'));
   for (const kind of KINDS) {
     const rows = own(value, kind);
     if (rows === undefined) continue;
-    if (!Array.isArray(rows) || rows.length > MAX_ROWS) invalid('Web settings contain too many providers or invalid provider rows.');
+    if (!Array.isArray(rows) || rows.length > MAX_ROWS) invalid('Web settings contain too many providers or invalid provider rows.', 'backend.webConfig.error.providerCount');
     for (const item of rows) {
       const row = normalizeProvider(item);
-      if (row.kind !== kind || layer[kind].has(row.id)) invalid('Web settings contain duplicate or mismatched provider rows.');
+      if (row.kind !== kind || layer[kind].has(row.id)) invalid('Web settings contain duplicate or mismatched provider rows.', 'backend.webConfig.error.duplicateProvider');
       layer[kind].set(row.id, row);
       layer.originals.set(row, item as JsonObject);
     }
@@ -326,7 +330,7 @@ function readDocument(value: JsonObject | null): Layer {
   return layer;
 }
 function configFiles(context: WebContext, scope: ConfigScope): ConfigFiles {
-  if (scope !== 'global' && scope !== 'workspace') invalid('Invalid Web configuration scope.');
+  if (scope !== 'global' && scope !== 'workspace') invalid('Invalid Web configuration scope.', 'backend.webConfig.error.scope');
   return new ConfigFiles(scope, context.workspaceRoot, context.home);
 }
 function readLayer(context: WebContext, scope: ConfigScope, allowMissingRoot = false): Layer {
@@ -334,7 +338,7 @@ function readLayer(context: WebContext, scope: ConfigScope, allowMissingRoot = f
   catch (error) {
     if (allowMissingRoot && (error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') return emptyLayer();
     if (error instanceof TeamError) throw error;
-    return invalid('Unable to read Web settings safely.');
+    return invalid('Unable to read Web settings safely.', 'backend.webConfig.error.readSafely');
   }
 }
 function mergeLayers(global: Layer, project: Layer): Layer {
@@ -461,7 +465,7 @@ function maybeLayer(context: WebContext, scope: ConfigScope): Layer {
 }
 function modelRedactor(context: WebContext, previous: Redactor, strict: boolean): Redactor {
   try { return createModelSettingsRedactor({ ...context, env: modelEnvView(context, () => true) }, previous); } catch {
-    if (strict) invalid('Unable to verify Web settings against saved model credentials.');
+    if (strict) invalid('Unable to verify Web settings against saved model credentials.', 'backend.webConfig.error.verifyCredentials');
     return previous;
   }
 }
@@ -499,32 +503,38 @@ export function hasWebUrlCredential(value: string, redact: Redactor): boolean {
 }
 function checkTemplateFields(part: unknown, redact: Redactor): void {
   if ((typeof part === 'string' || typeof part === 'number') && hasWebCredential(String(part), redact)) {
-    invalid('Keep credentials out of Web request values.');
+    invalid('Keep credentials out of Web request values.', 'backend.webConfig.error.requestCredential');
   }
   if (part !== null && typeof part === 'object') for (const [key, value] of Object.entries(part)) {
-    if (hasWebCredential(key, redact)) invalid('Keep credentials out of Web request values.');
+    if (hasWebCredential(key, redact)) invalid('Keep credentials out of Web request values.', 'backend.webConfig.error.requestCredential');
     checkTemplateFields(value, redact);
   }
 }
 function checkTemplateAuthFields(part: TemplateData): void {
   if (part !== null && typeof part === 'object') for (const [key, value] of Object.entries(part)) {
-    if (CREDENTIAL_PARAM.test(key) && value !== null && value !== '') invalid('Keep Web template credentials in credential settings.');
+    if (CREDENTIAL_PARAM.test(key) && value !== null && value !== '') invalid('Keep Web template credentials in credential settings.', 'backend.webConfig.error.templateCredentialWithoutArticle');
     checkTemplateAuthFields(value);
   }
 }
 function assertPublicFields(row: Provider, redact: Redactor): void {
   const { apiKey: _key, ...fields } = row;
   for (const value of Object.values(fields)) {
-    if (typeof value === 'string' && hasWebCredential(value, redact)) invalid('Keep credentials out of Web provider fields and templates.');
+    if (typeof value === 'string' && hasWebCredential(value, redact)) invalid('Keep credentials out of Web provider fields and templates.', 'backend.webConfig.error.providerFieldCredential');
   }
   const endpoint = new URL(row.endpoint);
-  for (const [, value] of endpoint.searchParams) if (hasWebCredential(value, redact)) invalid('Keep credentials out of Web endpoint parameters.');
+  for (const [, value] of endpoint.searchParams) if (hasWebCredential(value, redact)) invalid('Keep credentials out of Web endpoint parameters.', 'backend.webConfig.error.endpointParamCredential');
   if (row.requestTemplate) {
     const template = parseTemplate(row.requestTemplate, row.kind, row.method);
     checkTemplateAuthFields(template);
     checkTemplateFields(template, redact);
   }
 }
+const DISPLAY_NAME_KEYS: Readonly<Partial<Record<string, string>>> = {
+  bocha: 'backend.webConfig.displayName.bocha',
+  searxng: 'backend.webConfig.displayName.searxng',
+  http: 'backend.webConfig.displayName.http',
+};
+
 function summarized(row: Provider, context: WebContext, global: Layer, redact: Redactor,
   configOrigin: WebProviderSummary['configOrigin']): WebProviderSummary {
   const { apiKey: _key, ...fields } = row;
@@ -535,7 +545,10 @@ function summarized(row: Provider, context: WebContext, global: Layer, redact: R
   }
   const { key, envDetected, authorizationRequired } = providerCredential(context, global, row);
   const configured = key !== undefined;
-  return { ...visible, configOrigin, credential: { configured, ...(configured ? { keyPreview: MASK } : {}),
+  const displayNameKey = configOrigin === 'builtin' && visible.displayName === row.displayName ? DISPLAY_NAME_KEYS[row.id] : undefined;
+  return { ...visible, configOrigin,
+    ...(displayNameKey === undefined ? {} : { displayName_i18n: uiI18n(displayNameKey) }),
+    credential: { configured, ...(configured ? { keyPreview: MASK } : {}),
     ...(row.apiKeyEnv ? { envVar: redactWebText(row.apiKeyEnv, redact) } : {}),
     envDetected, literalSaved: row.apiKey !== undefined, ...(authorizationRequired ? { authorizationRequired } : {}),
     ...(configOrigin === 'global' && protectedBinding(row, global) ? { protectedBinding: true } : {}) },
@@ -543,7 +556,7 @@ function summarized(row: Provider, context: WebContext, global: Layer, redact: R
 }
 
 export function listWebConfig(context: WebContext, scope: ConfigScope): WebConfig {
-  if (scope !== 'global' && scope !== 'workspace') invalid('Invalid Web configuration scope.');
+  if (scope !== 'global' && scope !== 'workspace') invalid('Invalid Web configuration scope.', 'backend.webConfig.error.scope');
   const global = readLayer(context, 'global');
   const project = readLayer(context, 'workspace', scope === 'global');
   const layer = scope === 'global' ? global : mergeLayers(global, project);
@@ -568,9 +581,9 @@ function originMatches(row: Provider, previous: Provider): boolean {
 function assertAllowedBinding(global: Layer, row: Provider, previous?: Provider): void {
   if (bindingAllowed(global, row)) return;
   if (previous && !originMatches(row, previous) && sameEnv(row.apiKeyEnv, previous.apiKeyEnv)) {
-    invalid('Confirmation in protected global Web settings is required when changing the Web provider origin.');
+    invalid('Confirmation in protected global Web settings is required when changing the Web provider origin.', 'backend.webConfig.error.confirmOriginChange');
   }
-  invalid(AUTHORIZATION_REQUIRED);
+  invalid(AUTHORIZATION_REQUIRED, 'backend.webConfig.error.authorizationRequired');
 }
 function retainEnvOptOut(row: Provider, input: unknown, prior: Provider | undefined): void {
   if (row.authType !== 'none' && prior?.apiKeyEnv === '' && own(input, 'apiKeyEnv') === undefined) row.apiKeyEnv = '';
@@ -587,13 +600,13 @@ function assertGlobalWrite(global: Layer, row: Provider, prior: Provider | undef
   // Neither add, revoke, nor retarget a protected binding through this API.
   if ((protectedBinding(row) || protectedBinding(prior, global)) && (!prior || !sameTarget(row, prior) ||
     row.apiKey !== prior.apiKey || Boolean(row.reuseDeepSeekKey) !== Boolean(prior.reuseDeepSeekKey) ||
-    envName(row.apiKeyEnv ?? '') !== envName(prior.apiKeyEnv ?? ''))) invalid(AUTHORIZATION_REQUIRED);
+    envName(row.apiKeyEnv ?? '') !== envName(prior.apiKeyEnv ?? ''))) invalid(AUTHORIZATION_REQUIRED, 'backend.webConfig.error.authorizationRequired');
 }
 function documentOf(layer: Layer): JsonObject {
   const stored = (kind: WebKind) => [...layer[kind].values()].map((row) => layer.originals.get(row) ?? row);
   const document = { search: stored('search'), fetch: stored('fetch'), routes: layer.routes };
   if (layer.search.size > MAX_ROWS || layer.fetch.size > MAX_ROWS || Buffer.byteLength(JSON.stringify(document)) > MAX_FILE_BYTES) {
-    invalid('Web settings contain too many providers or the file is too large.');
+    invalid('Web settings contain too many providers or the file is too large.', 'backend.webConfig.error.saveSize');
   }
   return document;
 }
@@ -607,17 +620,17 @@ async function changeLayer(context: WebContext, scope: ConfigScope, update: (lay
     });
   } catch (error) {
     if (error instanceof TeamError) throw error;
-    return invalid('Unable to save Web settings safely.');
+    return invalid('Unable to save Web settings safely.', 'backend.webConfig.error.saveSafely');
   }
   return listWebConfig(context, scope);
 }
 export async function saveWebConfig(context: WebContext, scope: ConfigScope, change: WebConfigChange): Promise<WebConfig> {
-  if (!isRecord(change)) invalid('Web settings change must be an object.');
+  if (!isRecord(change)) invalid('Web settings change must be an object.', 'backend.webConfig.error.changeObject');
   const input = own(change, 'provider');
   const provider = input === undefined ? undefined : normalizeProvider(input);
   const clear = bool(own(input, 'clearKey'));
   const routes = parseRoutes(own(change, 'routes'));
-  if (clear && provider?.apiKey) invalid('Choose either a new Web API key or clear the saved key.');
+  if (clear && provider?.apiKey) invalid('Choose either a new Web API key or clear the saved key.', 'backend.webConfig.error.chooseCredential');
   return changeLayer(context, scope, (layer, other) => {
     const [global, project] = scope === 'global' ? [layer, other] : [other, layer];
     const literal = suppliedLiteral(input);
@@ -637,19 +650,19 @@ export async function saveWebConfig(context: WebContext, scope: ConfigScope, cha
       // binding alone cannot authorize a new Web ENV destination.
       if (provider.reuseDeepSeekKey) {
         const credential = providerCredential(context, global, provider);
-        if (credential.authorizationRequired) invalid(AUTHORIZATION_REQUIRED);
+        if (credential.authorizationRequired) invalid(AUTHORIZATION_REQUIRED, 'backend.webConfig.error.authorizationRequired');
         key = credential.key;
       }
       effective[provider.kind].set(provider.id, provider);
     }
     for (const kind of KINDS) if (routes[kind] !== undefined) {
       const selected = allProviders(kind, effective).find(({ id }) => id === routes[kind]);
-      if (selected && providerCredential(context, global, selected).authorizationRequired) invalid(AUTHORIZATION_REQUIRED);
+      if (selected && providerCredential(context, global, selected).authorizationRequired) invalid(AUTHORIZATION_REQUIRED, 'backend.webConfig.error.authorizationRequired');
     }
     const redact = layerRedactor(context, global, project, effective, modelRedactor(context, identity, true), [literal, key]);
     if (provider) assertPublicFields(provider, redact);
     for (const key of KINDS) if (routes[key] !== undefined && hasWebCredential(routes[key]!, redact)) {
-      invalid('Keep credentials out of Web routes.');
+      invalid('Keep credentials out of Web routes.', 'backend.webConfig.error.routeCredential');
     }
     if (provider) layer[provider.kind].set(provider.id, provider);
     layer.routes = { ...layer.routes, ...routes };
@@ -658,9 +671,9 @@ export async function saveWebConfig(context: WebContext, scope: ConfigScope, cha
 export async function deleteWebProvider(context: WebContext, scope: ConfigScope, kind: WebKind, id: string): Promise<WebConfig> {
   kind = normalizeKind(kind);
   id = normalizeId(id);
-  if (id === 'auto' || id === 'http') invalid('The built-in Web route cannot be deleted.');
+  if (id === 'auto' || id === 'http') invalid('The built-in Web route cannot be deleted.', 'backend.webConfig.error.builtinRouteDelete');
   return changeLayer(context, scope, (layer) => {
-    if (scope === 'global' && protectedBinding(layer[kind].get(id), layer)) invalid(AUTHORIZATION_REQUIRED);
+    if (scope === 'global' && protectedBinding(layer[kind].get(id), layer)) invalid(AUTHORIZATION_REQUIRED, 'backend.webConfig.error.authorizationRequired');
     modelRedactor(context, identity, true);
     layer[kind].delete(id);
     if (layer.routes[kind] === id) delete layer.routes[kind];
@@ -694,9 +707,9 @@ function defaultInput(row: Provider, values: { query?: string; count?: number | 
 }
 async function callProvider(row: Provider, key: string | undefined, input: InputValues, redact: Redactor,
   signal: AbortSignal | undefined, request: ConfiguredJsonRequest): Promise<unknown> {
-  if (signal?.aborted) invalid('Web provider test or request was cancelled.');
+  if (signal?.aborted) invalid('Web provider test or request was cancelled.', 'backend.webConfig.error.requestCancelled');
   assertPublicFields(row, redact);
-  if (row.authType !== 'none' && key === undefined) invalid('Web provider has no configured credential.');
+  if (row.authType !== 'none' && key === undefined) invalid('Web provider has no configured credential.', 'backend.webConfig.error.missingCredential');
   const endpoint = new URL(row.endpoint);
   const params = [...endpoint.searchParams];
   if (params.some(([, param]) => /\{\{/u.test(param))) {
@@ -708,14 +721,14 @@ async function callProvider(row: Provider, key: string | undefined, input: Input
   checkTemplateFields(payload, redact);
   let body: unknown;
   if (row.method === 'POST') {
-    if (Buffer.byteLength(JSON.stringify(payload)) > MAX_EXPANDED_BYTES) invalid('Expanded Web request is too large.');
+    if (Buffer.byteLength(JSON.stringify(payload)) > MAX_EXPANDED_BYTES) invalid('Expanded Web request is too large.', 'backend.webConfig.error.expandedSize');
     body = payload;
   } else if (row.requestTemplate || !params.some(([, param]) => /\{\{/u.test(param))) {
     for (const [name, value] of Object.entries(payload as JsonObject)) endpoint.searchParams.set(name, String(value));
   }
   // The template can only write parsed values, never a different origin or path.
   // Check before adding the one credential the operator explicitly opted to send.
-  if (hasWebCredential(endpoint.href, redact)) invalid('Web request URL contains credentials outside its configured authentication.');
+  if (hasWebCredential(endpoint.href, redact)) invalid('Web request URL contains credentials outside its configured authentication.', 'backend.webConfig.error.requestUrlCredential');
   const headers: Record<string, string> = Object.create(null);
   if (key !== undefined) {
     if (row.authType === 'bearer') headers.Authorization = `Bearer ${key}`;
@@ -727,15 +740,15 @@ async function callProvider(row: Provider, key: string | undefined, input: Input
       } else endpoint.searchParams.set(row.authName!, key);
     }
   }
-  if (endpoint.href.length > MAX_WEB_URL_LENGTH) invalid('Expanded Web provider URL is too long.');
+  if (endpoint.href.length > MAX_WEB_URL_LENGTH) invalid('Expanded Web provider URL is too long.', 'backend.webConfig.error.expandedUrlLength');
   try {
     return await request(endpoint, { method: row.method, headers, body, signal });
   } catch (error) {
     // Do not propagate raw client errors or uncommitted credentials. The
     // transport diagnostic carries only a fixed category and optional status.
     if (error instanceof ConfiguredJsonError) throw error;
-    if (signal?.aborted) return invalid('Web provider test or request was cancelled.');
-    return invalid('Web provider request failed. Check the endpoint and credential settings.');
+    if (signal?.aborted) return invalid('Web provider test or request was cancelled.', 'backend.webConfig.error.requestCancelled');
+    return invalid('Web provider request failed. Check the endpoint and credential settings.', 'backend.webConfig.error.requestFailed');
   }
 }
 
@@ -777,7 +790,7 @@ function extractSearch(row: Provider, response: unknown, count: number, redact: 
     const found = fieldAt(response, path);
     if (Array.isArray(found)) { rows = found; break; }
   }
-  if (rows === undefined) invalid('Web search response did not contain the configured results array.');
+  if (rows === undefined) invalid('Web search response did not contain the configured results array.', 'backend.webConfig.error.searchResults');
   const results: WebSearchResult[] = [];
   for (let index = 0; index < Math.min(rows.length, MAX_RESULT_ROWS) && results.length < count; index++) {
     const entry = own(rows, String(index));
@@ -791,7 +804,7 @@ function extractSearch(row: Provider, response: unknown, count: number, redact: 
       snippet: redactWebText(snippet, redact).trim().slice(0, 1000),
       ...(published ? { published: redactWebText(published, redact).trim().slice(0, 80) } : {}) });
   }
-  if (rows.length !== 0 && results.length === 0) invalid('Web search response did not contain any usable result URLs.');
+  if (rows.length !== 0 && results.length === 0) invalid('Web search response did not contain any usable result URLs.', 'backend.webConfig.error.searchResultUrls');
   return results;
 }
 function extractFetch(row: Provider, response: unknown, redact: Redactor): string {
@@ -799,7 +812,7 @@ function extractFetch(row: Provider, response: unknown, redact: Redactor): strin
   const paths = [row.contentPath ?? builtin?.contentPath];
   if (builtin && (!row.contentPath || row.contentPath === builtin.contentPath)) paths.push(...(CONTENT_ALTERNATIVES[row.id] ?? []));
   const body = textField(response, paths);
-  if (body === undefined) invalid('Web fetch response did not contain the configured content text.');
+  if (body === undefined) invalid('Web fetch response did not contain the configured content text.', 'backend.webConfig.error.fetchContent');
   return redactWebText(body, redact);
 }
 
@@ -869,8 +882,8 @@ export function resolveWebFetch(context: WebContext, previous: Redactor, request
 
 export async function testWebProvider(context: WebContext, scope: ConfigScope, draft: WebDraft, signal?: AbortSignal,
   request = requestConfiguredJson, dependencies?: PublicFetchDependencies): Promise<{ ok: true; count: number }> {
-  if (scope !== 'global' && scope !== 'workspace') invalid('Invalid Web configuration scope.');
-  if (signal?.aborted) invalid('Web provider test was cancelled.');
+  if (scope !== 'global' && scope !== 'workspace') invalid('Invalid Web configuration scope.', 'backend.webConfig.error.scope');
+  if (signal?.aborted) invalid('Web provider test was cancelled.', 'backend.webConfig.error.testCancelled');
   if (draft?.kind === 'fetch' && draft.id === 'http') {
     const global = readLayer(context, 'global', true);
     const project = readLayer(context, 'workspace', true);
@@ -882,7 +895,7 @@ export async function testWebProvider(context: WebContext, scope: ConfigScope, d
         env: context.env,
       });
       return { ok: true, count: 1 };
-    } catch { return invalid('Direct Web fetch test could not fetch the public probe page.'); }
+    } catch { return invalid('Direct Web fetch test could not fetch the public probe page.', 'backend.webConfig.error.probePage'); }
   }
   const row = normalizeProvider(draft);
   const global = readLayer(context, 'global');
@@ -890,15 +903,15 @@ export async function testWebProvider(context: WebContext, scope: ConfigScope, d
   const layer = scope === 'global' ? global : mergeLayers(global, project);
   const prior = layer[row.kind].get(row.id);
   const clear = bool(own(draft, 'clearKey'));
-  if (clear && row.apiKey) invalid('Choose either a new Web API key or clear the saved key.');
+  if (clear && row.apiKey) invalid('Choose either a new Web API key or clear the saved key.', 'backend.webConfig.error.chooseCredential');
   retainEnvOptOut(row, draft, prior);
   assertAllowedBinding(global, row, prior);
   if (prior?.apiKey && !clear && row.apiKey === undefined && row.authType !== 'none') {
-    if (!sameTarget(row, prior)) invalid(AUTHORIZATION_REQUIRED);
+    if (!sameTarget(row, prior)) invalid(AUTHORIZATION_REQUIRED, 'backend.webConfig.error.authorizationRequired');
     row.apiKey = prior.apiKey;
   }
   const { key, authorizationRequired } = providerCredential(context, global, row);
-  if (authorizationRequired) invalid(AUTHORIZATION_REQUIRED);
+  if (authorizationRequired) invalid(AUTHORIZATION_REQUIRED, 'backend.webConfig.error.authorizationRequired');
   const redact = layerRedactor(context, global, project, layer, modelRedactor(context, identity, true),
     [key, row.apiKey, suppliedLiteral(draft), readEnvKey(context, row.apiKeyEnv)]);
   if (row.kind === 'search') {

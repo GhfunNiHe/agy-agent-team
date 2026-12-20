@@ -1,6 +1,8 @@
 import { getBuiltinModels, type BuiltinProvider } from "@earendil-works/pi-ai/providers/all";
 import type { ReasoningEffort } from "./config.js";
 
+import { uiI18n, type UiI18nDescriptor } from "../ui/display-helpers.js";
+
 export const PROVIDER_PROTOCOLS = ["openai-completions", "openai-responses", "anthropic", "google"] as const;
 export type ProviderProtocol = (typeof PROVIDER_PROTOCOLS)[number];
 
@@ -16,6 +18,8 @@ export interface ProviderPreset {
   id: string;
   displayName: string;
   category: string;
+  category_i18n?: UiI18nDescriptor;
+  displayName_i18n?: UiI18nDescriptor;
   protocol: ProviderProtocol;
   baseUrl: string;
   apiKeyEnv?: string;
@@ -95,10 +99,43 @@ function piModels(provider: BuiltinProvider | undefined): ProviderCatalogModel[]
     });
 }
 
+const CATEGORY_KEYS: Readonly<Record<string, string>> = {
+  [OFFICIAL]: "backend.providerPreset.category.official",
+  [CHINESE]: "backend.providerPreset.category.chinese",
+  [ACCELERATION]: "backend.providerPreset.category.acceleration",
+  [GATEWAY]: "backend.providerPreset.category.gateway",
+  [LOCAL]: "backend.providerPreset.category.local",
+};
+
+const DISPLAY_NAME_KEYS: Readonly<Partial<Record<string, string>>> = {
+  "zhipu-cn": "backend.providerPreset.displayName.zhipu-cn",
+  "zai-global": "backend.providerPreset.displayName.zai-global",
+  "qwen-cn": "backend.providerPreset.displayName.qwen-cn",
+  "minimax-cn": "backend.providerPreset.displayName.minimax-cn",
+  "minimax-global": "backend.providerPreset.displayName.minimax-global",
+  "siliconflow-cn": "backend.providerPreset.displayName.siliconflow-cn",
+  "siliconflow-global": "backend.providerPreset.displayName.siliconflow-global",
+  "volcengine": "backend.providerPreset.displayName.volcengine",
+  "qianfan": "backend.providerPreset.displayName.qianfan",
+  "stepfun": "backend.providerPreset.displayName.stepfun",
+  "hunyuan": "backend.providerPreset.displayName.hunyuan",
+  "ollama": "backend.providerPreset.displayName.ollama",
+  "lmstudio": "backend.providerPreset.displayName.lmstudio",
+  "vllm": "backend.providerPreset.displayName.vllm",
+};
+
 const PRESETS: ProviderPreset[] = DEFINITIONS.map(([id, displayName, category, protocol, baseUrl, apiKeyEnv, piProvider]) => ({
   id, displayName, category, protocol, baseUrl, apiKeyEnv, models: piModels(piProvider),
 }));
 
 export function getProviderPresets(): ProviderPreset[] {
-  return PRESETS.map((preset) => ({ ...preset, models: preset.models.map((model) => ({ ...model })) }));
+  return PRESETS.map((preset) => {
+    const displayNameKey = DISPLAY_NAME_KEYS[preset.id];
+    return {
+      ...preset,
+      category_i18n: uiI18n(CATEGORY_KEYS[preset.category]!),
+      ...(displayNameKey === undefined ? {} : { displayName_i18n: uiI18n(displayNameKey) }),
+      models: preset.models.map((model) => ({ ...model })),
+    };
+  });
 }

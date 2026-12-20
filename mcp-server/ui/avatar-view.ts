@@ -1,3 +1,5 @@
+import { resolveBackendText } from "./review-sections.js";
+import { localizeAlt, t } from "./i18n/index.js";
 import {
   ACTIVITY_STATES, AVATAR_KEY_PATTERN, AVATAR_PACK_ID_PATTERN, AVATAR_PACK_LIMITS,
   type ActivityState, type AvatarAsset, type AvatarBindingRole, type AvatarPackBindings,
@@ -11,15 +13,15 @@ const PNG_PREFIX = "data:image/png;base64,";
 const MAX_AVATAR_ASSETS = 200;
 
 export const STATE_LABEL: Record<ActivityState, string> = {
-  idle: "待命",
-  thinking: "思考中",
-  reading: "读取中",
-  coding: "编码中",
-  running_cmd: "执行命令",
-  messaging: "传递消息",
-  blocked: "受阻",
-  completed: "已完成",
-  error: "错误",
+  get idle() { return t("topology.state.idle"); },
+  get thinking() { return t("topology.state.thinking"); },
+  get reading() { return t("topology.state.reading"); },
+  get coding() { return t("topology.state.coding"); },
+  get running_cmd() { return t("topology.state.runningCommand"); },
+  get messaging() { return t("topology.state.messaging"); },
+  get blocked() { return t("topology.state.blocked"); },
+  get completed() { return t("board.status.completed"); },
+  get error() { return t("topology.state.error"); },
 };
 
 export const STATE_COLOR: Record<ActivityState, string> = {
@@ -54,7 +56,7 @@ export function readAvatarAccent(value: unknown): string | undefined {
   return typeof value === "string" && /^#[0-9a-f]{6}$/i.test(value) ? value.toLowerCase() : undefined;
 }
 
-export function readAvatarAsset(value: unknown): AvatarAsset | null {
+export function readAvatarAsset(value: unknown, labelI18n?: unknown): AvatarAsset | null {
   const avatar = readRecord(value);
   if (!avatar) return null;
   const src = readAvatarImageSrc(avatar.src, AVATAR_PACK_LIMITS.pngBase64Chars);
@@ -79,7 +81,10 @@ export function readAvatarAsset(value: unknown): AvatarAsset | null {
   const portraitSrc = typeof original === "string" && original.trimEnd() === original && /^[a-z0-9_-][a-z0-9._-]{0,123}\.png$/i.test(original)
     ? original : undefined;
   return {
-    label: typeof avatar.label === "string" && avatar.label ? avatar.label : "成员",
+    get label() {
+      const fallback = typeof avatar.label === "string" && avatar.label ? avatar.label : t("topology.memberFallback");
+      return resolveBackendText(avatar.label_i18n ?? labelI18n, fallback);
+    },
     accent: readAvatarAccent(avatar.accent) ?? DEFAULT_ACCENT,
     size: Math.round(readBoundedNumber(avatar.size, 46, 8, 128)),
     mode: hasSprites ? "spritesheet" : "single",
@@ -122,13 +127,13 @@ export interface LoadedAvatarPages {
   activePackId: string;
 }
 
-function mergeAvatarPage(avatars: Map<string, AvatarAsset>, entries: Record<string, unknown>): void {
+function mergeAvatarPage(avatars: Map<string, AvatarAsset>, entries: Record<string, unknown>, labels?: Record<string, unknown>): void {
   for (const name of Object.keys(entries).slice(0, MAX_AVATAR_ASSETS)) {
     const key = name.toLowerCase();
     if (!AVATAR_KEY_PATTERN.test(key)) continue;
     const previous = avatars.get(key);
     if (!previous && avatars.size >= MAX_AVATAR_ASSETS) continue;
-    const asset = readAvatarAsset(entries[name]);
+    const asset = readAvatarAsset(entries[name], labels?.[name]);
     if (!asset) continue;
     if (!previous) {
       avatars.set(key, asset);
@@ -136,7 +141,9 @@ function mergeAvatarPage(avatars: Map<string, AvatarAsset>, entries: Record<stri
     }
     if (previous.src && asset.src && previous.src !== asset.src) throw new Error("avatar_changed_between_pages");
     const sprites = previous.sprites || asset.sprites ? { ...previous.sprites, ...asset.sprites } : undefined;
-    avatars.set(key, { ...(previous.src ? previous : asset), sprites, mode: sprites ? "spritesheet" : "single" });
+    const base = previous.src ? previous : asset;
+    avatars.set(key, Object.defineProperty({ ...base, sprites, mode: sprites ? "spritesheet" : "single" }, "label",
+      Object.getOwnPropertyDescriptor(base, "label")!));
   }
 }
 
@@ -152,7 +159,7 @@ export async function loadAvatarPages(load: (cursor: number) => Promise<unknown>
     if (!page || !entries) throw new Error("invalid_avatar_page");
     first ??= page;
     if (page.activePackId !== first.activePackId) throw new Error("avatar_pack_changed_between_pages");
-    mergeAvatarPage(avatars, entries);
+    mergeAvatarPage(avatars, entries, readRecord(page.avatar_label_i18n) ?? undefined);
     const next = page.nextCursor;
     if (next === undefined) break;
     if (typeof next !== "number" || !Number.isInteger(next) || next <= cursor || next > AVATAR_PACK_LIMITS.pageCursorMax) {
@@ -255,7 +262,8 @@ export function renderAvatar(host: HTMLElement, options: {
   if (sprite || asset?.src) {
     const image = document.createElement("img");
     image.className = sprite ? "sprite-strip" : "avatar-img";
-    image.alt = portrait ? label + "原画" : "";
+    if (portrait) localizeAlt(image, "topology.portraitAlt", { member: label });
+  else image.alt = "";
     image.decoding = "async";
     image.addEventListener("error", () => {
       if (!host.contains(art)) return;

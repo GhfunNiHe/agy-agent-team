@@ -1,3 +1,4 @@
+import { t } from "./i18n/index.js";
 // P2-16: manual merge confirmation is bound to the exact worktree/task identity
 // that was pre-checked, and the member picker remembers its chosen task. Both
 // rules live here as pure state so the UI cannot accidentally drift.
@@ -55,23 +56,23 @@ export function confirmationIssue(
   expiresAt: string | null,
   now = Date.now(),
 ): string | null {
-  if (!armed) return "请先执行冲突预检，再确认合入。";
+  if (!armed) return t("worktree.confirm.confirmationIssue.copy");
   if (armed.confirmationId === null) return null; // legacy server: fall back to ephemeral arming
-  if (armed.boardId !== current.boardId) return "已切换看板，请重新预检并确认合入。";
-  if (armed.memberId !== current.memberId) return "负责人已变更，请重新预检并确认合入。";
-  if (armed.taskId !== current.taskId) return "当前任务已变更，请重新预检并确认合入。";
-  if (armed.owner !== current.owner) return "任务负责人已变更，请重新预检并确认合入。";
+  if (armed.boardId !== current.boardId) return t("worktree.confirm.confirmationIssue.copy2");
+  if (armed.memberId !== current.memberId) return t("worktree.confirm.confirmationIssue.copy3");
+  if (armed.taskId !== current.taskId) return t("worktree.confirm.confirmationIssue.copy4");
+  if (armed.owner !== current.owner) return t("worktree.confirm.confirmationIssue.copy5");
   if (armed.revision !== current.revision) {
-    return "任务数据已更新（v" + String(armed.revision) + " → v" + String(current.revision) + "），请重新预检并确认合入。";
+    return t("worktree.confirm.confirmationIssue.copy6", { previousRevision: String(armed.revision), currentRevision: String(current.revision) });
   }
-  if (armed.strategy !== current.strategy) return "合入策略已切换，请重新预检并确认合入。";
+  if (armed.strategy !== current.strategy) return t("worktree.confirm.confirmationIssue.copy7");
   if (
     armed.worktreeHead !== null && current.worktreeHead !== null
     && armed.worktreeHead !== current.worktreeHead
-  ) return "Worktree 已产生新提交，请重新预检并确认合入。";
+  ) return t("worktree.confirm.confirmationIssue.copy8");
   if (expiresAt !== null) {
     const deadline = Date.parse(expiresAt);
-    if (Number.isFinite(deadline) && now >= deadline) return "预检确认已过期，请重新执行冲突预检。";
+    if (Number.isFinite(deadline) && now >= deadline) return t("worktree.confirm.confirmationIssue.copy9");
   }
   return null;
 }

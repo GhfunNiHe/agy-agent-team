@@ -5,6 +5,8 @@ import { Script } from "node:vm";
 import { crc32 } from "node:zlib";
 import { build } from "esbuild";
 import { beforeAll, describe, expect, it, vi } from "vitest";
+import { EN } from "../ui/i18n/locales/en.js";
+import { ZH_CN } from "../ui/i18n/locales/zh-CN.js";
 
 // E4 P3-4 / P3-6 / P3-8(3): real browser UI modules in the tiny fake DOM used by
 // e2-panel-isolation and e3-ui-settings. These tests exercise the observed DOM
@@ -301,10 +303,12 @@ async function waitFor(check: () => boolean, turns = 200): Promise<void> {
   throw new Error("timed out waiting for the UI state");
 }
 
-function drawerFixture(options: { files: Array<{ path: string; status?: string }>; root?: string; sidecarBridge?: unknown }) {
+function drawerFixture(options: { files: Array<{ path: string; status?: string }>; root?: string; sidecarBridge?: unknown; app?: unknown; clipboardFails?: boolean }) {
   const doc = createFakeDocument();
   const context = globalContext(doc);
   const postMessage = vi.fn();
+  const writeText = vi.fn(async (_path: string) => { if (options.clipboardFails) throw new Error("denied"); });
+  context.navigator = { clipboard: { writeText } };
   (context.window as Record<string, unknown>).parent = { postMessage };
   const views = script.runInNewContext(context) as E4Views;
   const fields = new Map<string, FakeNode>();
@@ -334,7 +338,7 @@ function drawerFixture(options: { files: Array<{ path: string; status?: string }
     state, elements, callServerTool, avatarFor: () => undefined, showToast: vi.fn(),
     findNode: (id: string | null | undefined) => state.snapshot?.nodes?.find((node: any) => node.id === id) ?? null,
     findTask: (id: string | null | undefined) => state.snapshot?.tasks?.find((task: any) => task.id === id) ?? null,
-    app: { sendMessage: callServerTool },
+    app: options.app ?? { sendMessage: callServerTool },
   };
   const payload: Record<string, unknown> = { description: "diff for E4", files: options.files };
   if (options.root !== undefined) payload.worktree_path = options.root;
@@ -343,7 +347,7 @@ function drawerFixture(options: { files: Array<{ path: string; status?: string }
     : { structuredContent: {} });
   const drawer = views.createDrawerView(ctx, {});
   drawer.renderDrawer();
-  return { drawer, state, ctx, control, doc, callServerTool, postMessage, flush: () => flush(2), fields };
+  return { drawer, state, ctx, control, doc, callServerTool, postMessage, writeText, flush: () => flush(2), fields };
 }
 
 function settingsFixture() {
@@ -497,23 +501,31 @@ function avatarFixture(workspaceActive?: string) {
 describe("E4 P3-4 ZIP import activation contract and drawer file URIs", () => {
   it("keeps ui-and-avatars.md aligned with the UI's immediate global ZIP activation", () => {
     const docSource = readFileSync(resolve(import.meta.dirname, "../../skills/agent-team/references/ui-and-avatars.md"), "utf8");
-    const start = docSource.indexOf("Settings → 外观与头像");
-    const end = docSource.indexOf("### Local pixelizer script", start);
-    expect(start).toBeGreaterThan(-1);
+    const section = docSource.indexOf("## Pixel avatar topology & v2 packs");
+    expect(section).toBeGreaterThan(-1);
+    const start = docSource.indexOf(`${EN["settings.title"]} → ${EN["settings.tab.appearance"]}`, section);
+    const end = docSource.indexOf("### Local pixelizer script", section);
+    expect(start).toBeGreaterThan(section);
     expect(end).toBeGreaterThan(start);
     const paragraph = docSource.slice(start, end).replace(/\s+/g, " ").trim();
     expect(paragraph).not.toContain("not activated until selected");
     expect(paragraph).toMatch(/activates it immediately|immediately activates the pack|立即在全局启用/i);
     expect(paragraph).toContain("activate: true");
     expect(paragraph).toMatch(/project selection[^.]*overrides the global/i);
-    expect(paragraph).toContain("清除项目单独设置");
+    expect(paragraph).toContain(EN["avatarSettings.createAvatarSettingsPanel.clearProjectOverride"]);
     expect(paragraph).toContain("without a second confirmation");
 
     const uiSource = readFileSync(resolve(import.meta.dirname, "../ui/avatar-settings.ts"), "utf8");
-    expect(uiSource).toContain("导入后立即在全局启用");
+    const destinationKey = "avatarSettings.updateBusy.zipDestinationTextContent";
+    expect(uiSource).toContain(`t('${destinationKey}')`);
+    expect(ZH_CN[destinationKey]).toContain("导入后立即在全局启用");
     expect(uiSource).toMatch(/callPack\(\s*['"]import_commit['"],\s*viewToken,\s*\{\s*scope:\s*['"]global['"],\s*import_id:\s*importId,\s*activate:\s*true\s*\}\)/);
-    expect(uiSource).toContain("已导入「${packId}」并在全局启用。");
-    expect(uiSource).toContain("当前项目仍使用单独选择的头像包");
+    const successKey = "avatarSettings.importZip.setStatus4";
+    const overrideKey = "avatarSettings.importZip.setStatus3";
+    expect(uiSource).toContain(`t('${successKey}', { packId })`);
+    expect(uiSource).toContain(`t('${overrideKey}', { packId })`);
+    expect(ZH_CN[successKey]).toBe("已导入「{packId}」并在全局启用。");
+    expect(ZH_CN[overrideKey]).toContain("当前项目仍使用单独选择的头像包");
 
     const serverSource = readFileSync(resolve(import.meta.dirname, "../src/ui/avatar-pack-import.ts"), "utf8");
     expect(serverSource).toContain("publish(session, args.activate === true, signal)");
@@ -571,19 +583,59 @@ describe("E4 P3-4 ZIP import activation contract and drawer file URIs", () => {
       button!.click();
       expect(openDeepLink.mock.calls, uriCase.name).toEqual([[uriCase.expected]]);
       expect(f.postMessage, uriCase.name).not.toHaveBeenCalled();
+      expect(f.writeText, uriCase.name).not.toHaveBeenCalled();
     }
   });
 
-  it("posts the same encoded file URI to the parent window when no sidecar bridge exists", async () => {
+  it("opens the same encoded file URI with the declared MCP host capability", async () => {
     for (const uriCase of uriCases) {
-      const f = drawerFixture({ files: [{ path: uriCase.rel, status: "M" }], root: uriCase.root, sidecarBridge: null });
+      const openLink = vi.fn().mockResolvedValue({});
+      const app = { getHostCapabilities: () => ({ openLinks: {} }), openLink };
+      const f = drawerFixture({ files: [{ path: uriCase.rel, status: "M" }], root: uriCase.root, app });
       if (uriCase.workspaceRoot !== undefined) f.state.workspaceRoot = uriCase.workspaceRoot;
       await f.flush();
-      const button = f.control("drawerPanel").querySelector(".diff-files")?.children[0];
+      const button = f.control("drawerPanel").querySelector(".diff-file-editor");
       expect(button, uriCase.name).toBeTruthy();
       button!.click();
-      expect(f.postMessage.mock.calls, uriCase.name).toEqual([[{ type: "open-uri", uri: uriCase.expected }, "*"]]);
+      await f.flush();
+      expect(openLink, uriCase.name).toHaveBeenCalledWith({ url: uriCase.expected });
+      expect(f.postMessage, uriCase.name).not.toHaveBeenCalled();
+      expect(f.writeText, uriCase.name).not.toHaveBeenCalled();
     }
+  });
+
+  it.each(["unadvertised", "host error", "host rejection", "bridge false", "bridge rejection"])(
+    "copies the absolute path instead of posting when file opening is %s", async kind => {
+      const openLink = vi.fn(async () => {
+        if (kind === "host rejection") throw new Error("unavailable");
+        return { isError: true };
+      });
+      const openDeepLink = vi.fn(async () => {
+        if (kind === "bridge rejection") throw new Error("unavailable");
+        return false;
+      });
+      const bridge = kind.startsWith("bridge");
+      const app = { getHostCapabilities: () => kind === "unadvertised" ? {} : { openLinks: {} }, openLink };
+      const path = "/ws/a/src/name #?.ts";
+      const f = drawerFixture({ files: [{ path: "src/name #?.ts" }], sidecarBridge: bridge ? { openDeepLink } : null, app });
+      await f.flush();
+      f.control("drawerPanel").querySelector(".diff-file-editor")!.click();
+      await f.flush();
+      expect(openLink).toHaveBeenCalledTimes(!bridge && kind !== "unadvertised" ? 1 : 0);
+      expect(openDeepLink).toHaveBeenCalledTimes(bridge ? 1 : 0);
+      expect(f.writeText).toHaveBeenCalledWith(path);
+      expect(f.ctx.showToast).toHaveBeenCalledWith(`当前宿主不支持直接打开编辑器，已复制路径：${path}`, "ok");
+      expect(f.postMessage).not.toHaveBeenCalled();
+    },
+  );
+
+  it("shows a visible error when neither the host nor clipboard can open the diff file", async () => {
+    const f = drawerFixture({ files: [{ path: "src/x.ts" }], clipboardFails: true });
+    await f.flush();
+    f.control("drawerPanel").querySelector(".diff-file-editor")!.click();
+    await f.flush();
+    expect(f.ctx.showToast).toHaveBeenCalledWith(ZH_CN["drawer.openFile.copyFailed"], "error");
+    expect(f.postMessage).not.toHaveBeenCalled();
   });
 });
 

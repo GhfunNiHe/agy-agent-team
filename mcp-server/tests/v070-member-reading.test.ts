@@ -23,7 +23,7 @@ import { DraftStash, boardDraftKey, hasUnsentDraft } from "../ui/draft-stash.js"
 // member view it drives, so a hostless top-level window is exercised end to end.
 interface RelayBridge {
   sendHostPrompt(text: string): Promise<boolean>;
-  openDeepLink?(uri: string): void;
+  openDeepLink?(uri: string): Promise<boolean> | boolean | void;
   memberStandaloneUrl?(boardId: string, memberId: string, workspaceRoot?: string): string;
 }
 type HostTransportFactory = (options?: { baseUrl?: string; fetchImpl?: typeof fetch }) => RelayBridge;
@@ -52,6 +52,7 @@ class Control {
   readonly events = new Map<string, (event: ControlEvent) => void>();
   readonly style = { setProperty: vi.fn() };
   className = "";
+  id = "";
   disabled = false;
   hidden = false;
   value = "";
@@ -71,6 +72,8 @@ class Control {
     },
   };
   setAttribute(key: string, value: string) { this.attributes.set(key, value); }
+  getAttribute(key: string) { return this.attributes.get(key) ?? null; }
+  hasAttribute(key: string) { return this.attributes.has(key); }
   toggleAttribute() {}
   remove() {
     if (!this.parentElement) return;
@@ -90,6 +93,7 @@ class Control {
   }
   contains(other: Control): boolean { return this === other || this.children.some(c => c.contains(other)); }
   matches(selector: string) {
+    if (selector.startsWith("#")) return this.id === selector.slice(1);
     if (selector.startsWith(".")) return this.className.split(" ").includes(selector.slice(1));
     if (selector === "[data-member-action]") return Boolean(this.dataset.memberAction);
     return selector.split("[")[0] === this.tag;
@@ -125,7 +129,7 @@ let bundle: Script;
 let readSnapshot: (value: unknown) => UiSnapshot | null;
 beforeAll(async () => {
   const result = await build({
-    entryPoints: [resolve("mcp-server/ui/member-view.ts")], bundle: true, write: false,
+    entryPoints: [resolve(import.meta.dirname, "../ui/member-view.ts")], bundle: true, write: false,
     platform: "browser", format: "iife", globalName: "member",
   });
   bundle = new Script(result.outputFiles[0]!.text + "\nmember.createMemberView;");
@@ -153,18 +157,21 @@ beforeAll(async () => {
   createHostTransport = factory as HostTransportFactory;
 });
 
-function mount(kind: UiNode["kind"] = "external", bridge: RelayBridge | null = null, app?: Pick<App, "sendMessage" | "getHostCapabilities">) {
+function mount(kind: UiNode["kind"] = "external", bridge: RelayBridge | null = null, app?: Pick<App, "sendMessage" | "getHostCapabilities">, portraitSrc?: string) {
   doc.activeElement = null; doc.hidden = false;
-  const create = bundle.runInNewContext({ document: doc, HTMLElement: Control, AbortController, window: { setTimeout: vi.fn(), clearTimeout: vi.fn() } }) as
+  const create = bundle.runInNewContext({ document: doc, HTMLElement: Control, AbortController, Image: class { async decode() {} }, window: { setTimeout: vi.fn(), clearTimeout: vi.fn() } }) as
     (context: unknown, actions: unknown) => { renderMemberView(): void; closeMember(): void };
   const head = new Control(), body = new Control(), actions = new Control(), mini = new Control();
   const back = new Control("button");
+  head.id = "member-head";
+  mini.id = "member-mini";
   head.append(back, mini);
   const elements = {
     memberBack: back, memberMini: mini, memberBody: body, memberActions: actions, memberTabs: [],
     memberShell: new Control(), viewMember: new Control(), memberTabsGroup: new Control(), memberOpen: new Control(),
     memberStatus: new Control(), memberName: new Control(), memberModel: new Control(), memberStatusLabel: new Control(),
   };
+  elements.viewMember.append(head, body, actions);
   const node: UiNode = {
     id: "worker", avatar_key: "test", label: "Worker", kind, state: "thinking", task_ids: ["old", "live"], logs: [],
     can_message: true, can_switch_model: true, model_alias: "model-1", turns_used: 0, max_turns: 30,
@@ -186,7 +193,7 @@ function mount(kind: UiNode["kind"] = "external", bridge: RelayBridge | null = n
     elements, state, callServerTool, app: app ?? { sendMessage, getHostCapabilities: () => ({ message: { text: {} } }) }, showToast, findNode,
     findTask: (id: string) => ({ id, subject: id, status: id === "live" ? "in_progress" : "completed" }),
     avatarFor: () => ({ key: node.avatar_key, asset: {
-      displayMode: "sprite", src: "base", sprites: { thinking: { src: "strip", frames: 4, fps: 8 } },
+      displayMode: "sprite", src: "base", portraitSrc, sprites: { thinking: { src: "strip", frames: 4, fps: 8 } },
     } }),
   }, { runPoll, setReadingExpanded(value: boolean) { state.readingExpanded = value; view.renderMemberView(); } });
   return { view, state, node, head, actions, body, mini, sendMessage, callServerTool, showToast, findNode, elements, runPoll };
@@ -237,23 +244,27 @@ describe("member reading modes", () => {
   });
 
   it("clears an absent standalone member and rejects late transcript replies before a replacement appears", async () => {
-    const { view, node, state, body, mini, elements, callServerTool, findNode } = mount();
+    const { view, node, state, body, mini, head, elements, callServerTool, findNode } = mount();
     state.standaloneMember = { memberId: node.id };
     const pending = deferred();
     callServerTool.mockReturnValueOnce(pending.promise);
     view.renderMemberView();
     const previous = body.get(".tr");
+    const meta = head.get("#member-head-meta");
+    expect(meta.hidden).toBe(false);
     const signal = callServerTool.mock.calls[0]?.[2]?.signal;
     findNode.mockReturnValue(null);
     view.renderMemberView();
     expect(signal?.aborted).toBe(true);
     expect(body.childElementCount).toBe(0);
     expect(mini.childElementCount).toBe(0);
+    expect(meta).toMatchObject({ hidden: true, childElementCount: 0 });
     expect(elements.memberModel.textContent).toBe("等待成员数据…");
     expect(elements.memberStatus.hidden).toBe(true);
     findNode.mockReturnValue(node);
     view.renderMemberView();
     expect(body.get(".tr")).not.toBe(previous);
+    expect(meta.hidden).toBe(false);
     expect(elements.memberStatus.hidden).toBe(false);
     pending.resolve(preview("old reply"));
     await setImmediate();
@@ -376,7 +387,7 @@ describe("member reading modes", () => {
     expect(body.querySelector(".tr")).toBeNull();
     expect(body.get(".member-preview").get("strong").textContent).toBe("完成");
     expect(body.querySelectorAll(".task-chip").map(c => c.get(".chip-id").textContent)).toEqual(["live"]);
-    expect(body.get(".member-turn-progress")).toMatchObject({ max: 30, value: 0 });
+    expect(head.get(".member-turn-progress")).toMatchObject({ max: 30, value: 0 });
     expect(body.textContent).toContain("126 tok · $1.50");
     const toggle = head.get(".reading-toggle");
     expect(toggle.attributes.get("aria-expanded")).toBe("false");
@@ -391,11 +402,11 @@ describe("member reading modes", () => {
     expect(body.get(".member-preview").hidden).toBe(false);
     delete node.max_turns;
     view.renderMemberView();
-    expect(body.querySelector(".member-turn-progress")).toBeNull();
+    expect(head.querySelector(".member-turn-progress")).toBeNull();
   });
 
   it("explains a fixed Leader grant at the cumulative cap without hiding the manual grant", async () => {
-    const { node, state, view, body, actions, callServerTool } = mount();
+    const { node, state, view, body, head, actions, callServerTool } = mount();
     Object.assign(state.snapshot, { runtime_connected: true, continue_turn_increment: 9 });
     Object.assign(node, {
       state: "blocked", can_message: false, can_continue: true, block_reason: "budget_limit_reached",
@@ -404,9 +415,9 @@ describe("member reading modes", () => {
       auto_continue_max_total_turns: 26, allow_leader_auto_continue: true,
     });
     view.renderMemberView();
-    expect(body.get(".member-turn-progress")).toMatchObject({ max: 20, value: 20 });
+    expect(head.get(".member-turn-progress")).toMatchObject({ max: 20, value: 20 });
     const text = body.textContent + " " + actions.textContent;
-    expect(text).toMatch(/累计[^。；0-9]{0,16}25/u);
+    expect(head.textContent).toContain("累计已用 25 轮");
     expect(text).toContain("26");
     expect(text).toContain("Leader");
     expect(text).toMatch(/(?:固定|默认)[^。；0-9]{0,24}[+＋]?3[ ]*轮/u);
@@ -425,7 +436,7 @@ describe("member reading modes", () => {
   });
 
   it("does not present a partly spent window as actual remaining Leader continuations", () => {
-    const { node, state, view, body, actions } = mount();
+    const { node, state, view, body, head, actions } = mount();
     state.snapshot.runtime_connected = true;
     Object.assign(node, {
       turns_used: 16, max_turns: 20, turn_count: 21, continue_turn_increment: 3,
@@ -434,7 +445,7 @@ describe("member reading modes", () => {
     });
     view.renderMemberView();
     const text = body.textContent + " " + actions.textContent;
-    expect(text).toMatch(/累计[^。；0-9]{0,16}21/u);
+    expect(head.textContent).toContain("累计已用 21 轮");
     // 21 + 3 当前未越线；如果用满当前窗口，25 + 3 则会越线。
     expect(text).toMatch(/(?:未耗尽|未用完|用满当前|用尽当前|假设)/u);
     expect(text).toMatch(/21 [+] 3 = 24，未超过累计上限 26/u);
@@ -448,7 +459,7 @@ describe("member reading modes", () => {
     { evidence: "legacy increment immediately above the policy maximum", total: 200, increment: 501, cap: 1_000 },
     { evidence: "legacy increment at the wire maximum", total: 200, increment: 1_000, cap: 1_500 },
   ])("does not estimate Leader capacity from $evidence or change the manual action", async ({ total, increment, cap }) => {
-    const { node, state, view, body, actions, callServerTool } = mount();
+    const { node, state, view, body, head, actions, callServerTool } = mount();
     Object.assign(state.snapshot, { runtime_connected: true, continue_turn_increment: 5 });
     Object.assign(node, {
       state: "blocked", can_message: false, can_continue: true, block_reason: "budget_limit_reached",
@@ -456,7 +467,7 @@ describe("member reading modes", () => {
       auto_continue_count: 0, max_auto_continues: 2, auto_continue_max_total_turns: cap, allow_leader_auto_continue: true,
     });
     view.renderMemberView();
-    expect(body.get(".member-turn-progress")).toMatchObject({ max: 200, value: 200 });
+    expect(head.get(".member-turn-progress")).toMatchObject({ max: 200, value: 200 });
     expect(body.textContent).not.toContain(`${total} + ${increment}`);
     expect(body.textContent).not.toContain(`固定 +${increment}`);
     expect(body.textContent).not.toContain("未超过累计上限");
@@ -472,7 +483,7 @@ describe("member reading modes", () => {
   });
 
   it("shows the 250-turn lifetime cap counterexample and does not reuse it for a legacy replacement", async () => {
-    const { node, state, view, body, actions, findNode, callServerTool } = mount();
+    const { node, state, view, body, head, actions, findNode, callServerTool } = mount();
     Object.assign(state.snapshot, { runtime_connected: true, continue_turn_increment: 5 });
     const legacy: UiNode = { ...node, turns_used: 0, max_turns: 200, created_at: "2026-01-02T00:00:00Z" };
     Object.assign(node, {
@@ -483,8 +494,8 @@ describe("member reading modes", () => {
       auto_continue_count: 0, max_auto_continues: 2, auto_continue_max_total_turns: 260, allow_leader_auto_continue: true,
     });
     view.renderMemberView();
-    expect(body.textContent).toContain("当前窗口 200 / 200 轮");
-    expect(body.textContent).toContain("累计已用 250 轮");
+    expect(head.textContent).toContain("当前窗口 200 / 200 轮");
+    expect(head.textContent).toContain("累计已用 250 轮");
     expect(body.textContent).toMatch(/250 [+] 30 = 280，超过累计上限 260/u);
     expect(body.textContent).toContain("当前审批模式未上报");
     const grant = actions.querySelectorAll("[data-member-action]").find(c => c.dataset.memberAction === "continue");
@@ -497,8 +508,8 @@ describe("member reading modes", () => {
 
     findNode.mockReturnValue(legacy);
     view.renderMemberView();
-    expect(body.textContent).toContain("当前窗口 0 / 200 轮");
-    expect(body.textContent).toContain("累计已用 — 轮");
+    expect(head.textContent).toContain("当前窗口 0 / 200 轮");
+    expect(head.textContent).toContain("累计已用 — 轮");
     expect(body.textContent).toContain("初始额度来源未知");
     expect(body.textContent).toContain("不估算次数");
     expect(body.textContent).not.toMatch(/250|260|280|固定 [+]5/u);
@@ -868,23 +879,59 @@ describe("member reading modes", () => {
     expect(button.disabled).toBe(true);
   });
 
-  it("keeps both sprite trees mounted over identical polls and repaints on resource or activity change", () => {
+  it("keeps one mini sprite mounted over identical polls and repaints on resource or activity change", () => {
     const { view, body, mini, node } = mount();
     view.renderMemberView();
-    const strip = mini.get(".sprite-strip"), detail = body.get(".sprite-strip");
+    const strip = mini.get(".sprite-strip");
     view.renderMemberView(); view.renderMemberView();
     node.label = "Renamed worker";
     view.renderMemberView();
     expect(mini.get(".sprite-strip")).toBe(strip);
-    expect(body.get(".sprite-strip")).toBe(detail);
-    for (let cursor: Control | null = detail; cursor; cursor = cursor.parentElement) expect(cursor.removals).toBe(0);
+    expect(body.querySelector(".sprite-strip")).toBeNull();
+    expect(body.querySelector(".detail-member-avatar")).toBeNull();
+    for (let cursor: Control | null = strip; cursor; cursor = cursor.parentElement) expect(cursor.removals).toBe(0);
     expect(strip.style.setProperty).toHaveBeenCalledWith("--sprite-duration", "0.5s");
     node.avatar_key = "new";
     view.renderMemberView();
     expect(mini.get(".sprite-strip")).not.toBe(strip);
     node.state = "idle";
     view.renderMemberView();
-    expect(body.querySelector(".sprite-strip")).toBeNull();
+    expect(mini.querySelector(".sprite-strip")).toBeNull();
+  });
+
+  it("keeps portrait and metadata in the same header in floating, expanded and standalone modes", async () => {
+    const f = mount("external", null, undefined, "original.png");
+    f.node.model_alias = f.node.label;
+    f.node.protocol = "example" as typeof f.node.protocol;
+    f.node.read_only = true;
+    f.callServerTool.mockImplementation(async name => ({ structuredContent: name === "team_ui_avatar_portrait_get"
+      ? { src: "data:image/png;base64,AAAA" } : { entries: [] } }));
+    f.view.renderMemberView();
+    const meta = f.head.get("#member-head-meta");
+    const portrait = f.head.get(".detail-portrait-toggle");
+    expect(portrait.hidden).toBe(false);
+    expect(portrait.attributes.get("aria-controls")).toBe("member-mini");
+    expect(f.elements.memberModel.hidden).toBe(true);
+    expect(meta.get(".detail-meta").textContent).toContain("example");
+    expect(meta.get(".detail-meta").textContent).toContain("只读");
+    expect(f.body.querySelector(".detail-meta")).toBeNull();
+    expect(f.body.querySelector(".member-turns")).toBeNull();
+    portrait.fire("click");
+    await setImmediate();
+    expect(f.mini.dataset.original).toBe("true");
+    expect(portrait.attributes.get("aria-pressed")).toBe("true");
+    f.head.get(".reading-toggle").fire("click");
+    expect(f.head.get("#member-head-meta")).toBe(meta);
+    expect(meta.get(".member-turn-progress").max).toBe(30);
+    f.state.standaloneMember = { memberId: f.node.id };
+    f.node.model_alias = "different-model";
+    f.view.renderMemberView();
+    expect(f.head.get(".detail-portrait-toggle")).toBe(portrait);
+    expect(f.elements.memberModel.hidden).toBe(false);
+    expect(f.mini.dataset.original).toBe("true");
+    portrait.fire("click");
+    expect(portrait.attributes.get("aria-pressed")).toBe("false");
+    expect(f.mini.get(".sprite-strip")).toBeTruthy();
   });
 
   it.each(["incarnation", "session"])("ignores a late preview from the previous %s with the same member ID", async change => {
@@ -922,6 +969,24 @@ describe("P2-08 relay requires a real host", () => {
     vi.stubGlobal("window", view);
     return createHostTransport({ baseUrl: "http://127.0.0.1:9", fetchImpl: unreachable as unknown as typeof fetch });
   }
+  it.each(["accepted", "unsupported", "declined", "rejected"] as const)("reports a %s Sidecar URI without posting to the parent", async mode => {
+    const posted: unknown[] = [];
+    const parentPosted: unknown[] = [];
+    const openUri = vi.fn(async (_uri: string) => {
+      if (mode === "rejected") throw new Error("open failed");
+      if (mode === "declined") return false;
+    });
+    const host = frame(posted, { sidecar: mode === "unsupported" ? {} : { openUri } });
+    host.parent = host.top = frame(parentPosted);
+    try {
+      const uri = "file:///workspace/src/example.ts";
+      const bridge = hostBridge(host);
+      expect(await bridge.openDeepLink!(uri)).toBe(mode === "accepted");
+      expect(openUri.mock.calls).toEqual(mode === "unsupported" ? [] : [[uri]]);
+      expect([...posted, ...parentPosted]).toEqual([]);
+    } finally { vi.unstubAllGlobals(); }
+  });
+
   function relayButton(actions: Control): Control {
     return actions.querySelectorAll("[data-member-action]").find(c => c.dataset.memberAction === "relay")!;
   }

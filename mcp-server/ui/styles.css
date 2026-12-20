@@ -173,7 +173,7 @@ button { font: inherit; color: inherit; }
 :is(.board-menu, .stats-popover, .activity-list)[inert] { pointer-events: none; }
 .board-menu {
   position: absolute; inset: calc(100% + 7px) auto auto 0; z-index: 1;
-  width: max(100%, min(260px, calc(100vw - var(--safe-left) - var(--safe-right) - 2 * var(--chrome-inset))));
+  width: max(100%, min(280px, calc(100vw - var(--safe-left) - var(--safe-right) - 2 * var(--chrome-inset))));
   margin: 0; padding: 4px; list-style: none;
   max-height: min(320px, 100dvh - var(--safe-top) - var(--safe-bottom) - 80px); overflow-y: auto; overscroll-behavior: contain;
   border: 1px solid var(--line); border-radius: var(--lg-r-shell, 20px);
@@ -194,6 +194,14 @@ button { font: inherit; color: inherit; }
 .board-option-root { grid-column: 1 / -1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10.5px; color: var(--faint); direction: rtl; text-align: left; }
 .board-option-meta { font-size: 10.5px; color: var(--muted); white-space: nowrap; }
 .board-menu-empty { padding: 8px; font-size: 11.5px; color: var(--muted); }
+.board-menu-footer {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  margin-top: 4px; padding: 6px 4px 2px; border-top: 1px solid var(--line-soft);
+}
+.board-menu .board-menu-footer .btn {
+  flex: 1 1 auto; min-width: 0; max-width: 100%; min-height: var(--lg-h-seg, 28px);
+  padding: 4px 10px; font-size: 11px; line-height: 1.25; text-align: center;
+}
 .sync { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
 .sync-dot { position: relative; flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
 .sync[data-tone="busy"] .sync-dot { --pulse-color: var(--cyan); background: var(--pulse-color); }
@@ -533,6 +541,9 @@ span.task-owner { display: block; line-height: 22px; }
   .board[data-layout="list"] .task-main { flex: none; }
   .board[data-layout="list"] .task-meta { max-width: 100%; justify-content: flex-start; padding: 0 4px 0 16px; }
   #board-filters > .board-filter { flex: 1 1 auto; gap: 2px; padding-inline: 5px; }
+  html[lang="en"] #board-filters { flex-basis: 100%; flex-wrap: nowrap; }
+  html[lang="en"] #board-filters > .board-filter { min-width: 0; padding-inline: 3px; font-size: 11px; }
+  html[lang="en"] #board-filters .board-filter-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 }
 
 @container task-board (min-width: 720px) {
@@ -683,8 +694,6 @@ button > .choice-glide { inset: 0; border-radius: inherit; z-index: -1; }
 .drawer-overview { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .detail-head { display: flex; align-items: flex-start; gap: 9px; }
 .detail-avatar { flex: 0 0 auto; }
-.detail-member-avatar { display: grid; justify-items: center; gap: 6px; }
-.detail-member-avatar .avatar { --avatar-art-size: 96px; }
 .detail-portrait-toggle {
   min-height: 24px; padding: 1px 6px; border: 1px solid var(--line); border-radius: var(--radius);
   background: var(--panel); color: var(--ink); font-size: 10.5px; cursor: pointer;
@@ -864,7 +873,7 @@ button > .choice-glide { inset: 0; border-radius: inherit; z-index: -1; }
 .member-head {
   position: sticky; top: 0; z-index: 5;
   display: flex; flex: 0 0 auto; align-items: center; gap: 6px;
-  height: 40px; min-width: 0; padding: 0 8px;
+  min-height: 40px; min-width: 0; padding: 6px 8px;
   border-bottom: 1px solid var(--line-soft); background: var(--bg-panel);
 }
 .member-mini.avatar { flex: 0 0 auto; --node-avatar-size: 24px; }
@@ -899,7 +908,6 @@ button > .choice-glide { inset: 0; border-radius: inherit; z-index: -1; }
 .member-body { display: flex; flex: 1 1 auto; flex-direction: column; min-height: 0; overflow: hidden; padding: 8px 10px 2px; }
 .member-body > .tr { flex: 1 1 auto; min-height: 0; }
 .member-body > .member-overview { flex: 1 1 auto; min-height: 0; overflow: auto; }
-.member-overview .detail-meta { align-items: center; }
 .member-overview { display: flex; flex-direction: column; gap: 10px; min-height: 0; padding-right: 2px; }
 .member-usage { font: 10.5px var(--font-mono); color: var(--muted); }
 .member-deeplink { align-self: flex-start; }
@@ -1416,4 +1424,24 @@ button > .choice-glide { inset: 0; border-radius: inherit; z-index: -1; }
   .workspace-switcher { padding-inline-start: 3px; }
   .workspace-trigger-label { max-width: 9ch; }
   .cost-stats { max-width: 12ch; }
+}
+
+/* English labels in the Aux Pane should not widen the viewport. Keep the tabs
+   in their existing horizontal scroll track and let long action labels wrap. */
+html[lang="en"] .app:is([data-width="tight"], [data-width="narrow"]) :is(.header-board-pill, .view-mode, .settings-tabs, .mode-switch, #display-language) {
+  min-width: 0;
+  max-width: 100%;
+}
+html[lang="en"] .app[data-width="tight"] .view-mode button { padding-inline: 5px; }
+html[lang="en"] .app[data-width="tight"] .follow-latest { flex-shrink: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+html[lang="en"] .app[data-width="tight"] .settings-tab { flex: 0 0 auto; padding-inline: 7px; }
+html[lang="en"] .app[data-width="tight"] :is(.view-settings, .status-actions, .attention-actions) :is(.mode-btn, .btn) {
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+html[lang="en"] .app[data-width="tight"] .board-menu .board-menu-footer .btn {
+  white-space: normal;
+  overflow-wrap: anywhere;
 }

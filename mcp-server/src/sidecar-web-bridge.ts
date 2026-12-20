@@ -60,6 +60,7 @@ import {
 } from "./runtime-policy.js";
 import { resolveStateDir, TaskBoard } from "./task-board.js";
 import { normalizeBoardId, TeamError } from "./types.js";
+import { uiI18n, type UiI18nDescriptor } from "./ui/display-helpers.js";
 import { enableSidecarConfig, requireWakeSidecarId, wakeSidecarSettings } from "./wake-queue.js";
 import {
   archiveBoard,
@@ -77,6 +78,7 @@ import {
 } from "./ui/board-recovery.js";
 import { AVATAR_KEY_PATTERN, AVATAR_PACK_ID_PATTERN, AVATAR_PACK_LIMITS } from "./ui/contract.js";
 import { buildUiSnapshot, readPlanDetail, readTaskListPage } from "./ui/snapshot.js";
+import { readUiPreferences, saveUiPreferences, uiPreferencesGetArgs, uiPreferencesSaveArgs } from "./ui/preferences.js";
 import { getScopedTaskDiff, normalizeDiffFilePath } from "./ui/task-diff.js";
 
 /** Default directory of the Antigravity brain (native transcripts). */
@@ -166,8 +168,10 @@ interface NativeTailState {
   updatedAt: string;
 }
 
-function invalid(message: string, details: Record<string, unknown> = {}): TeamError {
-  return new TeamError("TEAM_INVALID_ARGUMENT", message, details);
+function invalid(
+  message: string, key: string, details: Record<string, unknown> = {}, params?: UiI18nDescriptor["params"],
+): TeamError {
+  return new TeamError("TEAM_INVALID_ARGUMENT", message, { ...details, message_i18n: uiI18n(key, params) });
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -181,23 +185,23 @@ function plain(value: unknown): Record<string, unknown> {
 
 function requiredText(value: unknown, field: string, maxLength = 4096): string {
   if (typeof value !== "string" || value.trim().length === 0) {
-    throw invalid(field + " must be a non-empty string", { field });
+    throw invalid(field + " must be a non-empty string", "backend.sidecar.error.missingString", { field }, { field });
   }
   const trimmed = value.trim();
-  if (trimmed.length > maxLength) throw invalid(field + " is too long", { field, max_length: maxLength });
+  if (trimmed.length > maxLength) throw invalid(field + " is too long", "backend.sidecar.error.stringTooLong", { field, max_length: maxLength }, { field });
   return trimmed;
 }
 
 function optionalBoolean(value: unknown, field: string): boolean | undefined {
   if (value === undefined) return undefined;
-  if (typeof value !== "boolean") throw invalid(field + " must be a boolean", { field });
+  if (typeof value !== "boolean") throw invalid(field + " must be a boolean", "backend.sidecar.error.expectedBoolean", { field }, { field });
   return value;
 }
 
 function optionalInteger(value: unknown, field: string, min: number, max: number): number | undefined {
   if (value === undefined) return undefined;
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < min || value > max) {
-    throw invalid(field + " must be an integer between " + min + " and " + max, { field });
+    throw invalid(field + " must be an integer between " + min + " and " + max, "backend.sidecar.error.expectedInteger", { field }, { field, min, max });
   }
   return value;
 }
@@ -206,13 +210,13 @@ function requireScope(value: unknown): "global" | "workspace" {
   // The MCP server and the Web UI must behave identically: an omitted scope is global.
   if (value === undefined) return "global";
   if (value === "global" || value === "workspace") return value;
-  throw invalid("scope must be global or workspace", { field: "scope" });
+  throw invalid("scope must be global or workspace", "backend.sidecar.error.scope", { field: "scope" });
 }
 
 /** Absolute, normalized workspace root; never a relative path or a traversal. */
 function requireRoot(value: unknown): string {
   const text = requiredText(value, "workspace_root", 4096);
-  if (!isAbsolute(text)) throw invalid("workspace_root must be an absolute path", { field: "workspace_root" });
+  if (!isAbsolute(text)) throw invalid("workspace_root must be an absolute path", "backend.sidecar.error.workspacePath", { field: "workspace_root" });
   return resolve(text);
 }
 
@@ -375,7 +379,7 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
 
   function assertAuthorized(value: unknown, roots = knownRoots()): void {
     if (!isWorkspaceAuthorized(requireRoot(value), roots)) {
-      throw new TeamError("TEAM_UNAUTHORIZED", "This workspace is unavailable in the current app.");
+      throw new TeamError("TEAM_UNAUTHORIZED", "This workspace is unavailable in the current app.", { message_i18n: uiI18n("backend.sidecar.error.workspaceUnavailable") });
     }
   }
 
@@ -449,7 +453,7 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
   // accepted task, or prove that this is an independent, unmanaged checkout.
   async function resolveSidecarWorktree(board: TaskBoard, candidate: string, signal: AbortSignal) {
     const { workspaceRoot, boardId } = board;
-    const uncertain = () => new TeamError("TEAM_CONFLICT", "无法确认工作树归属，请从已验收的任务重新预检。");
+    const uncertain = () => new TeamError("TEAM_CONFLICT", "无法确认工作树归属，请从已验收的任务重新预检。", { message_i18n: uiI18n("backend.sidecar.error.uncertainWorktreeOwner") });
     const checkout = await inspectSidecarCheckout(workspaceRoot, candidate);
     if (!checkout) throw uncertain();
     const boardDir = join(board.stateDir, boardId);
@@ -641,7 +645,7 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
     if (switchTargetRaw !== undefined) {
       const discovery = await discoverSidecarBoards(context, signal, includeArchived);
       const matched = discovery.workspaces.find((item) => sameWorkspace(item.workspace_root, switchTargetRaw));
-      if (!matched) throw new TeamError("TEAM_UNAUTHORIZED", "This workspace is unavailable in the current app.");
+      if (!matched) throw new TeamError("TEAM_UNAUTHORIZED", "This workspace is unavailable in the current app.", { message_i18n: uiI18n("backend.sidecar.error.workspaceUnavailable") });
       await rememberActiveWorkspace(matched.workspace_root, { home });
       const switched = await discoverSidecarBoards(context, signal, includeArchived, matched.workspace_root);
       const wsExtra = discovery.workspaces.length >= 2 ? { workspaces: discovery.workspaces } : {};
@@ -710,7 +714,7 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
     const option = choices.find((choice) =>
       sameWorkspace(choice.workspace_root, root) && sameWorkspace(choice.board_id, boardId));
     if (option === undefined) {
-      throw invalid("This board is not available in the selected workspace.", { board_id: boardId });
+      throw invalid("This board is not available in the selected workspace.", "backend.sidecar.error.boardUnavailable", { board_id: boardId });
     }
     const board = boardFor(root, boardId);
     await rememberBoard(board, home);
@@ -811,7 +815,7 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
     const board = boardOf(args);
     signalOf(context).throwIfAborted();
     if (args.plan_detail !== undefined) {
-      if (args.task_list !== undefined) throw invalid("Request only one snapshot page.");
+      if (args.task_list !== undefined) throw invalid("Request only one snapshot page.", "backend.sidecar.error.snapshotPage");
       return { ...await readPlanDetail(board, args.plan_detail, env) };
     }
     if (args.task_list !== undefined) return readTaskListPage(board, args.task_list, env);
@@ -864,16 +868,16 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
     const board = boardOf(args);
     signalOf(context).throwIfAborted();
     const memberId = requiredText(args.member_id, "member_id", 200);
-    if (!MEMBER_ID_PATTERN.test(memberId)) throw invalid("member_id is not a valid member id", { field: "member_id" });
+    if (!MEMBER_ID_PATTERN.test(memberId)) throw invalid("member_id is not a valid member id", "backend.sidecar.error.memberId", { field: "member_id" });
     const afterIndex = optionalInteger(args.after_index, "after_index", -1, 1_000_000);
     const beforeIndex = optionalInteger(args.before_index, "before_index", 0, 1_000_000);
     const tail = optionalBoolean(args.tail, "tail");
     const limit = optionalInteger(args.limit, "limit", 1, 100);
     if (tail === true && (beforeIndex !== undefined || afterIndex !== undefined)) {
-      throw invalid("tail cannot be combined with before_index or after_index", { field: "tail" });
+      throw invalid("tail cannot be combined with before_index or after_index", "backend.sidecar.error.tailConflict", { field: "tail" });
     }
     if (beforeIndex !== undefined && afterIndex !== undefined) {
-      throw invalid("before_index cannot be combined with after_index", { field: "before_index" });
+      throw invalid("before_index cannot be combined with after_index", "backend.sidecar.error.indexConflict", { field: "before_index" });
     }
     // Reading is independent of a live runtime: a completed or historical member
     // still has its persisted, redacted transcript.
@@ -915,10 +919,10 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
         const { uploadAvatarPackFiles } = await import("./ui/avatar-pack-import.js");
         const files = Array.isArray(args.files) ? args.files : [];
         if (files.length === 0 || files.length > MAX_IMPORT_FILES) {
-          throw invalid("An avatar pack import batch must hold 1–" + MAX_IMPORT_FILES + " PNG files", { field: "files" });
+          throw invalid("An avatar pack import batch must hold 1–" + MAX_IMPORT_FILES + " PNG files", "backend.sidecar.error.avatarImportCount", { field: "files" }, { max: MAX_IMPORT_FILES });
         }
         const staged = files.map((file) => {
-          if (!isRecord(file)) throw invalid("files must contain objects", { field: "files" });
+          if (!isRecord(file)) throw invalid("files must contain objects", "backend.sidecar.error.filesObject", { field: "files" });
           return { name: requiredText(file.name, "files[].name", 200), png: requiredText(file.png, "files[].png", 1_000_000) };
         });
         return plain(await uploadAvatarPackFiles(root, {
@@ -951,7 +955,7 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
         return settings();
       case "team_ui_avatar_pack_get": {
         const packId = requiredText(args.pack_id, "pack_id", 64);
-        if (!AVATAR_PACK_ID_PATTERN.test(packId)) throw invalid("pack_id is not a valid avatar pack id", { field: "pack_id" });
+        if (!AVATAR_PACK_ID_PATTERN.test(packId)) throw invalid("pack_id is not a valid avatar pack id", "backend.sidecar.error.packId", { field: "pack_id" });
         const scopeValue = args.pack_scope;
         const packScope = scopeValue === "builtin" || scopeValue === "global" || scopeValue === "workspace"
           ? scopeValue
@@ -963,7 +967,7 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
         const packId = requiredText(args.pack_id, "pack_id", 64);
         const avatarKey = requiredText(args.avatar_key, "avatar_key", 64);
         if (!AVATAR_PACK_ID_PATTERN.test(packId) || !AVATAR_KEY_PATTERN.test(avatarKey)) {
-          throw invalid("Invalid avatar pack or avatar key", { field: "avatar_key" });
+          throw invalid("Invalid avatar pack or avatar key", "backend.sidecar.error.invalidPackOrSlot", { field: "avatar_key" });
         }
         return { ...await avatars.getAvatarPortrait(root, avatarKey, packId) };
       }
@@ -971,10 +975,10 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
         const activePack = args.active_pack_id;
         if (activePack !== null && activePack !== undefined) {
           if (typeof activePack !== "string" || !AVATAR_PACK_ID_PATTERN.test(activePack)) {
-            throw invalid("active_pack_id must be null or a valid avatar pack id", { field: "active_pack_id" });
+            throw invalid("active_pack_id must be null or a valid avatar pack id", "backend.sidecar.error.activePackId", { field: "active_pack_id" });
           }
         }
-        if (!isRecord(args.bindings)) throw invalid("bindings must be an object", { field: "bindings" });
+        if (!isRecord(args.bindings)) throw invalid("bindings must be an object", "backend.sidecar.error.bindingsObject", { field: "bindings" });
         await avatars.saveAvatarBindings(root, {
           scope,
           active_pack_id: activePack === undefined ? null : activePack,
@@ -984,7 +988,7 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
       }
       case "team_ui_avatar_upload": {
         if (!isRecord(args.sprites) && args.sprites !== undefined) {
-          throw invalid("sprites must be an object", { field: "sprites" });
+          throw invalid("sprites must be an object", "backend.sidecar.error.spritesObject", { field: "sprites" });
         }
         const payload: Record<string, unknown> = { ...args };
         delete payload.workspace_root;
@@ -1000,11 +1004,11 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
       }
       case "team_ui_avatar_pack_delete": {
         const packId = requiredText(args.pack_id, "pack_id", 64);
-        if (!AVATAR_PACK_ID_PATTERN.test(packId)) throw invalid("pack_id is not a valid avatar pack id", { field: "pack_id" });
+        if (!AVATAR_PACK_ID_PATTERN.test(packId)) throw invalid("pack_id is not a valid avatar pack id", "backend.sidecar.error.packId", { field: "pack_id" });
         return plain(await avatars.deleteAvatarPack(root, { scope, pack_id: packId }, signal));
       }
       default:
-        throw invalid("Unknown avatar tool: " + name, { tool: name });
+        throw invalid("Unknown avatar tool: " + name, "backend.sidecar.error.unknownAvatarTool", { tool: name }, { name });
     }
   }
 
@@ -1063,16 +1067,16 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
       case "team_ui_web_config_get":
         return plain(web.listWebConfig(ctx, scope));
       case "team_ui_web_config_save": {
-        if (!isRecord(args.change)) throw invalid("change must be an object", { field: "change" });
+        if (!isRecord(args.change)) throw invalid("change must be an object", "backend.sidecar.error.changeObject", { field: "change" });
         return plain(await web.saveWebConfig(ctx, scope, args.change as unknown as WebConfigChange));
       }
       case "team_ui_web_config_delete": {
         const kind = args.kind;
-        if (kind !== "search" && kind !== "fetch") throw invalid("kind must be search or fetch", { field: "kind" });
+        if (kind !== "search" && kind !== "fetch") throw invalid("kind must be search or fetch", "backend.sidecar.error.webKind", { field: "kind" });
         return plain(await web.deleteWebProvider(ctx, scope, kind, requiredText(args.id, "id", 64)));
       }
       default: {
-        if (!isRecord(args.draft)) throw invalid("draft must be an object", { field: "draft" });
+        if (!isRecord(args.draft)) throw invalid("draft must be an object", "backend.sidecar.error.draftObject", { field: "draft" });
         return plain(await web.testWebProvider(ctx, scope, args.draft as unknown as WebDraft, signal));
       }
     }
@@ -1193,10 +1197,10 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
   return {
     isWorkspaceAuthorized,
     async handleTool(name: string, args: Record<string, unknown>, context?: SidecarWebToolContext) {
-      if (typeof name !== "string" || name.length === 0) throw invalid("A tool name is required", { field: "name" });
+      if (typeof name !== "string" || name.length === 0) throw invalid("A tool name is required", "backend.sidecar.error.toolRequired", { field: "name" });
       const values = isRecord(args) ? args : {};
       signalOf(context).throwIfAborted();
-      if (!name.startsWith("team_ui_")) throw invalid("Unknown UI tool: " + name, { tool: name });
+      if (!name.startsWith("team_ui_")) throw invalid("Unknown UI tool: " + name, "backend.sidecar.error.unknownUiTool", { tool: name }, { name });
       if (name === "team_ui_sidecar_enable" ||
           (name === "team_ui_doctor_fix" && typeof values.action === "string" && values.action.trim() === "enable_sidecar")) {
         requireWakeSidecarId();
@@ -1221,7 +1225,7 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
           const scope = requireScope(values.scope);
           const mode = values.mode;
           if (typeof mode !== "string" || !APPROVAL_MODES.includes(mode as typeof APPROVAL_MODES[number])) {
-            throw invalid("mode must be a supported approval mode", { field: "mode" });
+            throw invalid("mode must be a supported approval mode", "backend.sidecar.error.approvalMode", { field: "mode" });
           }
           const settings = await saveApproval(root, scope, mode as typeof APPROVAL_MODES[number], approvalHost);
           return { ...settings, ...wakeSidecarSettings(home) };
@@ -1311,6 +1315,18 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
         case "team_ui_web_config_delete":
         case "team_ui_web_config_test":
           return webSettings(name, values, context);
+        case "team_ui_preferences_get":
+        case "team_ui_preferences_save": {
+          // /api/tool authenticates the Aux Pane session. The view adapter may
+          // also attach board context, but preferences never depend on a board.
+          const { view_token: _view, workspace_root: _root, board_id: _board, ...payload } = values;
+          if (name === "team_ui_preferences_get") {
+            validateExternal(uiPreferencesGetArgs, payload);
+            return { preferences: readUiPreferences(home) };
+          }
+          const selection = validateExternal(uiPreferencesSaveArgs, payload);
+          return { preferences: await saveUiPreferences(selection, home) };
+        }
         case "team_ui_runtime_policy_get": {
           const root = requireRoot(values.workspace_root);
           const scope = requireScope(values.scope);
@@ -1345,6 +1361,7 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
             home,
             env,
             runningVersion: PLUGIN_VERSION,
+            includeI18n: true,
             signal: signalOf(context),
           }));
         }
@@ -1361,6 +1378,7 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
             home,
             env,
             runningVersion: PLUGIN_VERSION,
+            includeI18n: true,
             signal: signalOf(context),
           }));
         }
@@ -1409,10 +1427,10 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
           const candidate = requiredText(values.worktree_path, "worktree_path");
           const { checkout, binding } = await resolveSidecarWorktree(board, candidate, signal);
           if (binding) {
-            if (member && member !== binding.member_id) throw invalid("member_id 与工作树归属不一致。");
+            if (member && member !== binding.member_id) throw invalid("member_id 与工作树归属不一致。", "backend.sidecar.error.memberWorktreeMismatch");
             return forward({ ...values, ...binding, worktree_path: checkout.path }, binding.member_id);
           }
-          if (member || values.confirmation_id !== undefined) throw invalid("任务级工作树操作需要明确的任务归属。");
+          if (member || values.confirmation_id !== undefined) throw invalid("任务级工作树操作需要明确的任务归属。", "backend.sidecar.error.taskWorktreeBinding");
           const options = { workspaceRoot, artifactBoardId: boardId, worktreePath: checkout.path, redact: redactorFor(workspaceRoot) };
           if (name === "team_ui_worktree_check") return plain(await checkWorktreeMergeConflicts(options));
           return plain(await mergeWorktreeIntoWorkspace({
@@ -1424,7 +1442,7 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
               assertAuthorized(workspaceRoot);
               const current = await resolveSidecarWorktree(board, checkout.path, signal);
               if (current.binding || current.checkout.identity !== checkout.identity) {
-                throw new TeamError("TEAM_CONFLICT", "工作树归属发生变化，请重新预检。");
+                throw new TeamError("TEAM_CONFLICT", "工作树归属发生变化，请重新预检。", { message_i18n: uiI18n("backend.sidecar.error.worktreeOwnerChanged") });
               }
             },
           }));
@@ -1434,9 +1452,9 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
             return avatarTool(name, values, context);
           }
           if (RUNTIME_CONTROL_TOOLS.has(name)) {
-            throw invalid("Unsupported runtime control tool: " + name, { tool: name });
+            throw invalid("Unsupported runtime control tool: " + name, "backend.sidecar.error.unsupportedRuntimeTool", { tool: name }, { name });
           }
-          throw invalid("Unknown UI tool: " + name, { tool: name });
+          throw invalid("Unknown UI tool: " + name, "backend.sidecar.error.unknownUiTool", { tool: name }, { name });
       }
     },
     readNativeSubagentActivity,

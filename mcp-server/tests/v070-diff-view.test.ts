@@ -12,6 +12,7 @@ class TestElement {
   className = ""; id = ""; href = ""; title = ""; type = "";
   tabIndex = 0; hidden = false; disabled = false;
   clicked = false; scrolled: unknown;
+  open = false; value = "";
   private parent?: TestElement;
   private ownText = "";
   constructor(readonly tagName: string) {}
@@ -50,7 +51,7 @@ class TestElement {
 }
 
 const testDocument = { createElement: (tag: string) => new TestElement(tag), activeElement: null as TestElement | null };
-type Options = { compact?: boolean; openFile?: (path: string) => void; onSelectFile?: (path: string) => void;
+type Options = { compact?: boolean; hideTitle?: boolean; openFile?: (path: string) => void; onSelectFile?: (path: string) => void;
   loadFile?: (path: string) => Promise<unknown>; requestKey?: string; isRequestCurrent?: (key: string) => boolean };
 interface View { element: TestElement; setPayload: (value: unknown) => void; reveal: (path: string) => void; destroy: () => void }
 let api: { createDiffView: (payload: unknown, options?: Options) => View; diffPatchMatchesFile: (payload: unknown, path: string) => boolean };
@@ -194,6 +195,75 @@ describe("v0.7.0 per-file Diff reader", () => {
     expect(open.mock.calls).toEqual([[modified]]);
   });
 
+  it("groups the directory by parent and applies the 8-file filter and 12-file disclosure thresholds", () => {
+    const files = [file("README.md"), ...Array.from({ length: 12 }, (_, i) => file(`src${i % 2}/File_${i}.ts`))];
+    const view = api.createDiffView({ files: files.slice(0, 7) }, { hideTitle: true });
+    const root = view.element;
+    const details = one(root, "diff-file-nav-details");
+    const filter = one(details, "diff-file-nav-filter");
+    expect(all(root, "diff-overview-title")).toHaveLength(0);
+    expect(details.tagName).toBe("details");
+    expect(details.open).toBe(true);
+    expect(filter.hidden).toBe(true);
+    view.setPayload({ files: files.slice(0, 8) });
+    expect(filter.hidden).toBe(false);
+    expect(filter.type).toBe("search");
+    view.setPayload({ files: files.slice(0, 12) });
+    expect(details.open).toBe(true);
+    view.setPayload({ files });
+    expect(details.open).toBe(false);
+    expect(one(details, "diff-file-nav-summary").textContent).toBe("变更文件目录 (13)");
+    const groups = () => all(details, "diff-file-nav-group").filter(group => !group.hidden);
+    expect(groups().map(group => one(group, "diff-file-nav-heading").textContent)).toEqual([".", "src0", "src1"]);
+    const search = (query: string) => {
+      filter.value = query;
+      for (const listen of filter.events.get("input") ?? []) listen({ preventDefault() {} });
+    };
+    search("SRC1/fILE_1.ts");
+    expect(groups()).toHaveLength(1);
+    const rows = all(groups()[0]!, "diff-file-nav-item").filter(row => !row.hidden);
+    expect(rows).toHaveLength(1);
+    const link = one(rows[0]!, "diff-file-nav-link");
+    expect(link).toMatchObject({ title: "src1/File_1.ts", tagName: "a" });
+    expect(one(link, "diff-file-nav-name").textContent).toBe("File_1.ts");
+    expect(one(link, "diff-file-status").dataset.diffStatus).toBe("M");
+    search("no-match");
+    expect(groups()).toHaveLength(0);
+    expect(one(details, "diff-file-nav-empty").hidden).toBe(false);
+    search("");
+    expect(groups()).toHaveLength(3);
+  });
+
+  it("hides directory counts for status-only untracked files and folders without hiding known counts", () => {
+    const { element } = api.createDiffView({
+      files: [file("plain.ts", "??"), file("src/new/", "??"), file("empty.ts", "A"), file("indexed.ts", "??"), file("from-stat.ts", "??")],
+      patch: [git("empty.ts"), "new file mode 100644", addition("indexed.ts", "one")].join("\n"),
+      stat: " from-stat.ts | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)",
+      directories_collapsed: true,
+    });
+    const counts = (path: string) => one(one(element, "diff-file-nav-link", node => node.dataset.diffFilePath === path), "diff-file-counts");
+    for (const path of ["plain.ts", "src/new/"]) {
+      expect(counts(path)).toMatchObject({ hidden: true, textContent: "" });
+    }
+    expect(counts("empty.ts")).toMatchObject({ hidden: false, textContent: "+0−0" });
+    expect(counts("indexed.ts")).toMatchObject({ hidden: false, textContent: "+1−0" });
+    expect(counts("from-stat.ts")).toMatchObject({ hidden: false, textContent: "+1−1" });
+  });
+
+  it("updates exact directory counts in place after an on-demand load", async () => {
+    const path = "src/late.ts";
+    const loadFile = vi.fn().mockResolvedValue({ file_path: path, patch: addition(path, "loaded") });
+    const { element } = api.createDiffView({ files: [file(path)], truncated: true }, { loadFile });
+    const link = one(element, "diff-file-nav-link");
+    const counts = one(link, "diff-file-counts");
+    expect(counts).toMatchObject({ hidden: true, textContent: "" });
+    one(card(element, path), "diff-file-load").click();
+    await setImmediate();
+    expect(loadFile).toHaveBeenCalledWith(path);
+    expect(one(link, "diff-file-counts")).toBe(counts);
+    expect(counts).toMatchObject({ hidden: false, textContent: "+1−0" });
+  });
+
   it("defaults narrow viewports to wrapping but preserves manual scrolling preference", () => {
     const listeners = new Set<() => void>();
     const narrow = { matches: true, addEventListener: (_type: string, fn: () => void) => listeners.add(fn),
@@ -318,7 +388,7 @@ describe("v0.7.0 per-file Diff reader", () => {
     const index = " a | 100 +++++\n b | 1 +\n 2 files changed, 101 insertions(+)";
     const later = " a | 2 +-\n b | 2 +-\n 2 files changed, 2 insertions(+), 2 deletions(-)";
     const view = api.createDiffView({ ...split, patch, stat: index + "\n" + later }, { compact });
-    const counts = () => one(view.element, "diff-file-counts").textContent;
+    const counts = () => one(compact ? view.element : card(view.element, "a"), "diff-file-counts").textContent;
     expect(counts()).toBe("+101−1");
     expect([stat(view.element, "additions"), stat(view.element, "deletions")]).toEqual(["+103", "−2"]);
     view.setPayload({ ...split, patch, stat: index + "\n… (stat 已截断)" });
@@ -377,7 +447,7 @@ describe("v0.7.0 per-file Diff reader", () => {
 
   it("uses verified Git shortstat without counting filtered-out files or scaled signs", () => {
     const path = "large.ts";
-    const truncated = { files: [file(path)], truncated: true, patch: addition(path, "preview") + "\n" };
+    const truncated = { files: [file(path), file("untracked.ts", "??")], truncated: true, patch: addition(path, "preview") + "\n" };
     const own = api.createDiffView({ ...truncated, stat: " large.ts | 100 ++++--\n 1 file changed, 80 insertions(+), 20 deletions(-)" }).element;
     expect([stat(own, "additions"), stat(own, "deletions")]).toEqual(["+80", "−20"]);
     expect(one(card(own, path), "diff-file-additions").textContent).toBe("+80");

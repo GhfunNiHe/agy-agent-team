@@ -24,6 +24,10 @@ class Control {
   className = "";
   disabled = false;
   checked = false;
+  hidden = false;
+  scrollTop = 0;
+  animate?: ReturnType<typeof vi.fn>;
+  getBoundingClientRect() { return { left: 0, top: 0, width: 100, height: 100 }; }
   constructor(readonly tag = "div", readonly ownerDocument?: FocusDocument) {}
   get tagName(): string { return this.tag.toUpperCase(); }
   get isConnected(): boolean { return this === this.ownerDocument?.body || this.parent?.isConnected === true; }
@@ -49,7 +53,11 @@ class Control {
     if (doc?.activeElement && this.contains(doc.activeElement)) doc.activeElement = doc.body ?? null;
   }
   append(...nodes: Control[]) { for (const child of nodes) child.parent = this; this.children.push(...nodes); }
-  replaceChildren(...nodes: Control[]) { for (const child of this.children) child.remove(); this.append(...nodes); }
+  replaceChildren(...nodes: Control[]) {
+    for (const child of this.children) child.remove();
+    for (const node of nodes) this.append(...(node.tag === "fragment" ? node.children : [node]));
+    this.scrollTop = 0;
+  }
   addEventListener(name: string, fn: (event?: unknown) => void) { this.handlers.set(name, fn); }
   dispatch(name: string, event: unknown) {
     for (let target: Control | undefined = this; target; target = target.parent) target.handlers.get(name)?.(event);
@@ -63,6 +71,7 @@ class Control {
     return this.children.flatMap(child => {
       const matched = selector.startsWith(".") ? child.className.split(" ").includes(selector.slice(1))
         : selector.startsWith("#") ? child.id === selector.slice(1)
+        : selector === "[aria-current=true]" ? child.getAttribute("aria-current") === "true"
         : selector.startsWith("[data-") ? child.getAttribute(selector.slice(1, -1)) !== null
         : selector === "input[data-policy-key]" ? !!child.dataset.policyKey
         : selector.startsWith("textarea") && child.tag === "textarea";
@@ -76,7 +85,11 @@ type ViewFactory<T> = (ctx: unknown, actions: unknown) => T;
 type Views = {
   readSnapshot(data: unknown): UiSnapshot;
   createRuntimePolicyView: ViewFactory<{ loadRuntimePolicy(): Promise<void>; invalidateRuntimePolicy(): void; hasPolicyDraft(): boolean }>;
-  createChromeView: ViewFactory<{ setStatsPopoverOpen(open: boolean): void }>;
+  createChromeView: ViewFactory<{
+    setStatsPopoverOpen(open: boolean): void;
+    renderBoardMenu(): void;
+    updateHeader(): void;
+  }>;
   createDrawerView: ViewFactory<{ renderDrawer(force?: boolean): void; syncTaskWorktree(): void }>;
   createMemberView: ViewFactory<{
     renderMemberView(): void; syncMemberWorktree(): void; continueBlockedNode(node: UiSnapshot["nodes"][number], increment: number): Promise<void>;
@@ -139,6 +152,8 @@ function mount() {
   });
   const callServerTool = vi.fn<(...args: unknown[]) => Promise<unknown>>();
   const state = {
+    workspaceRoot: "/workspace", boards: [] as Array<{ board_id: string; workspace_root: string; task_count: number; archived?: boolean }>,
+    workspaces: [] as Array<{ workspace_root: string; label: string }>, includeArchived: false,
     token: "a", statusKind: "none", standaloneMember: null, sidecarBridge: null, availableModelAliases: [],
     showManualWorktreeMerge: false, boardId: "b",
     memberTab: "conversation", selectedNodeId: "n", surface: "member", selectedTaskId: "t", drawerOpen: true,
@@ -151,6 +166,14 @@ function mount() {
     app: { sendMessage: callServerTool, getHostCapabilities: () => ({ message: { text: {} } }) },
   };
   return { ctx, state, views, control, copy, callServerTool, documentFocus };
+}
+
+function mainFunctions(names: string[], expression: string): string {
+  const main = readFileSync(resolve(import.meta.dirname, "../ui/main.ts"), "utf8");
+  const source = ts.createSourceFile("main.ts", main, ts.ScriptTarget.Latest, true);
+  const methods = source.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text ?? ""));
+  expect(methods).toHaveLength(names.length);
+  return transformSync(methods.map(node => node.getText(source)).join("\n") + "\n" + expression, { loader: "ts" }).code;
 }
 
 function deferred() {
@@ -226,12 +249,8 @@ describe("runtime policy scope, pending changes and request sequencing", () => {
 
   it("defers automatic board switches while editing, even if editing starts during selection", async () => {
     // Run the actual navigation functions without starting the unrelated host bootstrap.
-    const main = readFileSync(resolve(import.meta.dirname, "../ui/main.ts"), "utf8");
-    const source = ts.createSourceFile("main.ts", main, ts.ScriptTarget.Latest, true);
-    const names = ["refreshBoardsForAutoFollow", "beginBoardBootstrap", "bootstrapReply", "updateBoardDirectory", "selectBoard", "finishBoardSelection"];
-    const methods = source.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text ?? ""));
-    expect(methods).toHaveLength(names.length);
-    const code = methods.map(node => node.getText(source)).join("\n") + "\nrefreshBoardsForAutoFollow;";
+    const code = mainFunctions(["refreshBoardsForAutoFollow", "beginBoardBootstrap", "bootstrapReply", "updateBoardDirectory",
+      "selectBoard", "finishBoardSelection", "discoveredWorkspaceChange", "protectsCurrentWorkspace", "syncWorkspaceOptions"], "refreshBoardsForAutoFollow;");
     const { policy, state, ctx, views, turns, response, callServerTool } = policyFixture();
     callServerTool.mockResolvedValueOnce(response);
     await policy.loadRuntimePolicy();
@@ -240,8 +259,9 @@ describe("runtime policy scope, pending changes and request sequencing", () => {
     const selection = deferred();
     const installBoardResult = vi.fn(() => true);
     const tool = vi.fn(async (name: string) => name === "team_ui_bootstrap" ? { boards: [board] } : selection.promise);
-    const refresh = new Script(transformSync(code, { loader: "ts" }).code).runInNewContext({
-      ...views, elements: ctx.elements, setBoardMenu: vi.fn(), setWorkspaceMenu: vi.fn(),
+    const refresh = new Script(code).runInNewContext({
+      ...views, elements: ctx.elements, renderBoardMenu: vi.fn(), setWorkspaceMenu: vi.fn(),
+      readString: (value: unknown) => typeof value === "string" ? value : "",
       state, workspaceGeneration: 0, navigationVersion: 0, directoryVersion: 0, callServerTool: tool, installBoardResult,
       bootstrapArgs: () => ({}), payloadOf: (value: unknown) => value, readBoards: (value: unknown) => value,
       pickAutoFollowCandidate: () => board, hasCurrentRunningMembers: () => false, connectionShown: () => false,
@@ -294,6 +314,100 @@ describe("runtime policy scope, pending changes and request sequencing", () => {
     next.resolve(response);
     await load;
     expect(control("policySaveBtn").disabled).toBe(false);
+  });
+});
+
+describe("open board menu directory refresh", () => {
+  it("keeps archive visibility, cleanup, and row archive in place through deferred directory replies", async () => {
+    const { views, state, ctx, control, callServerTool, documentFocus } = mount();
+    const board = (board_id: string, archived = false) => ({ board_id, workspace_root: state.workspaceRoot, task_count: 1, archived });
+    const current = board("b"), old = board("old", true), finished = board("finished"), next = board("next");
+    state.boards = [current, finished, next];
+    const responses: Array<ReturnType<typeof deferred>> = [];
+    const update = (boards: typeof state.boards) => {
+      const reply = deferred();
+      responses.push(reply);
+      return () => reply.resolve({ boards });
+    };
+    const refreshDirectory = vi.fn(async () => {
+      const response = responses.shift();
+      if (!response) throw new Error("Missing directory reply");
+      updateDirectory(await response.promise);
+    });
+    const chrome = views.createChromeView(ctx, {
+      connectionLocked: () => false, recoverBoard: refreshDirectory, refreshBoardsForAutoFollow: refreshDirectory,
+    });
+    const updateDirectory = new Script(mainFunctions(["updateBoardDirectory"], "updateBoardDirectory;")).runInNewContext({
+      elements: ctx.elements, state, renderBoardMenu: chrome.renderBoardMenu,
+      readBoards: (boards: unknown) => boards, readWorkspaces: () => [], setWorkspaceMenu: vi.fn(),
+    }) as (payload: unknown) => void;
+    const menu = control("boardMenu"), trigger = control("boardTrigger");
+    menu.animate = vi.fn(() => ({ cancel() {} }));
+    menu.hidden = true;
+    trigger.fire("click");
+    expect(menu.animate).toHaveBeenCalledTimes(1);
+    menu.scrollTop = 42;
+    const footer = () => menu.querySelector(".board-menu-footer")!.children;
+    const expectOpen = () => {
+      expect(control("boardSwitcher").dataset.open).toBe("true");
+      expect(trigger.getAttribute("aria-expanded")).toBe("true");
+      expect(menu.hidden).toBe(false);
+      expect(menu.scrollTop).toBe(42);
+      expect(menu.animate).toHaveBeenCalledTimes(1);
+    };
+    const show = update([current, finished, next, old]);
+    const toggle = footer()[1]!;
+    const showLabel = toggle.textContent;
+    toggle.focus();
+    toggle.fire("click");
+    expectOpen();
+    expect(footer()[1]!.textContent).not.toBe(showLabel);
+    expect(documentFocus.activeElement).toBe(footer()[1]);
+    show();
+    await setImmediate();
+    expect(menu.text).toContain("old");
+    expectOpen();
+    const hide = update([current, finished, next]);
+    footer()[1]!.fire("click");
+    expect(footer()[1]!.textContent).toBe(showLabel);
+    hide();
+    await setImmediate();
+    expect(menu.text).not.toContain("old");
+    expectOpen();
+
+    const maintenance = deferred();
+    callServerTool.mockReturnValueOnce(maintenance.promise);
+    const clean = update([current, next]);
+    footer()[0]!.focus();
+    footer()[0]!.fire("click");
+    expect(menu.text).toContain("finished");
+    expectOpen();
+    maintenance.resolve({ structuredContent: { archived: ["finished"] } });
+    await setImmediate();
+    clean();
+    await setImmediate();
+    expect(menu.text).not.toContain("finished");
+    expect(documentFocus.activeElement).toBe(footer()[0]);
+    expectOpen();
+
+    const archive = deferred();
+    callServerTool.mockReturnValueOnce(archive.promise);
+    const archived = update([current]);
+    const archiveButton = menu.querySelectorAll(".board-option-archive")[1]!;
+    archiveButton.focus();
+    archiveButton.dispatch("click", { stopPropagation() {} });
+    expect(callServerTool).toHaveBeenLastCalledWith("team_ui_board_archive", {
+      view_token: state.token, workspace_root: state.workspaceRoot, board_id: "next", archived: true,
+    });
+    expect(menu.text).toContain("next");
+    expectOpen();
+    archive.resolve({ structuredContent: {} });
+    await setImmediate();
+    archived();
+    await setImmediate();
+    expect(menu.text).not.toContain("next");
+    expect(documentFocus.activeElement).toBe(menu.querySelector("[aria-current=true]"));
+    expectOpen();
   });
 });
 

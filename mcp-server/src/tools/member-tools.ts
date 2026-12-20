@@ -24,7 +24,7 @@ const externalSpawnArgs = z.strictObject({
   max_turns: z.int().min(1).max(1000).describe('Turns per prompt window (default 60 coding, 30 read-only); a continuation grants extra turns in the same window.').optional(),
   max_total_tokens: z.int().positive().describe('Token ceiling for one prompt window, including every continuation of that prompt.').optional(),
   max_cost_usd: z.number().positive().describe('Cost ceiling in USD for one prompt window; requires per-model pricing in models.json.').optional(),
-  ephemeral: z.boolean().describe('Temporary scratch board; cleaned on exit.').optional(),
+  ephemeral: z.boolean().describe('Temporary scratch board without automatic Lead wakeup; cleaned on exit.').optional(),
   auto_claim: z.boolean().describe('When idle, claim ready unowned tasks within budgets and scopes (default off).').optional(),
   context_mode: z.enum(['fresh', 'fork']).describe('Fresh by default. Fork imports a summary and changed files.').optional(),
   fork_from_member_id: z.string().min(5).max(68).describe('Source ext:<name> for fork.').optional(),
@@ -59,6 +59,7 @@ const EXTERNAL_WAIT_DESCRIPTION = [
   'CLI fallback for ordinary waiting. When the server reports a healthy team-wake consumer, a bound Lead for this board, and no pending wake_failures or notices_dropped alerts, team_external_wait returns immediately without blocking (reason sidecar_wake_active); handle alerts and gaps (including unconfirmed_wakes) first, then end your turn for automatic wakeup if only waiting remains. On that automatic-wakeup path, do not set host timers, alarms or scheduled checks as a fallback; never sleep, busy-wait or poll. Explicit user-requested scheduled tasks still apply.',
   'Otherwise it runs the ordinary CLI wait (default mode any, timeout 120s default, min 1s, max 170s): watched members are member_ids when supplied; otherwise running members, or all members when none are running. A watched member is ready when its status is not running (ready means status != running). With no watched members (including an empty board), both modes return reason ready immediately. Mode any returns immediately with reason ready when any watched member is ready (or none are watched), else reason message when a matching message is already waiting; otherwise it blocks until a matching message or any watched member becomes ready. Mode all ignores messages and partial completion while any watched member is still running: it returns reason ready immediately only when none are watched or every watched member is no longer running; otherwise it blocks until that condition is met. Either mode returns reason timeout when the timeout expires; cancellation rejects the wait with an error.',
   'Only when the Sidecar is enabled and the Lead is bound but its consumer was not healthy when this wait began does the result also include sidecar_wake_degraded with the pending unconfirmed_wakes gap; this records the state at wait entry. The returned sidecar_health, when present, may be refreshed before the result returns; if that refresh fails, it retains the wait-entry snapshot. A ready sidecar_health does not by itself prove the Lead is still bound or that wake_failures/notices_dropped alerts are absent, so do not treat sidecar_wake_degraded alone as proof the consumer is still unhealthy. Re-apply the normal automatic-wakeup conditions: healthy team-wake consumer, bound Lead for this board, alerts and gaps (including unconfirmed_wakes) handled, and only waiting remains. Use team_external_wait only if the wake is still degraded after that check and you still need to wait. Degraded mode uses this same team_external_wait tool and ordinary CLI wait semantics: it may return immediately or block, so do not assume it blocks or busy-poll; handle alerts and gaps (including unconfirmed_wakes); restart the Sidecar if needed to restore automatic wakeup.',
+  'When team-wake is enabled but a persistent board has no bound Lead, ordinary wait results include wake_inactive_reason: lead_not_bound and a hint to bind the Lead with team_native_bind. Temporary scratch boards do not support automatic Lead wakeup and always use ordinary wait semantics.',
 ].join(' ');
 
 export const externalTools = [
@@ -170,17 +171,23 @@ const SIDECAR_WAKE_WAIT_HINT = 'Sidecar wake is active: the server reports a hea
 const SIDECAR_WAKE_DEGRADED_HINT = 'Sidecar wake was degraded when this wait began: its consumer was not healthy then, so no automatic wakeup may arrive while it remains unhealthy. The sidecar_health snapshot, when present, may be refreshed before this result returns; if that refresh fails, the wait-entry snapshot is retained. A ready sidecar_health does not by itself prove the Lead is still bound or that wake_failures/notices_dropped alerts are absent, so do not treat sidecar_wake_degraded alone as proof the consumer is still unhealthy. Re-apply the normal automatic-wakeup conditions: healthy team-wake consumer, bound Lead for this board, alerts and gaps (including unconfirmed_wakes) handled, and only waiting remains. Use team_external_wait only if the wake is still degraded after that check and you still need to wait. This result follows ordinary CLI wait semantics and it is not guaranteed to block: both modes may return immediately. With no watched members both return ready. Otherwise any returns when a matching message is available or any watched member is ready; all ignores messages and partial completion and returns ready when every watched member is no longer running. Both wait only until their condition is met or the timeout expires; cancellation rejects the wait. Handle alerts/gaps (including unconfirmed_wakes) yourself, do not busy-poll, and restart the Sidecar if needed to restore automatic wakeup.';
 const SIDECAR_WAKE_SPAWN_DEGRADED_HINT = 'Sidecar wake is enabled but its consumer is not healthy, so no automatic wakeup may arrive. Do not end your turn for automatic wakeup; use team_external_wait instead. It follows ordinary CLI wait semantics and it is not guaranteed to block: both modes may return immediately. With no watched members both return ready. Otherwise any returns when a matching message is available or any watched member is ready; all ignores messages and partial completion and returns ready when every watched member is no longer running. Both wait only until their condition is met or the timeout expires; cancellation rejects the wait. Handle alerts/gaps (including unconfirmed_wakes) yourself, do not busy-poll, and restart the Sidecar if needed to restore automatic wakeup.';
 
+const SIDECAR_WAKE_UNBOUND = {
+  sidecar_wake_active: false,
+  wake_inactive_reason: 'lead_not_bound',
+  hint: 'team-wake is enabled, but this board has no bound Lead conversation. Call team_native_bind on this board with role "lead" and the real Antigravity conversation UUID to enable automatic wakeup.',
+} as const;
+
 export function registerMemberTools(context: ToolContext) {
   const { resolveWorkspace, boardFor, externalRuntime, assertActive, maxTasks } = context;
   const ephemeralBoards = new Map<string, { board: TaskBoard; scratchRoot: string }>();
 
-  async function externalBoard(args: { workspace_root?: string; board_id?: string }, signal: AbortSignal): Promise<TaskBoard> {
+  async function externalBoard(args: { workspace_root?: string; board_id?: string }, signal: AbortSignal) {
     if (args.board_id !== undefined) {
       const ephemeral = ephemeralBoards.get(args.board_id.trim().toLowerCase());
-      if (ephemeral !== undefined) return ephemeral.board;
+      if (ephemeral !== undefined) return { board: ephemeral.board, ephemeral: true };
     }
     try {
-      return await boardFor(args, signal);
+      return { board: await boardFor(args, signal), ephemeral: false };
     } catch (error) {
       // Never include a raw board or path argument in external management errors.
       if (error instanceof TeamError) throw new TeamError(error.code, error.message);
@@ -206,11 +213,11 @@ export function registerMemberTools(context: ToolContext) {
   }
 
   async function externalContext(args: { workspace_root?: string; board_id?: string }, signal: AbortSignal) {
-    const board = await externalBoard(args, signal);
+    const boardScope = await externalBoard(args, signal);
     assertActive(signal);
     const runtime = await externalRuntime();
     assertActive(signal);
-    return { board, runtime };
+    return { ...boardScope, runtime };
   }
 
   async function dispatchMemberTool(name: string, rawArgs: unknown, signal: AbortSignal): Promise<unknown> {
@@ -237,7 +244,7 @@ export function registerMemberTools(context: ToolContext) {
             );
           }
           const realWorkspace = await resolveWorkspace(args.workspace_root, signal);
-          const approvalBoard = await externalBoard({ workspace_root: realWorkspace, board_id: args.board_id }, signal);
+          const { board: approvalBoard } = await externalBoard({ workspace_root: realWorkspace, board_id: args.board_id }, signal);
           await approvalBoard.assertExecutionApproved();
           assertActive(signal);
           const scratchRoot = mkdtempSync(join(tmpdir(), 'agent-team-ephemeral-'));
@@ -259,7 +266,7 @@ export function registerMemberTools(context: ToolContext) {
             throw error;
           }
         }
-        const board = await externalBoard(args, signal);
+        const { board, ephemeral } = await externalBoard(args, signal);
         await board.assertExecutionApproved();
         assertActive(signal);
         const runtime = await externalRuntime();
@@ -272,6 +279,7 @@ export function registerMemberTools(context: ToolContext) {
           ...(args.context_mode === undefined ? {} : { contextMode: args.context_mode }),
           ...(args.fork_from_member_id === undefined ? {} : { forkFromMemberId: args.fork_from_member_id }),
         }, signal);
+        if (ephemeral) return spawned;
         await unarchiveBoardIfArchived(board);
         await rememberBoard(board);
         const spawnWake = await boardWakeState(board);
@@ -281,7 +289,7 @@ export function registerMemberTools(context: ToolContext) {
         if (spawnWake.degraded) {
           return { ...spawned, sidecar_wake_active: false, sidecar_wake_degraded: true, hint: SIDECAR_WAKE_SPAWN_DEGRADED_HINT };
         }
-        return spawned;
+        return spawnWake.enabled && !spawnWake.bound ? { ...spawned, ...SIDECAR_WAKE_UNBOUND } : spawned;
       }
       case 'team_external_message': {
         const args = validateExternal(externalMessageArgs, rawArgs);
@@ -294,7 +302,7 @@ export function registerMemberTools(context: ToolContext) {
         if (args.continue_turns === undefined && (args.continue_tokens !== undefined || args.continue_cost_usd !== undefined)) {
           throw new TeamError('TEAM_INVALID_ARGUMENT', 'continue_tokens and continue_cost_usd require continue_turns.');
         }
-        const { board, runtime } = await externalContext(args, signal);
+        const { board, ephemeral, runtime } = await externalContext(args, signal);
         const delivered = args.continue_turns !== undefined
           ? await runtime.continueMember(board, args.member_id, {
             extraTurns: args.continue_turns,
@@ -309,6 +317,7 @@ export function registerMemberTools(context: ToolContext) {
             reasoningEffort: args.reasoning_effort,
             deliveryMode: args.delivery,
           });
+        if (ephemeral) return delivered;
         const messageWake = await boardWakeState(board);
         if (messageWake.active) {
           return { ...delivered, sidecar_wake_active: true, hint: SIDECAR_WAKE_SPAWN_HINT };
@@ -316,13 +325,13 @@ export function registerMemberTools(context: ToolContext) {
         if (messageWake.degraded) {
           return { ...delivered, sidecar_wake_active: false, sidecar_wake_degraded: true, hint: SIDECAR_WAKE_SPAWN_DEGRADED_HINT };
         }
-        return delivered;
+        return messageWake.enabled && !messageWake.bound ? { ...delivered, ...SIDECAR_WAKE_UNBOUND } : delivered;
       }
       case 'team_external_wait': {
         const args = validateExternal(externalWaitArgs, rawArgs);
-        const { board, runtime } = await externalContext(args, signal);
-        const wake = await boardWakeState(board);
-        if (wake.active && wake.health !== null) {
+        const { board, ephemeral, runtime } = await externalContext(args, signal);
+        const wake = ephemeral ? null : await boardWakeState(board);
+        if (wake?.active && wake.health !== null) {
           const alerts = runtime.wakeAlerts(board);
           // A live heartbeat proves the consumer is reading the queue, not that
           // every wake reached it. A previous write failure or a dropped Lead
@@ -350,6 +359,8 @@ export function registerMemberTools(context: ToolContext) {
           { memberIds: args.member_ids, mode: args.mode, timeoutSeconds: args.timeout_seconds },
           signal,
         );
+        if (wake === null) return waited;
+        if (wake.enabled && !wake.bound) return { ...waited, ...SIDECAR_WAKE_UNBOUND };
         if (!wake.degraded || wake.health === null) return waited;
         // The consumer is configured and bound but not healthy: report the
         // notifications it never acknowledged instead of pretending the wake

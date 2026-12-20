@@ -1,3 +1,5 @@
+import { getLocale, onLocaleChange, t } from "./i18n/index.js";
+import { bindSettingsCopy, refreshSettingsCopy, settingsDescriptorText, type SettingsCopy } from "./model-settings.js";
 import { connectionDiagnosticFeedback } from "./connection-diagnostic.js";
 import { glideChoice } from "./interaction-motion.js";
 import { animateSection } from "./shared-transition.js";
@@ -33,6 +35,7 @@ interface WebDraft {
 }
 
 interface Provider {
+  displayName_i18n?: unknown;
   draft: Omit<WebDraft, "apiKey" | "clearKey">;
   preset: boolean;
   configOrigin: ConfigOrigin | undefined;
@@ -48,7 +51,7 @@ interface Routes { search: string; fetch: string; fallback: boolean; allowProxyF
 interface Configuration { search: Provider[]; fetch: Provider[]; routes: Routes }
 
 const KINDS = ["search", "fetch"] as const;
-const LABELS = { search: "搜索", fetch: "网页抓取" } as const;
+const LABELS = { search: "webSettings.search", fetch: "webSettings.fetch" } as const;
 const LIMIT = { id: 64, name: 120, endpoint: 4096, authName: 64, key: 4096, env: 128, template: 4096, path: 180 };
 const ID = /^[a-z0-9][a-z0-9._-]*$/u;
 const RESERVED_ID = new Set(["auto", "http", "__proto__", "prototype", "constructor"]);
@@ -56,7 +59,7 @@ const BAD_PATH = new Set(["__proto__", "prototype", "constructor"]);
 const SECRET_PARAM = /^(?:api[-_.]?key|access[-_.]?token|client[-_.]?secret|token|authorization|auth|password|secret|signature|key)$/iu;
 const ENV = /^[a-zA-Z_][a-zA-Z0-9_]*$/u;
 const DEEPSEEK_ENDPOINTS = { search: "https://api.deepseek.com/v1/tools/search", fetch: "https://api.deepseek.com/v1/tools/fetch" };
-const CONFIRM_BINDING = "需要在受保护的全局 Web 设置文件中确认；不能通过当前界面授权。";
+const confirmBinding = () => t("webSettings.confirmBinding");
 const PATHS = ["resultsPath", "titleField", "urlField", "snippetField", "publishedField", "contentPath"] as const;
 
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -91,7 +94,7 @@ function readRows(raw: unknown[], kind: Kind): Provider[] {
     const envVar = text(credential?.envVar, LIMIT.env);
     const origin = row.configOrigin;
     const configOrigin = origin === "builtin" || origin === "global" || origin === "workspace" ? origin : undefined;
-    rows.push({ draft, preset: row.preset === true, configOrigin, configured: credential?.configured === true,
+    rows.push({ draft, displayName_i18n: row.displayName_i18n, preset: row.preset === true, configOrigin, configured: credential?.configured === true,
       literalSaved: credential?.literalSaved === true, envDetected: credential?.envDetected === true, envVar: ENV.test(envVar) ? envVar : "",
       authorizationRequired: credential?.authorizationRequired === true, protectedBinding: credential?.protectedBinding === true });
   }
@@ -114,26 +117,26 @@ function readConfig(raw: Record<string, unknown>): Configuration {
     } };
 }
 
-function node<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, content?: string): HTMLElementTagNameMap[K] {
+function node<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, content?: SettingsCopy): HTMLElementTagNameMap[K] {
   const el = document.createElement(tag);
   el.className = className;
-  if (content !== undefined) el.textContent = content;
+  if (content !== undefined) bindSettingsCopy(el, "textContent", content);
   return el;
 }
 
-function button(label: string, extra = ""): HTMLButtonElement {
+function button(label: SettingsCopy, extra = ""): HTMLButtonElement {
   const el = node("button", `web-settings-button ${extra}`.trim(), label);
   el.type = "button";
   return el;
 }
 
-function field(label: string, control: HTMLElement, wide = false): HTMLLabelElement {
+function field(label: SettingsCopy, control: HTMLElement, wide = false): HTMLLabelElement {
   const wrapper = node("label", wide ? "web-settings-field web-settings-wide" : "web-settings-field");
   wrapper.append(node("span", "web-settings-label", label), control);
   return wrapper;
 }
 
-function checkbox(label: string, value: boolean): { row: HTMLLabelElement; input: HTMLInputElement } {
+function checkbox(label: SettingsCopy, value: boolean): { row: HTMLLabelElement; input: HTMLInputElement } {
   const row = node("label", "web-settings-check");
   const input = document.createElement("input");
   input.type = "checkbox";
@@ -142,7 +145,7 @@ function checkbox(label: string, value: boolean): { row: HTMLLabelElement; input
   return { row, input };
 }
 
-function select(options: ReadonlyArray<readonly [string, string]>, value: string): HTMLSelectElement {
+function select(options: ReadonlyArray<readonly [string, SettingsCopy]>, value: string): HTMLSelectElement {
   const control = node("select", "web-settings-control");
   for (const [id, label] of options) {
     const option = node("option", "", label);
@@ -190,14 +193,18 @@ function routedProvider(data: Configuration, kind: Kind, id: string): Provider |
     ?? data[kind].find((provider) => provider.draft.enabled && provider.authorizationRequired) ?? data[kind].find(ready);
 }
 
+function providerName(provider: Provider): string {
+  return settingsDescriptorText(provider.displayName_i18n, provider.draft.displayName);
+}
+
 function credentialLabel(provider: Provider): string {
   const { draft } = provider;
-  if (provider.authorizationRequired) return CONFIRM_BINDING;
-  if (provider.protectedBinding) return "此凭据绑定受全局 Web 设置文件保护；仅可在文件中更改或撤销。";
-  if (direct(draft) || draft.authType === "none") return "免鉴权";
-  if (draft.reuseDeepSeekKey) return provider.configured ? "优先复用 DeepSeek 模型 Key" : "未找到可用 Key，请检查 DeepSeek 模型配置";
-  if (provider.envDetected && provider.envVar) return `已检测到 ${provider.envVar}`;
-  return provider.configured ? "已配置 Key" : "缺少 Key";
+  if (provider.authorizationRequired) return confirmBinding();
+  if (provider.protectedBinding) return t("webSettings.credentialLabel.copy");
+  if (direct(draft) || draft.authType === "none") return t("webSettings.credentialLabel.copy2");
+  if (draft.reuseDeepSeekKey) return provider.configured ? t("webSettings.credentialLabel.copy3") : t("webSettings.credentialLabel.copy4");
+  if (provider.envDetected && provider.envVar) return t("webSettings.credentialLabel.copy5", { envVar: provider.envVar });
+  return provider.configured ? t("webSettings.credentialLabel.copy6") : t("webSettings.credentialLabel.copy7");
 }
 
 function providerKey(draft: Pick<WebDraft, "kind" | "id">): string { return `${draft.kind}:${draft.id}`; }
@@ -217,7 +224,7 @@ export function createWebSettingsPanel(root: HTMLElement, call: ToolCall, onStat
 } {
   const panel = node("section", "web-settings");
   panel.hidden = true;
-  panel.setAttribute("aria-label", "联网配置");
+  bindSettingsCopy(panel, "aria-label", () => t("webSettings.createWebSettingsPanel.setAttribute"));
   const body = node("div", "web-settings-body");
   const notice = node("p", "web-settings-notice");
   const live = node("p", "web-settings-sr-only");
@@ -246,16 +253,16 @@ export function createWebSettingsPanel(root: HTMLElement, call: ToolCall, onStat
 
   function current(started: number): boolean { return active && !disposed && generation === started; }
 
-  function announce(message: string, tone: Tone = "info", show = true): void {
-    live.textContent = message;
-    notice.textContent = show ? message : "";
+  function announce(message: SettingsCopy, tone: Tone = "info", show = true): void {
+    bindSettingsCopy(live, "textContent", message);
+    bindSettingsCopy(notice, "textContent", show ? message : "");
     notice.dataset.tone = tone;
   }
 
   function inlineStatus(): HTMLParagraphElement { return node("p", "web-settings-feedback"); }
 
-  function feedback(local: HTMLParagraphElement, message: string, tone: Tone): void {
-    local.textContent = message;
+  function feedback(local: HTMLParagraphElement, message: SettingsCopy, tone: Tone): void {
+    bindSettingsCopy(local, "textContent", message);
     local.dataset.tone = tone;
     announce(message, tone, false);
   }
@@ -278,7 +285,7 @@ export function createWebSettingsPanel(root: HTMLElement, call: ToolCall, onStat
     if (!pending) return;
     probe = undefined;
     pending.trigger.removeAttribute("aria-disabled");
-    if (pending.status.dataset.tone === "info") pending.status.textContent = "";
+    if (pending.status.dataset.tone === "info") bindSettingsCopy(pending.status, "textContent", "");
     pending.controller.abort();
   }
 
@@ -289,16 +296,17 @@ export function createWebSettingsPanel(root: HTMLElement, call: ToolCall, onStat
     dialog?.remove();
   }
 
-  function confirmAction(title: string, message: string, label: string, back: HTMLElement, accept: () => void, stayLabel = "取消"): void {
+  function confirmAction(title: SettingsCopy, message: SettingsCopy, label: SettingsCopy, back: HTMLElement, accept: () => void, stayLabel: SettingsCopy = () => t("common.cancel")): void {
     if (!active || disposed || writing || confirmation) return;
     const dialog = node("dialog", "web-settings-confirm");
-    dialog.setAttribute("aria-label", title);
+    bindSettingsCopy(dialog, "aria-label", title);
     dialog.setAttribute("aria-describedby", "web-settings-confirm-message");
     const description = node("p", "web-settings-note", message);
     description.id = "web-settings-confirm-message";
     const actions = node("div", "web-settings-actions");
     const stay = button(stayLabel);
     const proceed = button(label, "web-settings-danger");
+    proceed.dataset.action = "confirm";
     dialog.append(node("h4", "web-settings-title", title), description, actions);
     actions.append(stay, proceed);
     panel.append(dialog);
@@ -318,8 +326,8 @@ export function createWebSettingsPanel(root: HTMLElement, call: ToolCall, onStat
   }
 
   function guardEditor(back: HTMLElement, accept: () => void): void {
-    if (editor?.isDirty()) confirmAction("放弃供应商草稿？", "只会丢弃当前供应商的未保存更改，不会更改路由草稿。",
-      "放弃未保存更改", back, accept, "留在此处");
+    if (editor?.isDirty()) confirmAction(() => t("webSettings.guardEditor.discardDraft"), () => t("webSettings.guardEditor.discardDraft2"),
+      () => t("chrome.discard.confirm"), back, accept, () => t("chrome.discard.stay"));
     else accept();
   }
 
@@ -372,14 +380,14 @@ export function createWebSettingsPanel(root: HTMLElement, call: ToolCall, onStat
     const controller = new AbortController();
     reading = controller;
     body.replaceChildren();
-    announce("正在读取联网配置…");
+    announce(() => t("webSettings.load.announce"));
     let data: Configuration;
     try { data = readConfig(await call("team_ui_web_config_get", { scope }, controller.signal)); }
     catch {
       if (!current(started) || reading !== controller) return;
       reading = undefined;
-      announce("无法读取联网配置。请重试。", "error");
-      const retry = button("重试");
+      announce(() => t("webSettings.load.announce2"), "error");
+      const retry = button(() => t("common.retry"));
       retry.addEventListener("click", () => { if (retry.isConnected) void load(); });
       body.append(retry);
       return;
@@ -435,10 +443,11 @@ export function createWebSettingsPanel(root: HTMLElement, call: ToolCall, onStat
   function renderRoutes(data: Configuration, draft: Routes): HTMLElement {
     const section = node("section", "web-settings-section web-settings-routes");
     const fields = node("div", "web-settings-grid");
-    const fallback = checkbox("抓取失败时回退内置 HTTP", draft.fallback);
-    const allowProxyFakeIp = checkbox("允许联网工具（web_fetch）通过本机代理 / Fake-IP 访问", draft.allowProxyFakeIpWebFetch);
+    const fallback = checkbox(() => t("webSettings.renderRoutes.fallback"), draft.fallback);
+    const allowProxyFakeIp = checkbox(() => t("webSettings.renderRoutes.allowProxyFakeIp"), draft.allowProxyFakeIpWebFetch);
     const footer = node("div", "web-settings-actions web-settings-route-actions");
-    const save = button("保存路由", "web-settings-primary");
+    const save = button(() => t("webSettings.renderRoutes.save"), "web-settings-primary");
+    save.dataset.action = "save-routes";
     const status = inlineStatus();
     const availability = node("p", "web-settings-note");
     routeStatus = status;
@@ -446,29 +455,34 @@ export function createWebSettingsPanel(root: HTMLElement, call: ToolCall, onStat
       const dirty = Object.keys(routeChanges()).length > 0;
       save.disabled = !dirty;
       status.dataset.tone = "info";
-      status.textContent = dirty ? "路由有未保存的更改" : "";
-      availability.textContent = KINDS.flatMap((kind) => {
+      bindSettingsCopy(status, "textContent", () => dirty ? t("webSettings.sync.statusTextContent") : "");
+      bindSettingsCopy(availability, "textContent", () => KINDS.flatMap((kind) => {
         const selected = routedProvider(data, kind, draft[kind]);
-        if (selected?.authorizationRequired) return [`${LABELS[kind]}路由未获授权，不会发送请求或回退。${CONFIRM_BINDING}`];
+        if (selected?.authorizationRequired) return [t("webSettings.sync.availabilityTextContent", { kindLabel: t(LABELS[kind]), bindingNotice: confirmBinding() })];
         if (selected && ready(selected)) return [];
         return [kind === "fetch" && draft.fallback
-          ? "所选抓取路由未就绪，将使用内置 HTTP。" : `${LABELS[kind]}路由未就绪，请启用可用供应商。`];
-      }).join(" ");
+          ? t("webSettings.sync.availabilityTextContent2") : t("webSettings.sync.availabilityTextContent3", { kindLabel: t(LABELS[kind]) })];
+      }).join(" "));
     };
     for (const kind of KINDS) {
-      const options: [string, string][] = [["auto", "自动选择"]];
+      const options: [string, SettingsCopy][] = [["auto", () => t("webSettings.renderRoutes.options")]];
       for (const provider of data[kind]) {
         const p = provider.draft;
         if (p.id === "auto") continue;
-        const label = ready(provider) ? p.displayName
-          : `${p.displayName}（${provider.authorizationRequired ? "需要全局确认" : p.enabled ? "缺少凭据" : "未启用"}）`;
+        const label = () => {
+          const name = providerName(provider);
+          if (ready(provider)) return name;
+          const status = t(provider.authorizationRequired ? "webSettings.renderRoutes.label"
+            : p.enabled ? "webSettings.renderRoutes.label2" : "webSettings.renderRoutes.label3");
+          return getLocale() === "zh-CN" ? `${name}（${status}）` : `${name} (${status})`;
+        };
         options.push([p.id, label]);
       }
-      if (!options.some(([id]) => id === draft[kind])) options.push([draft[kind], `${draft[kind]}（不可用）`]);
+      if (!options.some(([id]) => id === draft[kind])) options.push([draft[kind], () => t("webSettings.renderRoutes.push", { draft: draft[kind] })]);
       const control = select(options, draft[kind]);
       control.dataset.route = kind;
       control.addEventListener("change", () => { draft[kind] = control.value; sync(); });
-      fields.append(field(kind === "search" ? "默认搜索" : "默认抓取", control));
+      fields.append(field(() => kind === "search" ? t("webSettings.renderRoutes.field") : t("webSettings.renderRoutes.field2"), control));
     }
     fallback.input.dataset.route = "fallback";
     fallback.input.addEventListener("change", () => { draft.fallback = fallback.input.checked; sync(); });
@@ -478,15 +492,15 @@ export function createWebSettingsPanel(root: HTMLElement, call: ToolCall, onStat
       if (writing || !save.isConnected) return;
       const routes = routeChanges();
       if (Object.keys(routes).length === 0) return;
-      feedback(status, "正在保存默认路由…", "info");
+      feedback(status, () => t("webSettings.renderRoutes.feedback"), "info");
       void write((scope) => call("team_ui_web_config_save", { scope, change: { routes } }), (restoreFocus) => {
         if (!routeStatus) return;
-        feedback(routeStatus, "默认路由已保存。", "ok");
+        feedback(routeStatus, () => t("webSettings.renderRoutes.feedback2"), "ok");
         if (restoreFocus) routeStatus.closest("section")?.querySelector("select")?.focus({ preventScroll: true });
-      }, () => feedback(status, "无法保存默认路由，请检查选择后重试。", "error"), { keepEditor: true });
+      }, () => feedback(status, () => t("webSettings.renderRoutes.feedback3"), "error"), { keepEditor: true });
     });
     footer.append(status, save);
-    section.append(node("h3", "web-settings-title", "默认路由"), fields, fallback.row, allowProxyFakeIp.row, availability, footer);
+    section.append(node("h3", "web-settings-title", () => t("webSettings.renderRoutes.webSettingsTitle")), fields, fallback.row, allowProxyFakeIp.row, availability, footer);
     sync();
     return section;
   }
@@ -498,21 +512,21 @@ export function createWebSettingsPanel(root: HTMLElement, call: ToolCall, onStat
     const started = generation;
     const pending = { controller: new AbortController(), trigger, status };
     probe = pending;
-    const title = isDraft ? "草稿测试" : "连接测试";
+    const title = () => isDraft ? t("webSettings.test.title") : t("webSettings.test.title2");
     trigger.setAttribute("aria-disabled", "true");
-    feedback(status, `${title}进行中…`, "info");
+    feedback(status, () => t("webSettings.test.feedback", { title: title() }), "info");
     try {
       const result = await call("team_ui_web_config_test", { scope, draft }, pending.controller.signal);
       const { count } = result;
       if (result.ok !== true || typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) throw new Error("invalid_test");
       if (current(started) && probe === pending && status.isConnected) {
-        feedback(status, `${title}通过：${draft.kind === "search" ? `${count} 条结果` : `${count} 个页面`}。`, "ok");
+        feedback(status, () => t("webSettings.test.feedback2", { title: title(), resultSummary: draft.kind === "search" ? t("webSettings.test.feedback3", { count }) : t("webSettings.test.feedback4", { count }) }), "ok");
       }
     } catch (error) {
       if (current(started) && probe === pending && status.isConnected) {
-        feedback(status, direct(draft) ? "连接测试失败，请检查网络后重试。"
-          : (connectionDiagnosticFeedback(error) ?? (authorizationHint ? `${title}失败。${CONFIRM_BINDING}`
-            : `${title}失败，请检查 API 地址、鉴权和响应路径后重试。`)), "error");
+        feedback(status, () => direct(draft) ? t("webSettings.test.feedback5")
+          : (connectionDiagnosticFeedback(error) ?? (authorizationHint ? t("webSettings.test.feedback6", { title: title(), bindingNotice: confirmBinding() })
+            : t("webSettings.test.feedback7", { title: title() }))), "error");
       }
     } finally {
       if (current(started) && probe === pending) {
@@ -531,27 +545,27 @@ export function createWebSettingsPanel(root: HTMLElement, call: ToolCall, onStat
 
   function deleteProvider(provider: Provider, trigger: HTMLButtonElement, status: HTMLParagraphElement): void {
     if (writing || !trigger.isConnected || !config || provider.configOrigin !== scope) return;
-    const { kind, id, displayName } = provider.draft;
+    const { kind, id } = provider.draft;
     const identity = providerKey(provider.draft);
     const removingEditor = editor?.identity() === identity;
     const losingEditor = removingEditor && Boolean(editor?.isDirty());
     const losingRoute = routeChanges()[kind] === id;
     const affectsSavedRoute = config.routes[kind] === id;
-    const detail = [
-      `仅删除当前${scope === "workspace" ? "工作区" : "全局"}的「${displayName}」配置。`,
-      provider.preset ? "内置预设本身不会删除。" : "",
-      scope === "workspace" ? "全局配置不会删除。" : "",
-      affectsSavedRoute ? "若当前范围的默认路由指向此项，也将恢复默认或继承值。" : "",
-      losingRoute ? "指向该供应商的未保存路由选择将丢弃。" : "",
-      losingEditor ? "此供应商的未保存更改将在删除成功后丢弃。" : "",
+    const detail = () => [
+      t(scope === "workspace" ? "webSettings.deleteProvider.detail" : "webSettings.deleteProvider.detail2", { displayName: providerName(provider) }),
+      provider.preset ? t("webSettings.deleteProvider.detail3") : "",
+      scope === "workspace" ? t("webSettings.deleteProvider.detail4") : "",
+      affectsSavedRoute ? t("webSettings.deleteProvider.detail5") : "",
+      losingRoute ? t("webSettings.deleteProvider.detail6") : "",
+      losingEditor ? t("webSettings.deleteProvider.detail7") : "",
     ].filter(Boolean).join(" ");
-    confirmAction("删除供应商配置？", detail, "删除配置", trigger, () => {
-      feedback(status, "正在删除供应商配置…", "info");
+    confirmAction(() => t("webSettings.deleteProvider.deleteProvider"), detail, () => t("webSettings.deleteProvider.deleteProvider2"), trigger, () => {
+      feedback(status, () => t("webSettings.deleteProvider.feedback"), "info");
       void write((scope) => call("team_ui_web_config_delete", { scope, kind, id }), (restoreFocus) => {
         const local = rowStatuses.get(identity) ?? listStatuses.get(kind);
-        if (local) feedback(local, anchors.has(identity) ? "此项仍可见：继承配置和内置预设不会被删除。" : "供应商配置已删除。", "ok");
+        if (local) feedback(local, () => anchors.has(identity) ? t("webSettings.deleteProvider.feedback2") : t("webSettings.deleteProvider.feedback3"), "ok");
         if (restoreFocus) (anchors.get(identity) ?? anchors.get(addAnchor))?.trigger.focus({ preventScroll: true });
-      }, () => feedback(status, "无法删除当前范围的配置，请重试。", "error"), { keepRoutes: true, keepEditor: !removingEditor, removed: { kind, id } });
+      }, () => feedback(status, () => t("webSettings.deleteProvider.feedback4"), "error"), { keepRoutes: true, keepEditor: !removingEditor, removed: { kind, id } });
     });
   }
 
@@ -569,34 +583,36 @@ export function createWebSettingsPanel(root: HTMLElement, call: ToolCall, onStat
       const line = node("div", "web-settings-row");
       const info = node("div", "web-settings-info");
       const title = node("div", "web-settings-row-head");
-      title.append(node("strong", "web-settings-name", draft.displayName), node("span", "web-settings-badge", kind === "search" ? "搜索" : "抓取"));
+      title.append(node("strong", "web-settings-name", () => providerName(provider)), node("span", "web-settings-badge", () => kind === "search" ? t("webSettings.search") : t("webSettings.providerList.webSettingsBadge")));
       const origin = provider.configOrigin;
-      if (origin) title.append(node("span", "web-settings-badge web-settings-origin", origin === "builtin" ? "内置"
-        : origin === "workspace" ? "当前项目" : scope === "workspace" ? "继承全局" : "全局"));
-      if (provider === defaultProvider) title.append(node("span", "web-settings-badge web-settings-default", "默认"));
-      const state = node("span", "web-settings-state", provider.authorizationRequired ? "待全局确认"
-        : direct(draft) || draft.enabled ? ready(provider) ? "可用" : "缺少 Key" : "未启用");
+      if (origin) title.append(node("span", "web-settings-badge web-settings-origin", () => origin === "builtin" ? t("webSettings.providerList.webSettingsBadgeWebSettingsOrigin")
+        : origin === "workspace" ? t("settings.scope.currentProject") : scope === "workspace" ? t("webSettings.providerList.webSettingsBadgeWebSettingsOrigin2") : t("settings.scope.global")));
+      if (provider === defaultProvider) title.append(node("span", "web-settings-badge web-settings-default", () => t("settings.approval.sourceDefault")));
+      const state = node("span", "web-settings-state", () => provider.authorizationRequired ? t("webSettings.providerList.providerState")
+        : direct(draft) || draft.enabled ? ready(provider) ? t("webSettings.providerList.webSettingsState") : t("webSettings.credentialLabel.copy7") : t("webSettings.renderRoutes.label3"));
       state.dataset.ready = String(ready(provider));
       title.append(state);
-      info.append(title, node("p", "web-settings-note", credentialLabel(provider)));
+      info.append(title, node("p", "web-settings-note", () => credentialLabel(provider)));
       const actions = node("div", "web-settings-actions");
       const status = inlineStatus();
       rowStatuses.set(identity, status);
       const slot = node("div", "web-settings-editor-slot");
       if (direct(draft)) {
-        const check = button("测试连接", "web-settings-row-action");
+        const check = button(() => t("modelSettings.openEditor.testButton"), "web-settings-row-action");
         check.addEventListener("click", () => { void test(draft, status, check); });
         actions.append(check);
       } else {
-        const edit = button("编辑", "web-settings-row-action");
+        const edit = button(() => t("modelSettings.renderList.edit"), "web-settings-row-action");
+        edit.dataset.action = "edit-provider";
         edit.setAttribute("aria-expanded", "false");
-        edit.setAttribute("aria-label", `编辑 ${draft.displayName}`);
+        bindSettingsCopy(edit, "aria-label", () => t("webSettings.providerList.setAttribute", { displayName: providerName(provider) }));
         anchors.set(identity, { trigger: edit, slot });
         edit.addEventListener("click", () => toggleEditor(identity, edit, provider));
         actions.append(edit);
         if (origin === scope && !provider.protectedBinding) {
-          const remove = button("删除", "web-settings-danger web-settings-row-action");
-          remove.setAttribute("aria-label", `删除 ${draft.displayName}`);
+          const remove = button(() => t("diff.createDiffView.minusStat"), "web-settings-danger web-settings-row-action");
+          remove.dataset.action = "delete-provider";
+          bindSettingsCopy(remove, "aria-label", () => t("modelSettings.renderList.setAttribute", { displayName: providerName(provider) }));
           remove.addEventListener("click", () => deleteProvider(provider, remove, status));
           actions.append(remove);
         }
@@ -607,8 +623,8 @@ export function createWebSettingsPanel(root: HTMLElement, call: ToolCall, onStat
     }
     const listStatus = inlineStatus();
     listStatuses.set(kind, listStatus);
-    section.append(node("h3", "web-settings-title", LABELS[kind]));
-    if (!list.childElementCount) section.append(node("p", "web-settings-note", `尚未配置${LABELS[kind]}供应商。可从下方添加。`));
+    section.append(node("h3", "web-settings-title", () => t(LABELS[kind])));
+    if (!list.childElementCount) section.append(node("p", "web-settings-note", () => t("webSettings.providerList.webSettingsNote", { kindLabel: t(LABELS[kind]) })));
     section.append(list, listStatus);
     return section;
   }
@@ -623,12 +639,13 @@ export function createWebSettingsPanel(root: HTMLElement, call: ToolCall, onStat
     listStatuses.clear();
     const add = node("section", "web-settings-section web-settings-add");
     const head = node("div", "web-settings-section-head");
-    const trigger = button("+ 添加供应商");
+    const trigger = button(() => t("webSettings.render.trigger"));
+    trigger.dataset.action = "add-provider";
     trigger.setAttribute("aria-expanded", "false");
     const slot = node("div", "web-settings-editor-slot");
     anchors.set(addAnchor, { trigger, slot });
     trigger.addEventListener("click", () => toggleEditor(addAnchor, trigger));
-    head.append(node("h3", "web-settings-title", "添加供应商"), trigger);
+    head.append(node("h3", "web-settings-title", () => t("webSettings.render.webSettingsTitle")), trigger);
     add.append(head, slot);
     body.replaceChildren(renderRoutes(data, nextRoutes), ...KINDS.map((kind) => providerList(data, kind)), add);
     if (editor) mountEditor(editor);
@@ -653,7 +670,7 @@ export function createWebSettingsPanel(root: HTMLElement, call: ToolCall, onStat
     form.id = "web-settings-provider-editor";
     form.noValidate = true;
     form.autocomplete = "off";
-    form.setAttribute("aria-label", existing ? `编辑 ${existing.draft.displayName}` : "添加供应商");
+    bindSettingsCopy(form, "aria-label", () => existing ? t("webSettings.providerList.setAttribute", { displayName: providerName(existing) }) : t("webSettings.render.webSettingsTitle"));
     form.addEventListener("submit", (event) => event.preventDefault());
 
     const visible = node("div", "web-settings-grid web-settings-editor-fields");
@@ -671,9 +688,10 @@ export function createWebSettingsPanel(root: HTMLElement, call: ToolCall, onStat
     if (!existing) {
       const modes = node("div", "web-settings-mode");
       modes.setAttribute("role", "group");
-      modes.setAttribute("aria-label", "添加供应商方式");
-      for (const [value, label] of [["preset", "内置搜索 / 抓取预设"], ["custom", "自定义 API"]] as const) {
+      bindSettingsCopy(modes, "aria-label", () => t("webSettings.openEditor.setAttribute"));
+      for (const [value, label] of [["preset", () => t("webSettings.openEditor.copy")], ["custom", () => t("webSettings.openEditor.copy2")]] as const) {
         const choice = button(label);
+        choice.dataset.mode = value;
         choice.setAttribute("aria-pressed", String(mode === value));
         choice.disabled = value === "preset" && presets.length === 0;
         choice.addEventListener("click", () => { if (mode !== value) switchEditor(value, undefined, choice); });
@@ -682,7 +700,7 @@ export function createWebSettingsPanel(root: HTMLElement, call: ToolCall, onStat
       form.append(modes);
     }
     if (mode === "preset" && provider) {
-      const providerChoice = select(presets.map((p) => [providerKey(p.draft), `${p.draft.displayName} · ${LABELS[p.draft.kind]}`]), providerKey(provider.draft));
+      const providerChoice = select(presets.map((p) => [providerKey(p.draft), () => `${providerName(p)} · ${t(LABELS[p.draft.kind])}`]), providerKey(provider.draft));
       providerChoice.classList.add("web-settings-preset");
       providerChoice.disabled = Boolean(existing);
       providerChoice.addEventListener("change", () => {
@@ -690,33 +708,39 @@ export function createWebSettingsPanel(root: HTMLElement, call: ToolCall, onStat
         providerChoice.value = providerKey(provider.draft);
         if (next && next !== provider) switchEditor("preset", next, providerChoice);
       });
-      visible.append(field("提供商", providerChoice, true));
+      visible.append(field(() => t("modelSettings.openEditor.presetField"), providerChoice, true));
       if (!existing) firstControl = providerChoice;
     }
 
     const id = input(draft?.id, LIMIT.id, "my-provider");
     id.readOnly = Boolean(draft);
+    id.name = "id";
     const name = input(draft?.displayName, LIMIT.name);
-    const kindControl = select(KINDS.map((kind) => [kind, LABELS[kind]]), draft?.kind ?? "search");
+    name.name = "displayName";
+    const kindControl = select(KINDS.map((kind) => [kind, () => t(LABELS[kind])]), draft?.kind ?? "search");
     kindControl.classList.add("web-settings-kind");
     kindControl.disabled = Boolean(draft);
     const selectedKind = (): Kind => kindControl.value === "fetch" ? "fetch" : "search";
     const endpoint = input(draft?.endpoint, LIMIT.endpoint, "https://api.example.com/path");
     endpoint.inputMode = "url";
+    endpoint.name = "endpoint";
     const method = select([["GET", "GET"], ["POST", "POST"]], draft?.method ?? "POST");
-    const auth = select([["none", "无鉴权"], ["bearer", "Authorization: Bearer"], ["header", "自定义请求头"], ["query", "查询参数"]], draft?.authType ?? "none");
-    const authField = field("鉴权方式", auth);
+    method.name = "method";
+    const auth = select([["none", () => t("webSettings.openEditor.auth")], ["bearer", "Authorization: Bearer"], ["header", () => t("webSettings.openEditor.auth2")], ["query", () => t("webSettings.openEditor.auth3")]], draft?.authType ?? "none");
+    const authField = field(() => t("webSettings.openEditor.authField"), auth);
+    auth.name = "authType";
     const authName = input(draft?.authName, LIMIT.authName, "X-API-Key / api_key");
-    const authNameField = field("鉴权头 / 查询参数名", authName);
+    const authNameField = field(() => t("webSettings.openEditor.authNameField"), authName);
     const key = input(undefined, LIMIT.key);
     key.type = "password";
     key.autocomplete = "new-password";
-    const keyField = field("API 密钥", key, true);
+    const keyField = field(() => t("modelSettings.openEditor.passwordField"), key, true);
     const env = input(draft?.apiKeyEnv, LIMIT.env, "MY_API_KEY");
-    const envField = field("Key 环境变量名（可选）", env);
-    const clear = checkbox("清除已保存的 Key", false);
-    const enabled = checkbox("启用此供应商", draft?.enabled ?? true);
-    const reuse = checkbox("复用模型配置中的 DeepSeek Key", draft?.reuseDeepSeekKey === true);
+    const envField = field(() => t("webSettings.openEditor.envField"), env);
+    const clear = checkbox(() => t("webSettings.openEditor.clear"), false);
+    const enabled = checkbox(() => t("webSettings.openEditor.enabled"), draft?.enabled ?? true);
+    enabled.input.name = "enabled";
+    const reuse = checkbox(() => t("webSettings.openEditor.reuse"), draft?.reuseDeepSeekKey === true);
     const credentialHint = node("p", "web-settings-note web-settings-credential");
     credentialHint.id = "web-settings-key-help";
     key.setAttribute("aria-describedby", credentialHint.id);
@@ -725,32 +749,37 @@ export function createWebSettingsPanel(root: HTMLElement, call: ToolCall, onStat
     template.maxLength = LIMIT.template;
     template.rows = 3;
     template.spellcheck = false;
-    const pathSpecs = [["resultsPath", "结果数组", "data.results"], ["titleField", "标题", "title"], ["urlField", "链接", "url"],
-      ["snippetField", "摘要（可选）", "snippet"], ["publishedField", "发布日期（可选）", "publishedAt"], ["contentPath", "正文", "data.content"]] as const;
+    template.name = "requestTemplate";
+    const pathSpecs = [["resultsPath", () => t("webSettings.openEditor.responseField"), "data.results"], ["titleField", () => t("webSettings.openEditor.responseField2"), "title"], ["urlField", () => t("webSettings.openEditor.responseField3"), "url"],
+      ["snippetField", () => t("webSettings.openEditor.responseField4"), "snippet"], ["publishedField", () => t("webSettings.openEditor.responseField5"), "publishedAt"], ["contentPath", () => t("webSettings.openEditor.responseField6"), "data.content"]] as const;
     const responses = pathSpecs.map(([path, label, example]) => {
       const control = input(draft?.[path], LIMIT.path, example);
-      return { path, label, control, wrapper: field(`${label} (${path})`, control) };
+      control.name = path;
+      return { path, label, control, wrapper: field(() => `${label()} (${path})`, control) };
     });
     const details = node("details", "web-settings-advanced");
-    const summary = node("summary", "web-settings-summary", "高级设置");
+    const summary = node("summary", "web-settings-summary", () => t("webSettings.openEditor.webSettingsSummary"));
     const advanced = node("div", "web-settings-grid web-settings-details-fields");
-    const endpointField = field("API 地址 (Endpoint)", endpoint, true);
+    const endpointField = field(() => t("webSettings.openEditor.endpointField"), endpoint, true);
     const templateHint = node("p", "web-settings-note web-settings-wide");
     if (mode === "custom") {
-      visible.append(field("Provider ID", id), field("显示名称", name), field("能力类型", kindControl), endpointField, authField);
+      visible.append(field("Provider ID", id), field(() => t("modelSettings.openEditor.nameField"), name), field(() => t("webSettings.openEditor.field"), kindControl), endpointField, authField);
       firstControl = existing ? name : id;
-    } else advanced.append(field("显示名称", name, true), endpointField);
+    } else advanced.append(field(() => t("modelSettings.openEditor.nameField"), name, true), endpointField);
     visible.append(keyField, credentialHint, reuse.row, enabled.row);
-    advanced.append(field("请求方式", method));
+    advanced.append(field(() => t("webSettings.openEditor.field2"), method));
     if (mode === "preset") advanced.append(authField);
-    advanced.append(authNameField, envField, clear.row, field("请求模板（JSON）", template, true), templateHint,
-      node("p", "web-settings-title web-settings-wide", "响应字段（点路径）"), ...responses.map((response) => response.wrapper));
+    advanced.append(authNameField, envField, clear.row, field(() => t("webSettings.openEditor.field3"), template, true), templateHint,
+      node("p", "web-settings-title web-settings-wide", () => t("webSettings.openEditor.webSettingsTitleWebSettingsWide")), ...responses.map((response) => response.wrapper));
     details.append(summary, advanced);
     const actions = node("div", "web-settings-actions web-settings-editor-actions");
     const right = node("div", "web-settings-actions");
-    const tryButton = button("测试草稿（不保存）");
-    const cancel = button("取消");
-    const save = button("保存", "web-settings-primary");
+    const tryButton = button(() => t("webSettings.openEditor.tryButton"));
+    tryButton.dataset.action = "test-draft";
+    const cancel = button(() => t("common.cancel"));
+    cancel.dataset.action = "cancel";
+    const save = button(() => t("common.save"), "web-settings-primary");
+    save.dataset.action = "save";
     const status = inlineStatus();
     status.id = "web-settings-editor-feedback";
     save.setAttribute("aria-describedby", status.id);
@@ -791,27 +820,29 @@ export function createWebSettingsPanel(root: HTMLElement, call: ToolCall, onStat
       // Toggling clear only suppresses the typed Key in the explicit request.
       if (!showKey) key.value = "";
       const envMatch = sameOrigin && env.value.trim() !== "" && env.value.trim() === provider?.envVar;
-      const envHint = envMatch && provider?.envDetected ? `已检测到 ${provider.envVar}。`
-        : provider?.authorizationRequired || (!envMatch && env.value.trim() && showKey) ? CONFIRM_BINDING
-        : envMatch ? `未检测到 ${provider?.envVar}；可检查已授权的环境变量。` : "";
-      const keyHint = local ? "本地回环接口不发送 Key。" : !usesAuth ? "当前鉴权方式不需要 Key。"
-        : reuse.input.checked ? "仅对官方 DeepSeek 地址优先复用模型 Key。"
-        : clear.input.checked ? "保存后移除当前范围的手填 Key；环境变量不受影响。"
-        : sourceChanged && !sameOrigin ? "接口来源已更改，请重新填写 Key 或指定其他凭据。"
-        : sameOrigin && localLiteral ? "同源留空保留当前范围已保存的手填 Key。"
-        : "可填写 Key，或在高级设置中指定环境变量。";
+      bindSettingsCopy(credentialHint, "textContent", () => {
+      const envHint = envMatch && provider?.envDetected ? t("webSettings.updateAuth.envHint", { envVar: provider.envVar })
+        : provider?.authorizationRequired || (!envMatch && env.value.trim() && showKey) ? confirmBinding()
+        : envMatch ? t("webSettings.updateAuth.envHint2", { envVar: provider?.envVar }) : "";
+      const keyHint = local ? t("webSettings.updateAuth.keyHint") : !usesAuth ? t("webSettings.updateAuth.keyHint2")
+        : reuse.input.checked ? t("webSettings.updateAuth.keyHint3")
+        : clear.input.checked ? t("webSettings.updateAuth.keyHint4")
+        : sourceChanged && !sameOrigin ? t("webSettings.updateAuth.keyHint5")
+        : sameOrigin && localLiteral ? t("webSettings.updateAuth.keyHint6")
+        : t("webSettings.updateAuth.keyHint7");
       const inheritedHint = !inherited ? "" : usesAuth && provider?.literalSaved
-        ? "保存会创建当前项目的覆盖，不会复制全局手填 Key。只有接口与鉴权配置不变时，草稿才可沿用它。"
-        : "保存会创建当前项目的覆盖，不会修改全局配置。";
-      const scopeHint = scope === "global" && usesAuth ? "新增、更改或撤销受保护的全局凭据绑定，须直接编辑受保护的全局 Web 设置文件。" : "";
-      credentialHint.textContent = [keyHint, showKey ? envHint : "", inheritedHint, scopeHint].filter(Boolean).join(" ");
+        ? t("webSettings.updateAuth.inheritedHint")
+        : t("webSettings.updateAuth.inheritedHint2");
+      const scopeHint = scope === "global" && usesAuth ? t("webSettings.updateAuth.scopeHint") : "";
+      return [keyHint, showKey ? envHint : "", inheritedHint, scopeHint].filter(Boolean).join(" ");
+      });
     }
 
     function updatePaths(): void {
       const kind = selectedKind();
       template.placeholder = kind === "search" ? '{"query":"{{query}}","count":"{{count}}"}' : '{"url":"{{url}}"}';
-      const variables = kind === "search" ? "{{query}}、{{count}}" : "{{url}}";
-      templateHint.textContent = `可用占位符：${variables}。GET 模板为查询参数对象；留空使用默认值。请勿在接口或模板中填写 Key。`;
+      const variables = () => kind === "search" ? (getLocale() === "zh-CN" ? "{{query}}、{{count}}" : "{{query}}, {{count}}") : "{{url}}";
+      bindSettingsCopy(templateHint, "textContent", () => t("webSettings.updatePaths.templateHintTextContent", { variables: variables() }));
       for (const { wrapper, path } of responses) wrapper.hidden = mode === "custom" && ((path === "contentPath") !== (kind === "fetch"));
     }
 
@@ -829,7 +860,7 @@ export function createWebSettingsPanel(root: HTMLElement, call: ToolCall, onStat
       else control.setAttribute("aria-describedby", description);
       invalidControl = undefined;
     }
-    function invalid(control: HTMLElement, message: string): undefined {
+    function invalid(control: HTMLElement, message: SettingsCopy): undefined {
       clearInvalidControl();
       const description = control.getAttribute("aria-describedby");
       invalidControl = { control, description };
@@ -846,30 +877,30 @@ export function createWebSettingsPanel(root: HTMLElement, call: ToolCall, onStat
       const kind = selectedKind();
       const providerId = id.value.trim().toLowerCase();
       if (!ID.test(providerId) || RESERVED_ID.has(providerId)) {
-        return invalid(id, "请输入可用的供应商 ID（以英文字母或数字开头，可包含点、连字符或下划线）。");
+        return invalid(id, () => t("webSettings.collect.invalid"));
       }
-      if (!draft && config?.[kind].some((row) => row.draft.id === providerId)) return invalid(id, "供应商 ID 已存在，请直接编辑该供应商。");
-      if (!name.value.trim()) return invalid(name, "请输入显示名称。");
+      if (!draft && config?.[kind].some((row) => row.draft.id === providerId)) return invalid(id, () => t("webSettings.collect.invalid2"));
+      if (!name.value.trim()) return invalid(name, () => t("webSettings.collect.invalid3"));
       const address = httpEndpoint(endpoint.value.trim());
-      if (!address) return invalid(endpoint, "请输入不含登录信息或片段的 HTTPS 地址；本地回环可以使用 HTTP。");
+      if (!address) return invalid(endpoint, () => t("webSettings.collect.invalid4"));
       if ([...address.searchParams].some(([param, value]) => SECRET_PARAM.test(param) && value !== "")) {
-        return invalid(endpoint, "请将鉴权值填入 API 密钥字段，而不是接口地址。");
+        return invalid(endpoint, () => t("webSettings.collect.invalid5"));
       }
-      if (!authNameField.hidden && !authName.value.trim()) return invalid(authName, "请输入鉴权头或查询参数名。");
+      if (!authNameField.hidden && !authName.value.trim()) return invalid(authName, () => t("webSettings.collect.invalid6"));
       const envValue = env.value.trim();
-      if (!envField.hidden && envValue && !ENV.test(envValue)) return invalid(env, "请输入有效的环境变量名。");
+      if (!envField.hidden && envValue && !ENV.test(envValue)) return invalid(env, () => t("webSettings.collect.invalid7"));
       if (!envField.hidden && address.origin !== initialOrigin && envValue && envValue.toLowerCase() === draft?.apiKeyEnv?.toLowerCase()) {
-        return invalid(env, "接口来源已更改，请使用其他凭据或清空环境变量名。");
+        return invalid(env, () => t("webSettings.collect.invalid8"));
       }
       const templateValue = template.value.trim();
       if (templateValue) {
-        if (new TextEncoder().encode(templateValue).byteLength > LIMIT.template) return invalid(template, "请求模板最多 4096 字节。");
+        if (new TextEncoder().encode(templateValue).byteLength > LIMIT.template) return invalid(template, () => t("webSettings.collect.invalid9"));
         try {
           const parsed: unknown = JSON.parse(templateValue);
           const object = record(parsed);
           if (method.value === "GET" ? !object || Object.entries(object).some(([param, value]) => SECRET_PARAM.test(param) || !["string", "number", "boolean"].includes(typeof value))
             : !object && !Array.isArray(parsed)) throw new Error("template_format");
-        } catch { return invalid(template, method.value === "GET" ? "GET 模板须为只含标量查询参数的 JSON 对象。" : "POST 模板须为有效的 JSON 对象或数组。"); }
+        } catch { return invalid(template, () => method.value === "GET" ? t("webSettings.collect.invalid10") : t("webSettings.collect.invalid11")); }
       }
       const result: WebDraft = {
         kind, id: providerId, displayName: name.value.trim(), endpoint: endpoint.value.trim(),
@@ -882,10 +913,10 @@ export function createWebSettingsPanel(root: HTMLElement, call: ToolCall, onStat
       for (const { path, control, label, wrapper } of responses) {
         if (wrapper.hidden) continue;
         const value = control.value.trim();
-        if (!value && !provider?.preset && (path === "resultsPath" || path === "contentPath")) return invalid(control, `请输入${label}的点路径。`);
+        if (!value && !provider?.preset && (path === "resultsPath" || path === "contentPath")) return invalid(control, () => t("webSettings.collect.invalid12", { label: label() }));
         const segments = value.split(".");
         if (value && (segments.length > 8 || segments.some((part) => !/^[a-z0-9_$-]{1,64}$/iu.test(part) || BAD_PATH.has(part)))) {
-          return invalid(control, `请输入有效的${label}点路径（最多 8 段）。`);
+          return invalid(control, () => t("webSettings.collect.invalid13", { label: label() }));
         }
         result[path] = value;
       }
@@ -914,7 +945,7 @@ export function createWebSettingsPanel(root: HTMLElement, call: ToolCall, onStat
       if (event.target instanceof HTMLSelectElement && event.target.classList.contains("web-settings-preset")) return;
       if (probe?.trigger === tryButton) stopProbe();
       clearInvalidControl();
-      status.textContent = "";
+      bindSettingsCopy(status, "textContent", "");
     }
     form.addEventListener("input", onEdit);
     form.addEventListener("change", onEdit);
@@ -922,14 +953,14 @@ export function createWebSettingsPanel(root: HTMLElement, call: ToolCall, onStat
       if (writing || confirmation || editor?.form !== form) return;
       const identity = providerKey(change);
       stopProbe();
-      feedback(status, "正在保存供应商…", "info");
+      feedback(status, () => t("modelSettings.createModelSettingsPanel.save"), "info");
       void write((scope) => call("team_ui_web_config_save", { scope, change: { provider: withKey(change) } }), (restoreFocus) => {
         const destination = rowStatuses.get(identity) ?? listStatuses.get(change.kind);
-        if (destination) feedback(destination, "供应商已保存。", "ok");
+        if (destination) feedback(destination, () => t("webSettings.saveProvider.feedback"), "ok");
         if (restoreFocus) (anchors.get(identity) ?? anchors.get(addAnchor))?.trigger.focus({ preventScroll: true });
-      }, () => feedback(status, protectedGlobal || provider?.authorizationRequired || change.apiKeyEnv || change.reuseDeepSeekKey || (scope === "global" && key.value.trim())
-        ? `无法保存供应商，草稿已保留。若更改涉及受保护的凭据绑定，${CONFIRM_BINDING}`
-        : "无法保存供应商。请检查接口、凭据和响应路径后重试；草稿已保留。", "error"),
+      }, () => feedback(status, () => protectedGlobal || provider?.authorizationRequired || change.apiKeyEnv || change.reuseDeepSeekKey || (scope === "global" && key.value.trim())
+        ? t("webSettings.saveProvider.feedback2", { bindingNotice: confirmBinding() })
+        : t("webSettings.saveProvider.feedback3"), "error"),
       { keepRoutes: true });
     }
     save.addEventListener("click", () => {
@@ -942,8 +973,8 @@ export function createWebSettingsPanel(root: HTMLElement, call: ToolCall, onStat
       if (inherited && provider?.literalSaved && change.enabled && change.authType !== "none" && !change.reuseDeepSeekKey
           && !key.value.trim() && noEnvAlternative) {
         stopProbe();
-        confirmAction("保存未配置 Key 的项目覆盖？", "草稿仅在接口和鉴权配置不变时可沿用全局手填 Key，但保存不会复制它。继续后，该项目的供应商在配置可用凭据前无法连接；全局设置不变。",
-          "仍然保存", save, () => saveProvider(change), "返回编辑");
+        confirmAction(() => t("webSettings.openEditor.confirmAction"), () => t("webSettings.openEditor.confirmAction2"),
+          () => t("webSettings.openEditor.confirmAction3"), save, () => saveProvider(change), () => t("webSettings.openEditor.confirmAction4"));
         return;
       }
       saveProvider(change);
@@ -969,6 +1000,7 @@ export function createWebSettingsPanel(root: HTMLElement, call: ToolCall, onStat
     animateSection(preferredMode ? visible : form, preferredMode === "preset");
   }
 
+  const unsubscribeLocale = onLocaleChange(() => refreshSettingsCopy(panel));
   return {
     update(nextScope, nextActive, nextContextKey): void {
       if (disposed || (scope === nextScope && active === nextActive && contextKey === nextContextKey)) return;
@@ -984,6 +1016,7 @@ export function createWebSettingsPanel(root: HTMLElement, call: ToolCall, onStat
     dispose(): void {
       if (disposed) return;
       disposed = true;
+      unsubscribeLocale();
       active = false;
       contextKey = "";
       reset();

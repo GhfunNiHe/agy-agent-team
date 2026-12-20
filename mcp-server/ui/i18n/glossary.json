@@ -1,0 +1,16 @@
+{
+  "doNotTranslate": ["Lead", "Team Lead", "MCP", "worktree", "Antigravity"],
+  "exactMap": {
+    "外部队友": "External Teammate",
+    "原生队友": "Native Teammate",
+    "共享任务板": "Shared Task Board",
+    "独立复核": "Independent Review",
+    "审批模式": "Approval Mode",
+    "成员拓扑": "Team Topology",
+    "成员聚焦": "Member Focus"
+  },
+  "casing": {
+    "Title Case": "Use for English titles and navigation/section labels. Preserve the frozen terms as written.",
+    "Sentence case": "Use for English actions, tooltips, descriptions and messages, retaining product names and frozen terms."
+  }
+}

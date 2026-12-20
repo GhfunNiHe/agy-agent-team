@@ -4,13 +4,42 @@ import { createHash } from "node:crypto";
 import { readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { deflateRawSync, deflateSync } from "node:zlib";
+import { transform } from "esbuild";
+
+const dictionaries = new Map();
+
+// Optional override for the browser smoke runs. Leave the display preference alone by default.
+export const smokeLocale = process.env.SMOKE_LOCALE;
+export async function setSmokeLocale({ frame, set, wait }) {
+  if (!smokeLocale) return;
+  assert(["en", "zh-CN"].includes(smokeLocale), "SMOKE_LOCALE must be en or zh-CN");
+  await set("#display-language", smokeLocale);
+  await wait(() => frame(lang => d.documentElement.lang === lang, smokeLocale), `display language ${smokeLocale}`);
+}
+
+// Copy assertions use the current browser locale. Actions still use DOM IDs and attributes.
+export async function smokeCopy(frame) {
+  const locale = await frame(() => d.documentElement.lang) === "en" ? "en" : "zh-CN";
+  if (!dictionaries.has(locale)) {
+    dictionaries.set(locale, (async () => {
+      const input = await readFile(new URL(`../mcp-server/ui/i18n/locales/${locale}.ts`, import.meta.url), "utf8");
+      const { code } = await transform(input, { loader: "ts", format: "esm" });
+      const exports = await import(`data:text/javascript;base64,${Buffer.from(code).toString("base64")}`);
+      return locale === "en" ? exports.EN : exports.ZH_CN;
+    })());
+  }
+  const dictionary = await dictionaries.get(locale);
+  return (key, params = {}) => {
+    assert(Object.hasOwn(dictionary, key), `Unknown smoke copy key: ${key}`);
+    return dictionary[key].replace(/\{(\w+)\}/g, (whole, name) => Object.hasOwn(params, name) ? String(params[name]) : whole);
+  };
+}
 
 const KiB = 1024;
 const rpc = step => `team_ui_avatar_import_${step}`;
 const missing = null;
 const id = "synthetic-zip-skin";
 const alias = "synthetic-zip-model";
-const dollName = "Q 版模型娘（默认）";
 const pick = "#avatar-zip-pick";
 const zipStatus = "#avatar-zip-status";
 const cancel = "#avatar-zip-cancel";
@@ -127,6 +156,8 @@ const imageHash = path => optional(async () => hash(await readFile(path)));
 export async function runZipFixtures(f, screenshotPath) {
   const { address, frame, click, clickText, visible, focus, key, set, wait, tool, calls, second, secondToken,
     dir, globalDir, delayReply, width, theme, screenshot, chooserCount } = f;
+  const copy = await smokeCopy(frame);
+  const dollName = copy("backend.avatarPack.chibi-doll.name");
   const workspace = dir(second);
   const roots = [workspace, globalDir, dir()];
   const packPath = (root, packId) => join(root, "avatar-packs", packId);
@@ -195,8 +226,8 @@ export async function runZipFixtures(f, screenshotPath) {
     await waitZip(from, name, async () => {
       const state = await zipState();
       if (state.error) throw Error("Successful ZIP unexpectedly rejected");
-      return state.text.includes("已导入");
-    }, "已导入");
+      return state.text === copy("avatarSettings.importZip.setStatus4", { packId: id });
+    }, "globally activated ZIP status");
     await idle();
     const trace = steps(from);
     assert.deepEqual(trace.map(c => [c.name, c.scope, c.done, c.ok]),
@@ -257,7 +288,7 @@ export async function runZipFixtures(f, screenshotPath) {
       hidden: !shown(input), overwrite: $("#avatar-zip-overwrite")?.checked,
       destination: $("#avatar-zip-destination")?.textContent, offersSelect: Boolean($("#avatar-active-pack")) };
   }), { nativeFile: true, acceptsZip: true, hidden: true, overwrite: false,
-    destination: "导入目标：全局。ZIP 内应包含 v2 的 pack.json 和引用的 PNG；导入后立即在全局启用。", offersSelect: true });
+    destination: copy("avatarSettings.updateBusy.zipDestinationTextContent"), offersSelect: true });
   assert((await value(activePack)).startsWith("builtin:"), "a fresh project must inherit the bundled pack");
 
   // An intercepted native picker cannot submit after its original board/token is gone.
@@ -317,7 +348,7 @@ export async function runZipFixtures(f, screenshotPath) {
   const replacement = pack(id, "Synthetic replacement ZIP", { replaced: avatar("replacement.png", "Synthetic Replacement") }, { roles: { lead: "replaced" } });
   const replacementZip = archive(replacement, { "replacement.png": replacementArt });
   const conflict = await selectZip(replacementZip, "same-id");
-  await status(zipStatus, "同名");
+  await status(zipStatus, copy("avatarSettings.importZip.setStatus6"));
   await idle();
   assert.deepEqual(steps(conflict).map(c => [c.name, c.done, c.ok, c.errorCode]), [[rpc("begin"), true, false, "TEAM_CONFLICT"]]);
   assert.equal((await manifestAt(globalDir, id)).name, original.name);
@@ -365,7 +396,7 @@ export async function runZipFixtures(f, screenshotPath) {
     await wait(async () => (await staging(globalDir)).length === 1, "ZIP begin staged before replying");
     await click(cancel);
   } finally { gate.release(); }
-  await status(zipStatus, "已取消");
+  await status(zipStatus, copy("avatarSettings.importZip.setStatus5"));
   await idle();
   assert.equal((await done(cancelledFrom, rpc("abort"))).ok, true);
   assert.deepEqual(steps(cancelledFrom).map(c => [c.name, c.scope, c.done, c.ok]),
@@ -412,7 +443,7 @@ export async function runZipFixtures(f, screenshotPath) {
   assert.equal((await manifestAt(globalDir, id)).name, replacement.name);
   await click(deletePack);
   await click("#avatar-pack-delete-apply");
-  await status(deleteStatus, "已删除");
+  await status(deleteStatus, copy("avatarSettings.deletePack.setStatus", { name: replacement.name }));
   const deletion = await done(deleting, "team_ui_avatar_pack_delete");
   assert.deepEqual([deletion.scope, deletion.ok], ["global", true]);
   assert.equal(await optional(() => readdir(packPath(globalDir, id))), missing);

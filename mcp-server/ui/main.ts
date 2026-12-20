@@ -1,12 +1,16 @@
+import {
+  applyStaticI18n, localizeText, LocaleCalibration, onLocaleChange, readStartupLocaleHints,
+  resolveInitialLocale, setLocale, t, type I18nKey, type LocalePreference,
+} from "./i18n/index.js";
 import { createSidecarHttpTransport, HostPostMessageTransport } from "./host-transport.js";
 import { loadAvatarPages, type LoadedAvatarPages } from "./avatar-view.js";
-import { resolveCrewCompact, budgetNotice, verifyNotice } from "./attention.js";
+import { attentionScopePrefix, collectAttentionItems, resolveCrewCompact, budgetNotice, verifyNotice } from "./attention.js";
 import { createTaskBoardView, findTaskOwner, isRunningNode } from "./board-view.js";
 import { createTopology } from "./topology.js";
 import { UI_REFRESH_MS } from "../src/ui/contract.js";
 import {
   createViewContext, store, freshApproval, MAX_TOP_SIZE, MIN_TOP_SIZE, TOP_SIZE_KEY, CREW_COMPACT_KEY,
-  VIEW_MODE_KEY, type ViewMode,
+  VIEW_MODE_KEY, persistDismissedAttentionKeys, type ViewMode,
 } from "./view-context.js";
 import { DraftStash, boardDraftKey, hasUnsentDraft } from "./draft-stash.js";
 import {
@@ -27,11 +31,17 @@ const POLL_BACKOFF_MIN_MS = 1_200;
 const POLL_BACKOFF_MAX_MS = 6_000;
 const BOOTSTRAP_FALLBACK_MS = 500;
 
+const localeHints = readStartupLocaleHints();
+const initialLocale = resolveInitialLocale(localeHints);
+setLocale(initialLocale);
+applyStaticI18n();
+const localeCalibration = new LocaleCalibration(initialLocale, setLocale, localeHints);
+
 const ctx = createViewContext();
 const { state, elements, app, callServerTool, showToast, announce, avatarFor, findNode, findTask } = ctx;
 
 // Cross-view callbacks are deferred until interaction: no view imports another pane.
-const { renderMemberView, syncMemberWorktree, syncComposerDraft, resetKillArm, closeMember, continueBlockedNode } = createMemberView(ctx, {
+const { renderMemberView, refreshMemberLocale, syncMemberWorktree, syncComposerDraft, resetKillArm, closeMember, continueBlockedNode } = createMemberView(ctx, {
   setSurface, runPoll, setReadingExpanded,
   selectTask: task => {
     if (state.standaloneMember !== null) return;
@@ -44,11 +54,11 @@ const drawer = createDrawerView(ctx, {
   revealTask: id => taskBoardView.reveal(id), revealNode: id => topology.reveal(id),
 });
 const {
-  renderDrawer, openDrawer, closeDrawer, clearFocus, focusMemberInBoard, selectNode, openTaskDiff,
+  renderDrawer, refreshDrawerLocale, openDrawer, closeDrawer, clearFocus, focusMemberInBoard, selectNode, openTaskDiff,
   selectTask, focusTask, focusMember, restoreFocus,
 } = drawer;
 const { renderActivity, setActivityOpen } = createActivityView(ctx, { focusTask, focusMember });
-const { renderAttentionBanner, renderStatus, updateHeader, setStatsPopoverOpen, setBoardMenu, setWorkspaceMenu, cleanupFinishedBoards } = createChromeView(ctx, {
+const { renderAttentionBanner, renderStatus, updateHeader, setStatsPopoverOpen, setBoardMenu, renderBoardMenu, setWorkspaceMenu, cleanupFinishedBoards } = createChromeView(ctx, {
   openDrawer, closeDrawer, focusMember, focusTask, connectionLocked: () => settings.connectionLocked(),
   requestBoardSelection, requestWorkspaceSelection, refreshBoardsForAutoFollow, recoverBoard, runPoll,
 });
@@ -70,6 +80,85 @@ const draftStash = new DraftStash();
 let navigationVersion = 0;
 let directoryVersion = 0;
 let bootTimer: number | undefined;
+
+function updateHostContext(context: Parameters<typeof setHostContext>[0]): void {
+  setHostContext(context);
+  const hint = readRecord(context)?.locale;
+  localeCalibration.updateHints({ hostLocale: hint });
+}
+
+function preferenceArgs(): Record<string, unknown> | null {
+  if (state.sidecarBridge !== null) return {};
+  return state.token ? { view_token: state.token } : null;
+}
+
+async function calibrateLocale(): Promise<void> {
+  if (state.destroyed || localeCalibration.preference !== undefined) return;
+  const args = preferenceArgs();
+  if (!args) return;
+  const request = localeCalibration.begin();
+  if (!request) return;
+  try {
+    const result = await callServerTool("team_ui_preferences_get", args);
+    if (state.destroyed || result.isError) return;
+    const preference = readRecord(payloadOf(result)?.preferences);
+    if (preference?.schemaVersion === 1 && localeCalibration.accept(request, preference.locale)) {
+      elements.displayLanguage.value = localeCalibration.preference ?? "auto";
+    }
+  } catch {
+    // A preference read must not interrupt opening a board or using the UI.
+  } finally {
+    localeCalibration.abort(request);
+  }
+}
+
+let preferenceVersion = 0;
+let queuedPreference: { locale: LocalePreference; version: number } | undefined;
+let savingPreference = false;
+
+function reportPreferenceSave(key: I18nKey): void {
+  elements.displayLanguageStatus.hidden = false;
+  localizeText(elements.displayLanguageStatus, key);
+}
+
+async function saveLocalePreference(): Promise<void> {
+  if (state.destroyed || savingPreference || !queuedPreference) return;
+  const args = preferenceArgs();
+  if (!args) {
+    reportPreferenceSave("settings.language.saveError");
+    return;
+  }
+  const { locale, version } = queuedPreference;
+  queuedPreference = undefined;
+  savingPreference = true;
+  reportPreferenceSave("settings.language.saving");
+  let saved = false;
+  try {
+    const result = await callServerTool("team_ui_preferences_save", { ...args, locale });
+    const preference = readRecord(payloadOf(result)?.preferences);
+    saved = !result.isError && preference?.schemaVersion === 1 && preference.locale === locale;
+  } catch {
+    // Keep the local choice even when the global preference could not be saved.
+  } finally {
+    savingPreference = false;
+    if (state.destroyed) return;
+    if (version === preferenceVersion) {
+      reportPreferenceSave(saved ? "settings.language.saved" : "settings.language.saveError");
+    }
+    // Serialize writes so a slow older choice cannot persist after the latest one.
+    if (queuedPreference) void saveLocalePreference();
+  }
+}
+
+function bindDisplayLanguage(): void {
+  elements.displayLanguage.addEventListener("change", () => {
+    const choice = elements.displayLanguage.value;
+    if (choice !== "auto" && choice !== "zh-CN" && choice !== "en") return;
+    localeCalibration.noteUserChoice(choice);
+    queuedPreference = { locale: choice, version: ++preferenceVersion };
+    void saveLocalePreference();
+  });
+}
 
 async function fetchSnapshot(token: string, signal: AbortSignal): Promise<UiSnapshotView> {
   const result = await callServerTool("team_ui_get_snapshot", { view_token: token }, { signal, timeout: 15_000 });
@@ -190,7 +279,7 @@ async function runPoll(): Promise<void> {
     const initial = state.snapshot === null;
     pollFailures = 0;
     applySnapshot(snapshot, initial);
-    if (recovered) showToast("连接已恢复，继续同步。", "ok");
+    if (recovered) showToast(t("chrome.sync.recovered"), "ok");
   } catch (error) {
     if (generation !== pollGeneration || token !== state.token) return;
     if (document.hidden || controller.signal.aborted) return;
@@ -201,7 +290,7 @@ async function runPoll(): Promise<void> {
       return;
     }
     pollFailures += 1;
-    showSyncError("暂时无法获取快照；未重新同步前不能操作成员。");
+    showSyncError("chrome.sync.snapshotUnavailable");
     if (state.surface === "member") renderMemberView(true);
     else renderDrawer(true);
   } finally {
@@ -250,7 +339,7 @@ function renderTopology(): void {
   const compact = state.viewMode === "tasks" || (state.viewMode === "split" && state.crewCompact);
   elements.topologyPanel.dataset.compact = String(compact);
   elements.topologyCompactBtn.setAttribute("aria-pressed", String(compact));
-  const toggleLabel = compact ? "展开成员拓扑" : "收起为紧凑成员条";
+  const toggleLabel = compact ? t("topology.expand") : t("topology.collapse");
   elements.topologyCompactBtn.setAttribute("aria-label", toggleLabel);
   elements.topologyCompactBtn.title = toggleLabel;
   elements.splitter.hidden = state.viewMode !== "split" || compact;
@@ -266,6 +355,41 @@ function renderBoard(): void {
     focusedTaskId: state.focusTaskId,
     ...(state.snapshot === null ? {} : { taskCount: state.snapshot.task_count }),
   });
+}
+
+/** Repaint mounted surfaces without changing their session or request bindings. */
+function refreshLocale(): void {
+  const focused = document.activeElement;
+  const controls = "button, a[href], [tabindex]";
+  const repaintRoots = [elements.attentionBanner, elements.statsPopover, elements.statusLayer,
+    elements.approvalBlock, elements.approvalNote, elements.workspaceMenu];
+  const focusRoot = repaintRoots.find(root => root.contains(focused));
+  const focusIndex = focusRoot ? [...focusRoot.querySelectorAll(controls)].indexOf(focused!) : -1;
+  const scrollNodes = new Set<HTMLElement>([elements.stage, elements.board, ...repaintRoots]);
+  for (let ancestor = focused?.parentElement; ancestor; ancestor = ancestor.parentElement) scrollNodes.add(ancestor);
+  const scroll = [...scrollNodes].map(node => [node, node.scrollLeft, node.scrollTop] as const);
+
+  applyStaticI18n();
+  settings.refreshLocale();
+  renderTopology();
+  taskBoardView.refreshLocale();
+  renderAttentionBanner();
+  renderActivity();
+  refreshDrawerLocale();
+  refreshMemberLocale();
+  renderStatus();
+  updateHeader();
+  if (elements.boardSwitcher.dataset.open === "true") renderBoardMenu();
+  else if (elements.workspaceSwitcher.dataset.open === "true") setWorkspaceMenu(true);
+  if (focused instanceof HTMLElement && document.activeElement !== focused) {
+    const next = focused.isConnected ? focused : focusRoot?.querySelectorAll<HTMLElement>(controls)[focusIndex];
+    next?.focus({ preventScroll: true });
+  }
+  for (const [node, left, top] of scroll) {
+    if (node.scrollLeft !== left) node.scrollLeft = left;
+    if (node.scrollTop !== top) node.scrollTop = top;
+  }
+  state.liquidGlass?.syncAllPills(true);
 }
 
 async function ensureModelAliases(): Promise<void> {
@@ -308,16 +432,16 @@ function updateBoardDirectory(payload: ReturnType<typeof payloadOf>): BoardSumma
   const boards = readBoards(payload.boards);
   // A board list is authoritative. The server omits workspaces with fewer than two roots.
   const workspaces = readWorkspaces(payload.workspaces);
-  if (elements.boardSwitcher.dataset.open === "true" && state.boards.some(old =>
-    !boards.some(next => next.board_id === old.board_id && next.workspace_root === old.workspace_root))) setBoardMenu(false);
-  if (elements.workspaceSwitcher.dataset.open === "true" && state.workspaces.some(old =>
-    !workspaces.some(next => next.workspace_root === old.workspace_root))) setWorkspaceMenu(false);
+  const previousWorkspaces = state.workspaces;
   state.boards = boards;
   state.workspaces = workspaces;
+  if (elements.boardSwitcher.dataset.open === "true") renderBoardMenu();
+  if (elements.workspaceSwitcher.dataset.open === "true" && previousWorkspaces.some(old =>
+    !workspaces.some(next => next.workspace_root === old.workspace_root))) setWorkspaceMenu(false);
   return boards;
 }
 
-function installBoardResult(result: unknown): boolean {
+function installBoardResult(result: unknown, ownership?: { explicitOpen?: boolean; manualWorkspaceRoot?: string }): boolean {
   const record = readRecord(result);
   if (!record || record.isError === true) return false;
   const payload = payloadOf(result);
@@ -329,6 +453,8 @@ function installBoardResult(result: unknown): boolean {
   if (!open || (!(token && open.board_id) && !open.needs_selection)) return false;
   updateBoardDirectory(payload);
   if (token && open.board_id) {
+    if (ownership?.explicitOpen && rawToken) state.openedExplicitly = true;
+    if (ownership?.manualWorkspaceRoot) state.pinnedWorkspaceRoot = workspaceRoot || ownership.manualWorkspaceRoot;
     const sameBinding = token === state.token && open.board_id === state.boardId;
     if (sameBinding && rawToken && state.sidecarBridge === null && !state.workspaceRoot && workspaceRoot) {
       // The compact open already started this view. A bound reply can confirm
@@ -353,6 +479,8 @@ function installBoardResult(result: unknown): boolean {
       }
       // Bootstrap may report a surface style saved elsewhere; adopt it once per board.
       void calibrateSurfaceStyle();
+      if (state.sidecarBridge === null) void calibrateLocale();
+      void saveLocalePreference();
     } else {
       state.workspaceRoot = workspaceRoot || state.workspaceRoot;
     }
@@ -362,14 +490,15 @@ function installBoardResult(result: unknown): boolean {
   if (open.needs_selection) {
     const switchedWorkspace = payload?.workspace_changed === true;
     const activeRoot = readString(payload?.active_workspace_root);
+    if (switchedWorkspace && ownership?.manualWorkspaceRoot) state.pinnedWorkspaceRoot = activeRoot || ownership.manualWorkspaceRoot;
     if (state.sidecarBridge !== null || switchedWorkspace) clearSessionState();
     if (switchedWorkspace && activeRoot) state.workspaceRoot = activeRoot;
     if (!state.token || switchedWorkspace) {
       showNeedsSelection(switchedWorkspace
-        ? "已切换到当前项目，暂无进行中看板。可点「显示归档」查看历史看板，或在对话中创建新任务。"
+        ? "chrome.recover.projectEmpty"
         : state.sidecarBridge !== null
-          ? "当前工作区没有可恢复的看板。打开或创建看板后再试。"
-          : "没有可自动恢复的看板。请从顶部菜单选择项目或看板，点「显示归档」查看历史，或点「重试」。");
+          ? "chrome.recover.workspaceEmpty"
+          : "chrome.recover.none");
     } else updateHeader();
     return true;
   }
@@ -426,6 +555,26 @@ function startLiveSync(): void {
 function hasCurrentRunningMembers(): boolean {
   const nodes = state.snapshot?.nodes ?? [];
   return nodes.some((node) => isRunningNode(node));
+}
+
+function protectsCurrentWorkspace(): boolean {
+  return Boolean(state.token && state.workspaceRoot && (state.openedExplicitly
+    || state.pinnedWorkspaceRoot?.toLowerCase() === state.workspaceRoot.toLowerCase()
+    || hasCurrentRunningMembers()));
+}
+
+function discoveredWorkspaceChange(payload: NonNullable<ReturnType<typeof payloadOf>>): { workspaceChanged: boolean; activeRoot?: string } {
+  const activeRoot = readString(payload.active_workspace_root).trim() || undefined;
+  const workspaceChanged = payload.workspace_changed === true
+    || Boolean(activeRoot && state.workspaceRoot && activeRoot.toLowerCase() !== state.workspaceRoot.toLowerCase());
+  return { workspaceChanged, ...(activeRoot ? { activeRoot } : {}) };
+}
+
+function syncWorkspaceOptions(payload: NonNullable<ReturnType<typeof payloadOf>>): void {
+  // This reply belongs to a different project. Its board list (including an empty
+  // list) says nothing about this panel's board directory.
+  if (Array.isArray(payload.workspaces)) state.workspaces = readWorkspaces(payload.workspaces);
+  updateHeader();
 }
 
 // Settings drafts are not the only unsent text: member and relay composers keep
@@ -494,7 +643,7 @@ function bootstrapReply(request: ReturnType<typeof beginBoardBootstrap>, result:
   const directoryOnly = bound && request.args.view_token === request.token && credential === undefined
     && open?.needs_selection === true && !open.board_id;
   if (!request.current() || (bound && !matchesBinding && !directoryOnly)) return null;
-  return { payload, bound, directoryOnly };
+  return { payload, directoryOnly };
 }
 
 async function refreshBoardsForAutoFollow(allowSelection = true): Promise<void> {
@@ -505,15 +654,16 @@ async function refreshBoardsForAutoFollow(allowSelection = true): Promise<void> 
     const reply = bootstrapReply(request, result);
     if (!reply) return;
     const { payload } = reply;
-    const nextBoards = updateBoardDirectory(payload);
+    const { workspaceChanged, activeRoot } = discoveredWorkspaceChange(payload);
+    if (workspaceChanged) {
+      syncWorkspaceOptions(payload);
+      if (protectsCurrentWorkspace() || !Array.isArray(payload.boards)) return;
+    }
+    // Use the other project's directory to find a candidate, but install it only on a switch.
+    const nextBoards = workspaceChanged ? readBoards(payload.boards) : updateBoardDirectory(payload);
     if (!nextBoards) return;
-    updateHeader();
+    if (!workspaceChanged) updateHeader();
     if (reply.directoryOnly) return; // A scope refusal can update menus, not navigate the bound view.
-    const rawActiveRoot = payload.active_workspace_root;
-    const activeRoot = typeof rawActiveRoot === "string" && rawActiveRoot.trim().length > 0 ? rawActiveRoot.trim() : undefined;
-    const workspaceChanged = payload.workspace_changed === true
-      || (activeRoot !== undefined && typeof state.workspaceRoot === "string" && state.workspaceRoot.length > 0
-        && activeRoot.toLowerCase() !== state.workspaceRoot.toLowerCase());
     if (!allowSelection || (!state.autoFollowLatestBoard && !workspaceChanged) || hasUnsavedDraft()) return;
     const rawRecId = payload.recommended_board_id ?? payload.board_id;
     const rawRecRoot = payload.recommended_workspace_root ?? payload.workspace_root;
@@ -529,6 +679,8 @@ async function refreshBoardsForAutoFollow(allowSelection = true): Promise<void> 
           structuredContent: {
             needs_selection: true,
             workspace_changed: true,
+            boards: payload.boards,
+            workspaces: payload.workspaces,
             ...(activeRoot ? { active_workspace_root: activeRoot } : {}),
           },
         });
@@ -549,7 +701,7 @@ async function refreshBoardsForAutoFollow(allowSelection = true): Promise<void> 
     if (!isFreshActivity) return;
     await selectBoard(candidate, { manual: false });
     if (state.boardId === candidate.board_id && state.workspaceRoot === candidate.workspace_root) {
-      showToast("已切换至最新看板 " + candidate.board_id, "info");
+      showToast(t("chrome.follow.switched", { boardId: candidate.board_id }), "info");
     }
   } catch { /* Best-effort background board check. */ }
 }
@@ -562,15 +714,19 @@ async function recoverBoard(boundToken?: string): Promise<void> {
   try {
     const result = await callServerTool("team_ui_bootstrap", request.args);
     const reply = bootstrapReply(request, result);
-    if (reply?.bound) {
-      // A bound recovery can confirm a root or shrink the menus, not replace the view.
+    if (reply && boundToken) {
+      // A bound refresh never switches projects, even on Sidecar (no MCP token).
+      if (discoveredWorkspaceChange(reply.payload).workspaceChanged) {
+        syncWorkspaceOptions(reply.payload);
+        return;
+      }
       const boards = updateBoardDirectory(reply.payload);
       if (boards || !reply.directoryOnly) updateHeader();
       return;
     }
     if (reply && installBoardResult(result)) return;
   } catch { /* The host can reject a background call; allow manual recovery. */ }
-  if (request.current() && !state.token) showNeedsSelection("无法自动恢复，请重试或在对话中打开看板。");
+  if (request.current() && !state.token) showNeedsSelection("chrome.recover.retry");
 }
 
 function requestBoardSelection(option: BoardSummary): void {
@@ -601,12 +757,12 @@ async function switchWorkspace(workspaceRoot: string): Promise<void> {
     };
     const result = await callServerTool("team_ui_bootstrap", args);
     if (state.destroyed || version !== navigationVersion) return;
-    if (installBoardResult(result)) return;
+    if (installBoardResult(result, { manualWorkspaceRoot: workspaceRoot })) return;
   } catch { /* Retain the current view if workspace switch fails. */ }
   finally {
     finishBoardSelection(version);
   }
-  if (!state.destroyed && version === navigationVersion) showToast("无法切换到该项目。", "error");
+  if (!state.destroyed && version === navigationVersion) showToast(t("chrome.workspace.switchFailed"), "error");
 }
 
 async function selectBoard(option: BoardSummary, opts: { manual?: boolean } = {}): Promise<void> {
@@ -625,14 +781,22 @@ async function selectBoard(option: BoardSummary, opts: { manual?: boolean } = {}
       workspace_root: option.workspace_root, board_id: option.board_id, ...(token && state.sidecarBridge === null ? { view_token: token } : {}),
     });
     if (state.destroyed || version !== navigationVersion) return;
-    // An edit may have started while the automatic selection was in flight.
-    if (opts.manual === false && hasUnsavedDraft()) return;
-    if (installBoardResult(result)) return;
+    // A poll can make the current board active without changing the navigation version.
+    if (opts.manual === false) {
+      if (hasUnsavedDraft()) return;
+      if (option.workspace_root.toLowerCase() !== state.workspaceRoot.toLowerCase()) {
+        if (protectsCurrentWorkspace()) return;
+      } else if (hasCurrentRunningMembers()) {
+        const conv = (state.conversationId ?? state.sidecarBridge?.getConversationId())?.toLowerCase();
+        if (conv === undefined || option.lead_conversation_id?.toLowerCase() !== conv) return;
+      }
+    }
+    if (installBoardResult(result, opts.manual ? { manualWorkspaceRoot: option.workspace_root } : undefined)) return;
   } catch { /* Retain the current view if selection fails. */ }
   finally {
     finishBoardSelection(version);
   }
-  if (!state.destroyed && version === navigationVersion) showToast("无法切换到该看板。", "error");
+  if (!state.destroyed && version === navigationVersion) showToast(t("chrome.board.switchFailed"), "error");
 }
 
 function handleToolResult(result: unknown): void {
@@ -648,7 +812,7 @@ function handleToolResult(result: unknown): void {
     }
     return;
   }
-  if (!installBoardResult(result)) return;
+  if (!installBoardResult(result, { explicitOpen: true })) return;
   cancelBootstrap();
   void recoverBoard(token);
 }
@@ -672,7 +836,6 @@ function clearSessionState(): void {
   state.sessionGeneration = (state.sessionGeneration ?? 0) + 1;
   finishConnectionNavigation(false);
   updateSettingsPanels();
-  state.dismissedAttentionKeys?.clear();
   state.attentionExpanded = false;
   state.snapshot = null;
   state.boardId = "";
@@ -696,7 +859,7 @@ function clearSessionState(): void {
   renderActivity();
 }
 
-function showNeedsSelection(message: string): void {
+function showNeedsSelection(message: I18nKey): void {
   stopPolling();
   state.statusKind = "needs_selection";
   state.statusMessage = message;
@@ -704,7 +867,7 @@ function showNeedsSelection(message: string): void {
   updateHeader();
 }
 
-function showSyncError(message: string): void {
+function showSyncError(message: I18nKey): void {
   state.statusKind = "error";
   state.statusMessage = message;
   renderStatus();
@@ -719,18 +882,31 @@ function applySnapshot(snapshot: UiSnapshotView, initial: boolean): void {
   state.snapshot = snapshot;
   state.boardId = snapshot.board_id || state.boardId;
   state.statusKind = "none";
-  state.statusMessage = "";
+  state.statusMessage = null;
   if (!prevSnapshot || prevSnapshot.board_id !== snapshot.board_id) {
     // A board switch can reuse the workspace, board-scoped IDs and Sidecar view token;
     // advance the generation so the newly installed board never inherits old state.
     state.sessionGeneration = (state.sessionGeneration ?? 0) + 1;
-    state.dismissedAttentionKeys?.clear();
     state.attentionExpanded = false;
+  }
+  const { workspaceRoot, dismissedAttentionKeys } = state;
+  const boardId = snapshot.board_id;
+  if (workspaceRoot && boardId && dismissedAttentionKeys.size > 0) {
+    const prefix = attentionScopePrefix(workspaceRoot, boardId);
+    const activeSignatures = new Set(collectAttentionItems(snapshot, { workspaceRoot, boardId }).map(item => item.signature));
+    const removed: string[] = [];
+    for (const signature of dismissedAttentionKeys) {
+      if (signature.startsWith(prefix) && !activeSignatures.has(signature)) {
+        dismissedAttentionKeys.delete(signature);
+        removed.push(signature);
+      }
+    }
+    if (removed.length > 0) persistDismissedAttentionKeys({ removed });
   }
   const plan = snapshot.plan;
   if (prior && plan?.status === "approved" && (prior.status !== "approved" || prior.revision < plan.revision)) {
-    showToast("计划已批准 · v" + plan.revision + " · " + plan.task_count + " 项", "ok");
-    announce("计划已批准。");
+    showToast(t("chrome.plan.approvedSummary", { revision: plan.revision, count: plan.task_count }), "ok");
+    announce(t("chrome.plan.approvedAnnouncement"));
   }
   // 4 Key-Event Lightweight Toasts (only on transitions, zero noise on routine logs)
   if (prevSnapshot && prevSnapshot.board_id === snapshot.board_id) {
@@ -739,9 +915,9 @@ function applySnapshot(snapshot: UiSnapshotView, initial: boolean): void {
     } else if ((snapshot.blocked_verify_count ?? 0) > (prevSnapshot.blocked_verify_count ?? 0)) {
       showToast(verifyNotice(snapshot, prevSnapshot), "error");
     } else if ((snapshot.interrupted_count ?? 0) > (prevSnapshot.interrupted_count ?? 0)) {
-      showToast("有任务中断，请核对负责人、工作目录和上次输出后再恢复或改派。", "info");
+      showToast(t("board.task.interruptedToast"), "info");
     } else if (snapshot.all_completed === true && prevSnapshot.all_completed !== true) {
-      showToast("当前看板全部任务已完成。", "ok");
+      showToast(t("board.task.allDone"), "ok");
     }
   }
   if (state.standaloneMember !== null && state.surface !== "member") {
@@ -761,12 +937,14 @@ function applySnapshot(snapshot: UiSnapshotView, initial: boolean): void {
   renderActivity();
   renderStatus();
   updateHeader();
-  if (initial) announce("看板已连接。");
+  if (initial) announce(t("chrome.sync.connected"));
   updateAvatarSettings();
   void ensureAvatars();
   autoFollowPollTick += 1;
   if (snapshot.workspace_changed === true && state.surface !== "settings") {
-    void refreshBoardsForAutoFollow();
+    const protectedWorkspace = protectsCurrentWorkspace();
+    // Still keep the manual project switcher current, without following the other project.
+    if (!protectedWorkspace || autoFollowPollTick % 3 === 0) void refreshBoardsForAutoFollow(!protectedWorkspace);
   } else if (state.autoFollowLatestBoard && !hasCurrentRunningMembers() && state.surface !== "settings" && autoFollowPollTick % 3 === 0) {
     void refreshBoardsForAutoFollow();
   }
@@ -930,7 +1108,12 @@ function updateWidth(): void {
   const prevWidth = elements.app.dataset.width;
   const nextWidth = width < 480 ? "tight" : width < 760 ? "narrow" : "wide";
   elements.app.dataset.width = nextWidth;
-  if (nextWidth !== prevWidth) updateHeader();
+  if (nextWidth !== prevWidth) {
+    elements.app.dataset.compact = String(nextWidth === "tight");
+    applyStaticI18n(elements.app);
+    taskBoardView.refreshLocale();
+    updateHeader();
+  }
   const nextCompact = resolveCrewCompact(width, state.crewCompactOverride);
   if (nextCompact !== state.crewCompact) {
     state.crewCompact = nextCompact;
@@ -988,7 +1171,9 @@ async function boot(): Promise<void> {
   renderActivity();
   renderStatus();
   updateHeader();
-  setHostContext(undefined);
+  updateHostContext(undefined);
+  const stopLocaleRefresh = onLocaleChange(refreshLocale);
+  bindDisplayLanguage();
   for (const button of elements.viewModeButtons) {
     button.addEventListener("click", () => setViewMode(button.dataset.viewMode as ViewMode));
   }
@@ -1032,6 +1217,7 @@ async function boot(): Promise<void> {
   const teardownAll = () => {
     if (state.destroyed) return;
     state.destroyed = true;
+    stopLocaleRefresh();
     drawer.dispose();
     document.removeEventListener(MANUAL_WORKTREE_EVENT, syncManualControls);
     resetSharedTransition();
@@ -1052,6 +1238,7 @@ async function boot(): Promise<void> {
 
   if (state.sidecarMode) {
     state.sidecarBridge = createSidecarHttpTransport();
+    void calibrateLocale();
     stopSidecarHostEvents = state.sidecarBridge.onHostEvent({
       onThemeChange,
       onConversationChange: (conversationId) => {
@@ -1061,10 +1248,14 @@ async function boot(): Promise<void> {
       onWorkspaceChange: (roots) => {
         // Bump generation so any in-flight auto-follow reply from the old workspace is discarded.
         workspaceGeneration += 1;
+        state.sidecarBridge?.setWorkspaceRoots(roots);
+        if (protectsCurrentWorkspace()) {
+          void refreshBoardsForAutoFollow(false);
+          return;
+        }
         clearSessionState();
         state.boards = [];
         state.autoFollowLatestBoard = true;
-        state.sidecarBridge?.setWorkspaceRoots(roots);
         void recoverBoard();
       },
     });
@@ -1093,7 +1284,7 @@ async function boot(): Promise<void> {
     return;
   }
 
-  app.onhostcontextchanged = (context) => setHostContext(app.getHostContext() ?? context);
+  app.onhostcontextchanged = (context) => updateHostContext(app.getHostContext() ?? context);
   app.ontoolresult = handleToolResult;
   app.onteardown = async () => {
     teardownAll();
@@ -1102,10 +1293,10 @@ async function boot(): Promise<void> {
   const started = performance.now();
   try {
     await app.connect(new HostPostMessageTransport(window.parent, window.parent));
-    setHostContext(app.getHostContext());
+    updateHostContext(app.getHostContext());
     if (!state.token && !state.destroyed) bootTimer = window.setTimeout(() => void recoverBoard(), Math.max(0, BOOTSTRAP_FALLBACK_MS - (performance.now() - started)));
   } catch {
-    showNeedsSelection("无法连接宿主，请重新打开 Agent Team 面板。");
+    showNeedsSelection("chrome.sync.hostUnavailable");
   }
 }
 

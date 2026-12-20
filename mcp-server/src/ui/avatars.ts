@@ -24,6 +24,8 @@ import {
   AVATAR_PACK_LIMITS, type ActivityState, type AvatarAsset, type AvatarBindingSettings, type AvatarConfigScope,
 } from "./contract.js";
 
+import { uiI18n, type UiI18nDescriptor } from "./display-helpers.js";
+
 export const DEFAULT_AVATAR_KEYS = [
   "gemini",
   "claude",
@@ -732,6 +734,23 @@ function autoAccent(key: string): string {
 
 export function fallbackAccent(key: string): string {
   return builtinPreset(key)?.accent ?? autoAccent(key);
+}
+
+const GENERATED_AVATAR_LABEL_KEYS: Readonly<Record<DefaultAvatarKey, string>> = {
+  gemini: "backend.avatarSlot.generated.gemini",
+  claude: "backend.avatarSlot.generated.claude",
+  openai: "backend.avatarSlot.generated.openai",
+  deepseek: "backend.avatarSlot.generated.deepseek",
+  glm: "backend.avatarSlot.generated.glm",
+  qwen: "backend.avatarSlot.generated.qwen",
+  default: "backend.avatarSlot.generated.default",
+};
+
+/** Only describe the built-in label, never a user-supplied override. */
+export function generatedAvatarLabelI18n(key: string, label: string): UiI18nDescriptor | undefined {
+  if (!Object.hasOwn(GENERATED_AVATAR_LABEL_KEYS, key)) return undefined;
+  const preset = key as DefaultAvatarKey;
+  return BUILTIN_BY_KEY[preset].label === label ? uiI18n(GENERATED_AVATAR_LABEL_KEYS[preset]) : undefined;
 }
 
 export function fallbackLabel(key: string): string {

@@ -1,8 +1,8 @@
-# Agent Team UI, Aux Pane Sidecar, and Pixel Avatar Reference
+# Agent Team UI, Aux Pane, and Pixel Avatar Reference
 
-Read this reference when troubleshooting or customizing the `ui://task-board` MCP App, the `team-wake` Aux Pane Web UI Sidecar, or v2 avatar packs.
+Read this reference when troubleshooting or customizing the `ui://task-board` MCP App or v2 avatar packs.
 
-## MCP App task board (`ui://task-board`) & Aux Pane Sidecar
+## MCP App task board (`ui://task-board`) & Aux Pane
 
 Resource `ui://task-board`, name `Agent Team`, MIME
 `text/html;profile=mcp-app`, served through MCP `resources/read` from
@@ -20,7 +20,7 @@ default board. The compact result contains `board_id` and an opaque 43-char
 `_meta.view_token`, or `needs_selection` without a token. Keep the token out of
 model-visible text; the app loads its workspace and board menu privately via
 `team_ui_bootstrap`. Switch among listed projects and boards from the top bar,
-use **显示归档** for history or **重试** to discover again. If there is no board
+use **Show Archived** for history or **Retry** to discover again. If there is no board
 to restore, specify the project and board explicitly in a conversation.
 
 The full page is outside a conversation. It omits `message` and
@@ -30,16 +30,10 @@ Lead contact or fallback to context updates. The relay draft stays editable
 and can be copied into a conversation manually. Live external member actions
 continue to use their existing runtime permissions.
 
-When the `agent-team/team-wake` Sidecar is enabled (`has_web_ui: true`;
-`ui_config.views[0]` declares `path: "/"`,
-`entrypoint: "SIDECAR_UI_ENTRYPOINT_AUX_PANE"` and `title: "Agent Team"`,
-with `ui_config.display_name: "Agent Team"`), the same UI runs persistently in
-the right Aux Pane over loopback HTTP + SSE
-(`127.0.0.1:$ANTIGRAVITY_SIDECAR_WEB_PORT`),
-auto-follows workspace/theme/conversation changes, and exposes read-only
-wide-screen member views (`/member/<boardId>/<memberId>`). Live runtime
-actions (`team_ui_member_action`, `team_ui_task_reassign_retry`,
-`team_ui_member_switch_model`) remain bound to the MCP process view or Lead.
+The MCP App provides both UI entrypoints. When enabled, the
+`agent-team/team-wake` Sidecar runs headlessly (`has_web_ui: false`) for
+automatic wakeups. Its manifest does not declare `ui_config`, so it adds no
+duplicate **Agent Team** menu entry.
 For the experimental install name `rein1t--agent-team`, the corresponding
 unique Sidecar key is `rein1t--agent-team/team-wake`; use it only when actually
 installed under that name and do not configure both keys. Marketplace URL
@@ -52,8 +46,9 @@ the app follows `nextCursor` to merge subsequent bounded pages. In MCP App
 mode, the view polls `team_ui_get_snapshot` every 800ms while visible, pauses
 on `document.hidden`, cancels stale responses, and backs off on failure.
 The hosted app uses MCP `tools/call`, not a CDN. It renders untrusted text as
-`textContent`. When storage is available it remembers display preferences,
-not board data or view tokens. Board selection is scoped to the listed roots.
+`textContent`. When storage is available it remembers display preferences and
+up to 200 dismissed attention signatures (scoped by workspace path, board ID,
+and alert reason), not board snapshots or view tokens. Board selection is scoped to the listed roots.
 Avatar art comes from
 `team_ui_get_avatars` on mounting, board selection or saving avatar settings;
 snapshots omit it. Message an external member only when the snapshot says
@@ -73,6 +68,18 @@ addressed by `ext:<name>` only while its runtime is live. Message edges last
 5s; conflict edges require overlapping scopes of two in-progress tasks. The
 snapshot is read-only.
 
+## Display language & i18n preferences
+
+Under **Settings → Appearance & Avatars**, **Display Language** offers
+**Follow system (Auto)** (`auto`), **简体中文** (`zh-CN`), and **English** (`en`).
+The MCP App and Sidecar share the global preference in
+`~/.gemini/config/agent-team/ui-preferences.json`. The MCP App uses the
+app-only tools `team_ui_preferences_get` and `team_ui_preferences_save`.
+An explicit saved language wins; in Auto, the order is URL `?lang=` →
+`hostContext.locale` → browser languages → `zh-CN` fallback. The local storage
+key `agent-team.locale` caches the effective locale for the first frame only;
+it is not an authoritative preference.
+
 ## Pixel avatar topology & v2 packs
 
 One activity source: `.agent-team/<board_id>/activity.json`. External members
@@ -87,14 +94,14 @@ matching and smooth fallback for stale `activePackId` values (`builtin`,
 merge built-in, global `~/.gemini/config/agent-team/avatars`, and workspace
 `.agent-team/avatars`.
 
-Settings → 外观与头像 provides one active pack selector, nine-state preview,
+**Settings → Appearance & Avatars** provides one active pack selector, nine-state preview,
 and global ZIP import. A successful ZIP import installs the pack globally and
 activates it immediately (`activate: true`); the UI reports that it is enabled
 globally. Packs use `avatar-packs/<id>/pack.json` under either config
-directory; see `AVATAR-PACK-SPEC.md`. An existing project selection still
+directory; see the [avatar pack specification](../../../AVATAR-PACK-SPEC.md). An existing project selection still
 overrides the global one. When you switch to a global or built-in pack,
 the selector asks before clearing the project selection. The separate
-「清除项目单独设置」 button clears it without a second confirmation. Both
+**Clear project override** button clears it without a second confirmation. Both
 actions preserve existing bindings. Member, role and `model:<alias>`
 mappings still work without per-binding controls. Unbound members fall
 back to pack mappings, standard keys and loose assets.
@@ -123,7 +130,7 @@ PNGs and sheets; pixelation needs optional `sharp`.
 
 Lead crown at top, native/external layers below with line-1 teammate short
 names (stripping `ext:`/`native:` and `provider/` prefixes) and line-2
-`原生 ·` / `外部 ·` task subtitles; each node shows its activity indicator and
+`Native · {subject}` / `External · {subject}` task subtitles; each node shows its activity indicator and
 state color. Message edges highlight for 5s with a pixel-envelope flow;
 overlapping write scopes have distinct conflict edges. A full topology card
 opens member detail; in the compact strip, click to focus matching tasks or
@@ -132,17 +139,20 @@ scoped diff. Both details dock beside the board at pane widths of 760px or
 more. In narrower panes they overlay the board and trap focus. Use Escape,
 back or close to return, or click the backdrop in overlay mode. Escape
 first closes an open native select, not the surrounding panel.
-Standalone member windows stay read-only. The top bar switches topology,
-tasks or split mode. At 720px of usable board width, status filters can
-collapse the kanban to one column. Normal refreshes do not replay the motion.
+Standalone member windows stay read-only. The top bar switches between
+**Topology Only**, **Tasks Only**, and **Split View** (or **Topology**,
+**Tasks**, and **Split** in compact mode). At 720px of usable board width,
+status filters can collapse the kanban to one column. Normal refreshes do
+not replay the motion.
 Shared transitions are instant with keyboard navigation, reduced motion,
 solid-minimal or 4× mode.
 
 ### Optional manual Worktree controls
 
-Settings → 外观与头像 → 显示手动 Worktree 合入控件 is off by default. It is
-a local display preference, not authorization and not a merge command.
-When enabled, external members with owned tasks expose the manual controls
-in member and task details. Select the intended task, preflight conflicts,
-choose Squash or Merge, and confirm. Hiding the controls does not disable
+**Settings → Appearance & Avatars → Show manual worktree merge controls**
+is off by default. It is a local display preference, not authorization and
+not a merge command. When enabled, external members with owned tasks expose
+the manual controls in member and task details. Select the intended task
+and choose **Squash merge** or **Merge commit**. Use **Check conflicts**, then
+**Merge to main workspace** and confirm. Hiding the controls does not disable
 the Lead’s review, preflight or merge tools or change any server checks.

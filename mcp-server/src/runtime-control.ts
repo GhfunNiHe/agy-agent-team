@@ -22,6 +22,7 @@ import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { memberContinuationEvidenceOf, promptTurnBudgetOf, type MemberContinuationEvidence, type MemberPromptTurnBudget } from "./external/member-capabilities.js";
 import { TeamError } from "./types.js";
+import { uiI18n, type UiI18nDescriptor } from "./ui/display-helpers.js";
 import { inspectWorktreeMergeState } from "./worktree-merge.js";
 
 export const RUNTIME_CONTROL_TOOLS: ReadonlySet<string> = new Set([
@@ -130,6 +131,7 @@ export interface RuntimeControlCapabilities {
   readonly connected: boolean;
   readonly available: boolean;
   readonly reason?: RuntimeControlCapabilityReason;
+  readonly reason_i18n?: UiI18nDescriptor;
   readonly instanceId?: string;
   readonly pid?: number;
   readonly port?: number;
@@ -824,6 +826,14 @@ interface RuntimeCapabilityResolution {
   readonly matchingBoards?: readonly RuntimeControlBoardView[];
 }
 
+const CAPABILITY_REASON_KEYS: Readonly<Record<RuntimeControlCapabilityReason, string>> = {
+  offline: "backend.runtimeControl.reason.offline",
+  ambiguous: "backend.runtimeControl.reason.ambiguous",
+  capability_mismatch: "backend.runtimeControl.reason.capability_mismatch",
+  capability_unsupported: "backend.runtimeControl.reason.capability_unsupported",
+  no_match: "backend.runtimeControl.reason.no_match",
+};
+
 function unavailableCapabilities(
   connected: boolean,
   reason: RuntimeControlCapabilityReason,
@@ -832,7 +842,7 @@ function unavailableCapabilities(
   incompatibleInstances?: readonly RuntimeControlCapabilityInstance[],
 ): RuntimeControlCapabilities {
   return {
-    connected, available: false, reason, instances, candidates,
+    connected, available: false, reason, reason_i18n: uiI18n(CAPABILITY_REASON_KEYS[reason]), instances, candidates,
     ...(incompatibleInstances === undefined || incompatibleInstances.length === 0 ? {} : { incompatibleInstances }),
   };
 }
@@ -852,7 +862,7 @@ function connectedCapabilities(
   return {
     connected: true,
     available: extra.reason === undefined,
-    ...(extra.reason === undefined ? {} : { reason: extra.reason }),
+    ...(extra.reason === undefined ? {} : { reason: extra.reason, reason_i18n: uiI18n(CAPABILITY_REASON_KEYS[extra.reason]) }),
     ...(instanceId === undefined ? {} : { instanceId }),
     pid: entry.descriptor.pid,
     port: entry.descriptor.port,
@@ -1054,7 +1064,9 @@ export async function forwardRuntimeControlTool(
   options: RuntimeControlForwardOptions = {},
 ): Promise<Record<string, unknown>> {
   if (!RUNTIME_CONTROL_TOOLS.has(toolName)) {
-    throw new TeamError("TEAM_INVALID_ARGUMENT", `Unsupported runtime control tool: ${toolName}`);
+    throw new TeamError("TEAM_INVALID_ARGUMENT", `Unsupported runtime control tool: ${toolName}`, {
+      message_i18n: uiI18n("backend.runtimeControl.unsupportedTool", { toolName }),
+    });
   }
   let descriptor: RuntimeControlDescriptor | null;
   if (options.boardId !== undefined || options.memberId !== undefined) {
@@ -1080,6 +1092,7 @@ export async function forwardRuntimeControlTool(
         throw new TeamError("TEAM_RUNTIME_UNAVAILABLE", message, {
           runtime_connected: true,
           reason,
+          message_i18n: uiI18n(CAPABILITY_REASON_KEYS[reason]),
           ...(options.boardId === undefined ? {} : { board_id: options.boardId }),
           ...(options.memberId === undefined ? {} : { member_id: options.memberId }),
           ...(capabilities.instanceId === undefined ? {} : { instance_id: capabilities.instanceId }),
@@ -1092,6 +1105,7 @@ export async function forwardRuntimeControlTool(
         "当前无活跃 MCP 运行时，可发给 Lead 重新拉起。",
         {
           runtime_connected: false,
+          message_i18n: uiI18n(CAPABILITY_REASON_KEYS.offline),
           ...(capabilities.instances === undefined ? {} : { instances: capabilities.instances }),
         },
       );
@@ -1104,7 +1118,7 @@ export async function forwardRuntimeControlTool(
     throw new TeamError(
       "TEAM_RUNTIME_UNAVAILABLE",
       "当前无活跃 MCP 运行时，可发给 Lead 重新拉起。",
-      { runtime_connected: false },
+      { runtime_connected: false, message_i18n: uiI18n(CAPABILITY_REASON_KEYS.offline) },
     );
   }
   let response: { status: number; data: Record<string, unknown> };
@@ -1134,6 +1148,7 @@ export async function forwardRuntimeControlTool(
           outcome: "uncertain",
           timed_out: timedOut,
           forwarded: true,
+          message_i18n: uiI18n("backend.runtimeControl.forwardedMergeUncertain"),
           no_auto_retry: true,
           no_force_rollback: true,
           ...(verification === undefined ? {} : { verification }),
@@ -1143,7 +1158,7 @@ export async function forwardRuntimeControlTool(
     throw new TeamError(
       "TEAM_RUNTIME_UNAVAILABLE",
       "当前无活跃 MCP 运行时，可发给 Lead 重新拉起。",
-      { runtime_connected: false },
+      { runtime_connected: false, message_i18n: uiI18n(CAPABILITY_REASON_KEYS.offline) },
     );
   }
 

@@ -1,3 +1,6 @@
+import { setReaderCopy } from "./reading-mode.js";
+import { copyText } from "./view-utils.js";
+import { t } from "./i18n/index.js";
 /*
  * Shared safe Markdown renderer (v0.7.0 M2).
  *
@@ -385,48 +388,6 @@ function icon(pathData: string): SVGSVGElement {
 
 const ICON_COPY = "M6 3h6.5A1.5 1.5 0 0 1 14 4.5V11M10 5H3.5A1.5 1.5 0 0 0 2 6.5V13";
 
-// ── Clipboard: async API first, a hidden textarea only when it is unavailable.
-
-async function copyText(text: string): Promise<boolean> {
-  const clipboard = typeof navigator === "undefined" ? undefined : navigator.clipboard;
-  if (clipboard && typeof clipboard.writeText === "function") {
-    try {
-      await clipboard.writeText(text);
-      return true;
-    } catch {
-      // Permission, insecure origin or a sandboxed frame: fall through.
-    }
-  }
-  // Reuse the transcript's visually-hidden helper: position:fixed keeps this
-  // textarea out of layout, so selecting it cannot shift or scroll the page.
-  const area = el("textarea", "tr-visually-hidden");
-  area.value = text;
-  area.setAttribute("readonly", "");
-  area.setAttribute("tabindex", "-1");
-  const host = document.body;
-  if (!host) return false;
-  const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-  host.append(area);
-  // Focus without scrolling before selecting; some engines scroll a focused
-  // off-screen field into view otherwise.
-  if (typeof area.focus === "function") {
-    try { area.focus({ preventScroll: true }); } catch { /* older browsers: ignore options */ }
-  }
-  if (typeof area.select === "function") area.select();
-  let copied = false;
-  try {
-    copied = typeof document.execCommand === "function" && document.execCommand("copy");
-  } catch {
-    copied = false;
-  }
-  area.remove();
-  // Return keyboard focus to the copy button (or whatever held it before).
-  if (previous !== null && previous !== area && previous.isConnected && typeof previous.focus === "function") {
-    try { previous.focus({ preventScroll: true }); } catch { /* focus may have left the document */ }
-  }
-  return copied;
-}
-
 function blockClass(base: string, compact: boolean): string {
   return compact ? base + " md-compact" : base;
 }
@@ -435,18 +396,19 @@ function codeCard(lang: string, text: string, compact: boolean): HTMLElement {
   const card = el("div", blockClass("tr-code md-code", compact));
   const head = el("div", "tr-code-head md-code-head");
   const kind = el("span", "tr-code-lang md-code-lang");
-  kind.textContent = lang === "" ? "代码" : lang;
+  if (lang === "") setReaderCopy(kind, null, () => t("markdown.codeCard.kindTextContent"));
+  else kind.textContent = lang;
   const button = el("button", "tr-mini-btn md-copy-btn");
   button.type = "button";
-  button.title = "复制代码";
-  button.setAttribute("aria-label", "复制这段代码");
+  setReaderCopy(button, "title", () => t("markdown.codeCard.buttonTitle"));
+  setReaderCopy(button, "aria-label", () => t("markdown.codeCard.setAttribute"));
   const label = el("span", "md-copy-label");
-  label.textContent = "复制";
+  setReaderCopy(label, null, () => t("transcript.copyToolButton.copy"));
   button.append(icon(ICON_COPY), label);
   button.addEventListener("click", () => {
     void copyText(text).then((ok) => {
       if (!button.isConnected) return;
-      setText(label, ok ? "已复制" : "复制失败");
+      setReaderCopy(label, null, () => t(ok ? "transcript.copyToolButton.copyFeedback" : "transcript.copyToolButton.copyFeedback2"));
       button.dataset.tone = ok ? "ok" : "error";
     });
   });
@@ -525,7 +487,7 @@ function truncationNote(shown: number, total: number, compact: boolean): HTMLEle
   const note = el("div", blockClass("md-truncated tr-truncated", compact));
   note.setAttribute("role", "note");
   note.dataset.truncated = "true";
-  note.textContent = "内容较长，已截断：仅显示前 " + shown + " 个字符（原文 " + total + " 个字符）。";
+  setReaderCopy(note, null, () => t("markdown.truncationNote.noteTextContent", { shown, total }));
   return note;
 }
 

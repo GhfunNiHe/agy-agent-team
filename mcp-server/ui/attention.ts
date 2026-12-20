@@ -1,3 +1,5 @@
+import { resolveBackendText } from "./review-sections.js";
+import { getLocale, t, type I18nKey } from "./i18n/index.js";
 import type { UiEvent, UiNode, UiSnapshot, UiTask } from "../src/ui/contract";
 
 /** Only propose a grant when it would actually reopen this member's prompt. */
@@ -7,19 +9,19 @@ export function budgetNotice(snapshot: UiSnapshot, previous: UiSnapshot): string
   const node = fresh.length === 1 ? fresh[0] : undefined;
   const limits = node?.budget_exhausted;
   if (limits?.includes("cost") || limits?.includes("tokens")) {
-    const affected = [limits.includes("tokens") && "Token", limits.includes("cost") && "费用"].filter(Boolean).join("、");
-    return `${affected}预算已达上限或无法核价。仅加轮数不能继续，请让 Lead 核实额度。`;
+    const affected = [limits.includes("tokens") && "Token", limits.includes("cost") && t("attention.budget.cost")].filter(Boolean).join(getLocale() === "en" ? ", " : "、");
+    return t("attention.budget.affected", { limits: affected });
   }
   const step = node?.continue_turn_increment ?? snapshot.continue_turn_increment;
-  return node?.can_continue && step ? `外部队友已达到轮次上限，可增加 ${step} 轮继续。`
-    : "外部队友已达到预算上限，请让 Lead 核对轮次、Token 和费用限额。";
+  return node?.can_continue && step ? t("attention.budget.offerTurns", { turns: step })
+    : t("attention.budget.checkLimits");
 }
 
 export function verifyNotice(snapshot: UiSnapshot, previous: UiSnapshot): string {
   const fresh = snapshot.tasks.filter(task => task.status === "blocked" && task.status_reason === "verify_cmd_failed"
     && !previous.tasks.some(old => old.id === task.id && old.status_reason === "verify_cmd_failed"));
   const failures = fresh.length === 1 ? fresh[0]?.verify_failures : undefined;
-  return `任务 verify_cmd 连续失败${failures ? ` ${failures} 次` : ""}已进入阻塞，请查看验证日志。`;
+  return failures ? t("attention.verify.blockedCount", { count: failures }) : t("attention.verify.blocked");
 }
 
 export type AttentionTarget =
@@ -133,38 +135,72 @@ export function readNodeCompleteness(
   return record.completeness;
 }
 
-const APPROVAL_REASON_RE = /approv|permis|confirm|auth|high.?risk|scope|审批|放行|权限|越界/iu;
+// The snapshot's block_reason / status_reason fields can carry stable reason
+// codes (optionally followed by a detail). Do not classify their translated detail.
+const APPROVAL_REASON_CODES: ReadonlySet<string> = new Set([
+  "approval_required", "approval_pending", "awaiting_approval", "waiting_for_approval", "host_approval",
+  "permission_required", "permission_denied", "permission_pending", "authorization_required",
+  "confirmation_required", "needs_confirmation", "awaiting_confirmation", "awaiting_user_confirmation",
+  "human_confirmation_required", "manual_confirmation_required", "manual_signoff_required", "human_decision_required",
+  "high_risk_operation", "high_risk_confirmation", "high_risk_approval_required",
+]);
+const SCOPE_REASON_CODES: ReadonlySet<string> = new Set([
+  "scope_conflict", "write_scope_conflict", "scope_violation", "write_scope_violation", "out_of_scope",
+]);
+// Historical snapshots can still contain only display text.
+const LEGACY_APPROVAL_REASON_RE = /approv|permis|confirm|auth|high.?risk|sign[ -]?off|审批|放行|权限|人工确认|高危/iu;
+const LEGACY_SCOPE_REASON_RE = /scope|越界|写域/iu;
+const LEGACY_CONFIRM_LOCATION_RE = /Lead\s*对话|宿主审批窗口|\blead\s+(?:conversation|chat|dialog(?:ue)?)\b|\bhost\s+(?:approval|permission|confirmation)\s+(?:window|dialog(?:ue)?|prompt)\b/iu;
 const TURN_RATIO_RE = /(\d{1,4}\s*\/\s*\d{1,4})/u;
 
 /** Where an approver confirms a permission/high-risk request; never a one-click grant. */
-const CONFIRM_HINT = "请在 Lead 对话或宿主审批窗口确认";
-
 /** Appends the confirmation location unless the reason already names a concrete place. */
 function withConfirmHint(reason: string): string {
-  if (/Lead\s*对话|宿主审批窗口/u.test(reason)) return reason;
+  if (LEGACY_CONFIRM_LOCATION_RE.test(reason)) return reason;
   const trimmed = reason.replace(/[\s。；，,;]+$/u, "");
-  return `${trimmed}，${CONFIRM_HINT}`;
+  return trimmed + (getLocale() === "en" ? ". " : "，") + t("attention.confirm.location");
 }
 
-function isApprovalReason(reason: string | undefined): boolean {
-  return typeof reason === "string" && reason.length > 0 && APPROVAL_REASON_RE.test(reason);
+function isApprovalReason(reason: string | undefined, scopeWarning = false): boolean {
+  if (typeof reason !== "string" || reason.length === 0) return false;
+  const code = /^\s*([a-z][a-z\d_-]*)(?=\s*(?:[:：]|$))/iu.exec(reason)?.[1]?.toLowerCase().replace(/-/gu, "_") ?? "";
+  if (APPROVAL_REASON_CODES.has(code)) return true;
+  // The explicit scope-warning flag proves an advisory overlap, not a request
+  // for permission. Without it, preserve the legacy scope-block treatment.
+  if (SCOPE_REASON_CODES.has(code)) return !scopeWarning;
+  return LEGACY_APPROVAL_REASON_RE.test(reason) || (!scopeWarning && LEGACY_SCOPE_REASON_RE.test(reason));
 }
 
 /** Extract the most specific single-line error or block reason for a member node. */
 export function extractNodeErrorSummary(node: UiNode): string {
-  if (node.block_reason && node.block_reason.trim()) return node.block_reason.trim();
+  return nodeErrorDetail(node, true) || t(node.can_continue ? "attention.member.canContinue" : "attention.member.interrupted");
+}
+
+export function displayBlockReason(node: UiNode): string {
+  const wire = node as UiNode & { block_reason_i18n?: unknown; reason_i18n?: unknown };
+  return resolveBackendText(wire.block_reason_i18n ?? wire.reason_i18n, node.block_reason?.trim() ?? "");
+}
+
+function displayTaskReason(task: UiTask): string {
+  return resolveBackendText((task as UiTask & { status_reason_i18n?: unknown }).status_reason_i18n, task.status_reason ?? "");
+}
+
+function nodeErrorDetail(node: UiNode, display = false): string {
+  const reason = display ? displayBlockReason(node) : node.block_reason?.trim();
+  if (reason) return reason;
   const logs = Array.isArray(node.logs) ? node.logs : [];
   for (let i = logs.length - 1; i >= 0; i -= 1) {
     const entry = logs[i];
     if (entry && (entry.state === "error" || entry.state === "blocked") && entry.label?.trim()) {
-      return entry.label.trim();
+      return display ? resolveBackendText((entry as typeof entry & { label_i18n?: unknown }).label_i18n, entry.label.trim()) : entry.label.trim();
     }
   }
   for (let i = logs.length - 1; i >= 0; i -= 1) {
     const label = logs[i]?.label?.trim();
-    if (label) return label;
+    const log = logs[i];
+    if (label) return display ? resolveBackendText((log as { label_i18n?: unknown } | undefined)?.label_i18n, label) : label;
   }
-  return node.can_continue ? "可续跑或发送纠偏指令" : "执行已中断，点击查看详情与关联任务";
+  return "";
 }
 
 function findOwnerNode(task: UiTask, nodes: readonly UiNode[]): UiNode | undefined {
@@ -182,14 +218,14 @@ const KNOWN_TASK_STATUSES: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * True only when the snapshot proves a historical external error node has no real
+ * True only when the snapshot proves a historical external error or blocked node has no real
  * action left and no unfinished linked task, so its node-level P2 would only
  * repeat a dead "立即介入" call to action. Any missing or unverifiable evidence
  * (runtime disconnected, missing capability, truncated task list, unknown
  * association) conservatively keeps the node-level P2.
  */
 function isInactiveHistoricalErrorNode(node: UiNode, snapshot: UiSnapshot): boolean {
-  if (node.kind !== "external" || node.state !== "error") return false;
+  if (node.kind !== "external" || (node.state !== "error" && node.state !== "blocked")) return false;
   // Capability flags are only authoritative when the runtime channel explicitly reported connected.
   if (snapshot.runtime_connected !== true) return false;
   // Missing can_message is unknown, not proof that the member cannot be messaged.
@@ -248,6 +284,10 @@ function isInactiveHistoricalErrorNode(node: UiNode, snapshot: UiSnapshot): bool
   return true;
 }
 
+export function attentionScopePrefix(workspaceRoot: string, boardId: string): string {
+  return JSON.stringify([workspaceRoot, boardId]) + "|";
+}
+
 /**
  * Aggregate prioritized Human-on-the-Loop interrupt items from the current snapshot.
  * Ordering: P0 (permission/high-risk) > P1 (draft plan) > P2 (blocked/interrupted/error).
@@ -256,7 +296,7 @@ export function collectAttentionItems(snapshot: UiSnapshot | null, scope?: Atten
   if (!snapshot) return [];
   // Scope every signature by project + board so dismissing an alert in one project
   // can never hide the same node/task ID in another project or board.
-  const prefix = JSON.stringify([scope?.workspaceRoot ?? "", scope?.boardId || snapshot.board_id || ""]) + "|";
+  const prefix = attentionScopePrefix(scope?.workspaceRoot ?? "", scope?.boardId || snapshot.board_id || "");
   const items: AttentionItem[] = [];
   const seenNodes = new Set<string>();
   const seenTasks = new Set<string>();
@@ -265,45 +305,45 @@ export function collectAttentionItems(snapshot: UiSnapshot | null, scope?: Atten
   for (const node of snapshot.nodes) {
     if (node.state === "blocked" && isApprovalReason(node.block_reason)) {
       seenNodes.add(node.id);
-      const detail = withConfirmHint(node.block_reason || "等待人工确认高危操作或工具权限");
+      const detail = withConfirmHint(displayBlockReason(node) || t("attention.confirm.memberReason"));
       items.push({
         id: `p0:node:${node.id}`,
-        signature: `${prefix}p0:node:${node.id}:${node.updated_at ?? ""}:${detail}`,
+        signature: `${prefix}p0:node:${node.id}:${node.block_reason ?? ""}`,
         priority: 0,
         priorityLabel: "P0",
         tone: "rose",
-        title: `${node.label} 待权限确认`,
+        title: t("attention.confirm.memberTitle", { member: node.label }),
         detail,
-        actionLabel: "查看原因",
+        actionLabel: t("attention.confirm.viewReason"),
         target: { kind: "member", memberId: node.id },
       });
     }
   }
   for (const task of snapshot.tasks) {
     const scopeBlocked = task.has_scope_conflict === true && task.status !== "completed";
-    const approvalBlocked = task.status === "blocked" && isApprovalReason(task.status_reason);
+    const approvalBlocked = task.status === "blocked" && isApprovalReason(task.status_reason, scopeBlocked);
     if (scopeBlocked || approvalBlocked) {
       seenTasks.add(task.id);
       const owner = findOwnerNode(task, snapshot.nodes);
       if (owner) seenNodes.add(owner.id);
       // A scope overlap is an advisory warning, never a confirmed interception, so
       // only the approval case may state that a human decision is pending.
-      const ownerNote = owner ? `负责人：${owner.label}` : "";
-      const reason = task.status_reason || ownerNote;
+      const ownerNote = owner ? t("attention.task.owner", { member: owner.label }) : "";
+      const reason = displayTaskReason(task) || ownerNote;
       const detail = approvalBlocked
-        ? withConfirmHint(reason || "需人工确认后继续")
-        : [reason, "写域与其他任务存在 advisory 重叠告警，请查看详情核对"].filter(Boolean).join("；");
+        ? withConfirmHint(reason || t("attention.confirm.taskReason"))
+        : [reason, t("attention.task.scopeDetail")].filter(Boolean).join(getLocale() === "en" ? "; " : "；");
       items.push({
         id: `p0:task:${task.id}`,
-        signature: `${prefix}p0:task:${task.id}:r${task.revision ?? 0}:${detail}`,
+        signature: `${prefix}p0:task:${task.id}:r${task.revision ?? 0}:${JSON.stringify([approvalBlocked, task.status_reason, owner?.label])}`,
         priority: 0,
         priorityLabel: "P0",
         tone: "rose",
         title: approvalBlocked
-          ? `任务 ${task.subject} 等待权限确认`
-          : `任务 ${task.subject} 存在写域冲突告警`,
+          ? t("attention.confirm.taskTitle", { task: task.subject })
+          : t("attention.task.scopeWarning", { task: task.subject }),
         detail,
-        actionLabel: "查看原因",
+        actionLabel: t("attention.confirm.viewReason"),
         target: owner ? { kind: "member", memberId: owner.id } : { kind: "task", taskId: task.id },
       });
     }
@@ -317,9 +357,9 @@ export function collectAttentionItems(snapshot: UiSnapshot | null, scope?: Atten
       priority: 1,
       priorityLabel: "P1",
       tone: "amber",
-      title: `计划草稿 v${snapshot.plan.revision} 待审批`,
-      detail: `${snapshot.plan.task_count} 项任务待在 Lead 对话中确认（批准仅创建任务，不会自动开始执行）`,
-      actionLabel: "查看计划",
+      title: t("attention.plan.title", { revision: snapshot.plan.revision }),
+      detail: t("attention.plan.detail", { count: snapshot.plan.task_count }),
+      actionLabel: t("attention.plan.view"),
       target: { kind: "plan" },
     });
   }
@@ -331,20 +371,21 @@ export function collectAttentionItems(snapshot: UiSnapshot | null, scope?: Atten
     seenTasks.add(task.id);
     const owner = findOwnerNode(task, snapshot.nodes);
     if (owner) seenNodes.add(owner.id);
+    const ownerError = owner ? nodeErrorDetail(owner) : "";
     const reason = task.status_reason
-      || (task.verify_failures ? `verify 连续失败 ${task.verify_failures} 次` : "")
+      || (task.verify_failures ? t("attention.verify.failures", { count: task.verify_failures }) : "")
       || (owner ? extractNodeErrorSummary(owner) : "")
-      || (task.status === "interrupted" ? "执行已中断，等待恢复或重试" : "任务处于阻塞状态");
+      || (task.status === "interrupted" ? t("attention.task.interruptedDetail") : t("attention.task.blockedDetail"));
     const detail = owner ? `${owner.label} · ${reason}` : reason;
     items.push({
       id: `p2:task:${task.id}`,
-      signature: `${prefix}p2:task:${task.id}:r${task.revision ?? 0}:${task.status}:${reason}`,
+      signature: `${prefix}p2:task:${task.id}:r${task.revision ?? 0}:${task.status}:${JSON.stringify([task.status_reason, task.verify_failures, ownerError, owner?.can_continue])}`,
       priority: 2,
       priorityLabel: "P2",
       tone: "amber",
-      title: `${task.status === "interrupted" ? "任务已中断" : "任务已阻塞"}：${task.subject}`,
+      title: t(task.status === "interrupted" ? "attention.task.interruptedTitle" : "attention.task.blockedTitle", { task: task.subject }),
       detail,
-      actionLabel: "立即介入",
+      actionLabel: t("attention.intervene"),
       target: owner ? { kind: "member", memberId: owner.id } : { kind: "task", taskId: task.id },
     });
   }
@@ -352,20 +393,20 @@ export function collectAttentionItems(snapshot: UiSnapshot | null, scope?: Atten
   for (const node of snapshot.nodes) {
     if (seenNodes.has(node.id)) continue;
     if (node.state !== "blocked" && node.state !== "error") continue;
-    // P-3: a historical external error node with no action and no unfinished linked task
+    // A historical external error or block with no action and no unfinished linked task
     // keeps its record/logs but no longer raises a dead "立即介入" P2.
     if (isInactiveHistoricalErrorNode(node, snapshot)) continue;
     seenNodes.add(node.id);
     const detail = extractNodeErrorSummary(node);
     items.push({
       id: `p2:node:${node.id}`,
-      signature: `${prefix}p2:node:${node.id}:${node.state}:${node.updated_at ?? ""}:${detail}`,
+      signature: `${prefix}p2:node:${node.id}:${node.state}:${JSON.stringify([nodeErrorDetail(node), node.can_continue])}`,
       priority: 2,
       priorityLabel: "P2",
       tone: "amber",
-      title: `${node.label} ${node.state === "error" ? "发生异常" : "已阻塞"}`,
+      title: t(node.state === "error" ? "attention.member.errorTitle" : "attention.member.blockedTitle", { member: node.label }),
       detail,
-      actionLabel: "立即介入",
+      actionLabel: t("attention.intervene"),
       target: { kind: "member", memberId: node.id },
     });
   }
@@ -408,10 +449,14 @@ export function collectDismissSignatures(
 
 export type ActivityFilterMode = "all" | "lead" | "others";
 
-export const ACTIVITY_FILTER_OPTIONS: ReadonlyArray<{ readonly id: ActivityFilterMode; readonly label: string }> = [
-  { id: "all", label: "全部" },
-  { id: "lead", label: "Team Lead" },
-  { id: "others", label: "其他" },
+export const ACTIVITY_FILTER_OPTIONS: ReadonlyArray<{
+  readonly id: ActivityFilterMode;
+  readonly labelKey: I18nKey;
+  readonly label: string;
+}> = [
+  { id: "all", labelKey: "board.filter.all", get label() { return t(this.labelKey); } },
+  { id: "lead", labelKey: "attention.activity.lead", get label() { return t(this.labelKey); } },
+  { id: "others", labelKey: "attention.activity.others", get label() { return t(this.labelKey); } },
 ];
 
 /** Filter live activity events by fixed 3-bucket role filter ("all" | "lead" | "others"). */

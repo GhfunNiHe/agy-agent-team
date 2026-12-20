@@ -1,6 +1,10 @@
+import { backendMessage } from "./snapshot-reader.js";
+import { refreshReaderCopy, setReaderCopy } from "./reading-mode.js";
+import { t } from "./i18n/index.js";
 /** Per-file unified diff reader. Network, cache and editor URLs belong to the host. */
 export interface DiffViewOptions {
   compact?: boolean;
+  hideTitle?: boolean;
   openFile?: (filePath: string) => void;
   onSelectFile?: (filePath: string) => void;
   loadFile?: (filePath: string) => Promise<unknown>;
@@ -9,6 +13,7 @@ export interface DiffViewOptions {
 }
 
 export interface DiffView {
+  refreshLocale: () => void;
   element: HTMLElement;
   setPayload: (payload: unknown) => void;
   reveal: (filePath: string) => void;
@@ -37,9 +42,9 @@ function string(value: unknown): string { return typeof value === "string" ? val
 /** Fixed summary limits are not Git failures and do not become retry actions. */
 export function diffCoverageNote(payload: Payload): string {
   return [
-    payload.scopes_omitted === true && "汇总未覆盖全部写域，不能据此判断其他写域是否有变更。",
-    payload.files_omitted === true && "文件列表有省略，Git 状态仅返回前 200 项。",
-    payload.directories_collapsed === true && "未跟踪目录已折叠，目录内文件未逐项列出。",
+    payload.scopes_omitted === true && t("diff.diffCoverageNote.copy"),
+    payload.files_omitted === true && t("diff.diffCoverageNote.copy2"),
+    payload.directories_collapsed === true && t("diff.diffCoverageNote.copy3"),
   ].filter(Boolean).join("");
 }
 
@@ -128,7 +133,7 @@ function parsePatch(patch: string, truncated: boolean) {
       file.consistent &&= destination === "b/" + file.path;
     }
     if (syntax.startsWith("Binary files ") || syntax === "GIT binary patch") {
-      file.lines.push({ kind: "binary", text: "二进制文件，无法显示文本 Diff。" });
+      file.lines.push({ kind: "binary", text: t("diff.parsePatch.text") });
       binary = true;
     } else if (syntax && !/^(?:index |--- |\+\+\+ )/u.test(syntax)) {
       file.lines.push({ kind: "meta", text: syntax });
@@ -221,7 +226,7 @@ function summarize(payload: Payload) {
   const stats = statCounts(stat);
   // The two Git invocations can abbreviate the same path differently. Never
   // attribute a single row to both parts if the stat is ambiguous or capped.
-  if (splitPatch && (!stats.total || stat.endsWith("… (stat 已截断)")
+  if (splitPatch && (!stats.total || payload.stat_truncated === true || /… \(stat 已截断\)$/u.test(stat)
     || stats.names.some(aliases => aliases.some(name => name.startsWith("..."))))) {
     stats.paths.clear();
     stats.total = undefined;
@@ -236,8 +241,7 @@ function summarize(payload: Payload) {
     // seen in the index diff can appear again after the summary byte limit.
     const incomplete = payload.truncated === true && !directory
       && (patch ? splitPatch || path === incompletePath : badge !== "??");
-    files.set(path, { path, status: badge, patch, directory, incomplete, counts: (!incomplete ? patch : undefined)
-      ?? stats.paths.get(path) ?? (badge === "??" ? { additions: 0, deletions: 0 } : undefined) });
+    files.set(path, { path, status: badge, patch, directory, incomplete, counts: (!incomplete ? patch : undefined) ?? stats.paths.get(path) });
   };
   if (Array.isArray(payload.files)) for (const rawFile of payload.files) {
     const file = record(rawFile);
@@ -245,11 +249,15 @@ function summarize(payload: Payload) {
   }
   for (const section of sections) add(section.path, section.status);
   const knownStats = new Set(stats.names.map(aliases => aliases.find(path => files.has(path))));
-  const unknown = [...files.values()].filter(file => file.counts === undefined);
+  // A status-only untracked entry has no line counts of its own and does not
+  // contribute to Git's patch/stat totals.
+  const entries = [...files.values()];
+  const diffFiles = entries.filter(file => file.status !== "??" || file.patch || knownStats.has(file.path) || file.counts);
+  const unknown = diffFiles.filter(file => file.counts === undefined);
   const total = !knownStats.has(undefined) && unknown.every(file => knownStats.has(file.path)) ? stats.total : undefined;
   if (total && unknown.length === 1 && unknown[0]) {
     const counts = { ...total };
-    for (const file of files.values()) {
+    for (const file of diffFiles) {
       counts.additions -= file.counts?.additions ?? 0;
       counts.deletions -= file.counts?.deletions ?? 0;
     }
@@ -259,7 +267,7 @@ function summarize(payload: Payload) {
   // Older hosts omitted the file list. Show the first Git header as a
   // diagnostic without putting the original patch in the compact overview.
   const legacyHeader = !Array.isArray(payload.files) ? sections[0]?.header : undefined;
-  return { files: [...files.values()], total, legacyHeader, splitPatch };
+  return { files: entries, diffFiles, total, legacyHeader, splitPatch };
 }
 
 function element<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, value?: string): HTMLElementTagNameMap[K] {
@@ -292,17 +300,18 @@ function signed(value: number | undefined, sign: string, partial?: number): stri
   return value !== undefined ? sign + String(value) : partial !== undefined ? sign + String(partial) + "…" : sign + "?";
 }
 
-function fileMetadata(file: FileDiff): { status: HTMLElement; counts: HTMLElement; updateCounts: () => void } {
+function fileMetadata(file: FileDiff, exactCountsOnly = false): { status: HTMLElement; counts: HTMLElement; updateCounts: () => void } {
   const status = element("span", "diff-file-status", file.status);
   status.dataset.diffStatus = file.status;
-  const labels: Record<Status, string> = { M: "已修改", A: "已新增", D: "已删除", R: "已重命名", "??": "未跟踪" };
-  status.title = labels[file.status];
+  const labels = { M: "diff.fileMetadata.m", A: "diff.fileMetadata.a", D: "diff.fileMetadata.d", R: "diff.fileMetadata.r", "??": "diff.fileMetadata.message" } as const;
+  setReaderCopy(status, "title", () => t(labels[file.status]));
   const plus = element("span", "diff-file-additions");
   const minus = element("span", "diff-file-deletions");
   const counts = element("span", "diff-file-counts");
   const updateCounts = (): void => {
-    plus.textContent = signed(file.counts?.additions, "+", file.patch?.additions);
-    minus.textContent = signed(file.counts?.deletions, "−", file.patch?.deletions);
+    counts.hidden = exactCountsOnly && file.counts === undefined;
+    plus.textContent = counts.hidden ? "" : signed(file.counts?.additions, "+", file.patch?.additions);
+    minus.textContent = counts.hidden ? "" : signed(file.counts?.deletions, "−", file.patch?.deletions);
   };
   updateCounts();
   counts.append(plus, minus);
@@ -316,32 +325,40 @@ export function createDiffView(initialPayload: unknown, options: DiffViewOptions
   const root = element("section", "diff-view diff-scroll");
   root.dataset.diffMode = options.compact ? "compact" : "full";
   root.dataset.diffWrap = "false";
-  root.setAttribute("aria-label", options.compact ? "变更 Diff 概览" : "按文件变更 Diff");
+  setReaderCopy(root, "aria-label", () => options.compact ? t("diff.createDiffView.setAttribute") : t("diff.createDiffView.setAttribute2"));
   const prefix = "diff-view-" + (++nextViewId) + "-file-";
   const overview = element("div", "diff-overview");
+  const bar = element("div", "diff-overview-bar");
   const stats = element("div", "diff-overview-stats");
-  const stat = (name: string, label: string): HTMLElement => {
+  const stat = (name: string, label: () => string): HTMLElement => {
     const result = element("strong", "diff-stat-value diff-stat-" + name);
     result.dataset.diffStat = name;
     result.dataset.diffStatValue = name;
     const item = element("span", "diff-stat-item");
-    item.append(element("span", "diff-stat-label", label), result);
+    item.append(setReaderCopy(element("span", "diff-stat-label"), null, label), result);
     stats.append(item);
     return result;
   };
-  const filesStat = stat("files", "文件"), plusStat = stat("additions", "新增"), minusStat = stat("deletions", "删除");
+  const filesStat = stat("files", () => t("diff.createDiffView.filesStat")), plusStat = stat("additions", () => t("diff.createDiffView.plusStat")), minusStat = stat("deletions", () => t("diff.createDiffView.minusStat"));
   const summaryNote = element("p", "diff-truncated-note");
   const legacyHeader = element("code", "diff-legacy-header");
-  overview.append(element("h3", "diff-overview-title", "变更 Diff"), stats, summaryNote, legacyHeader);
+  if (!options.hideTitle) overview.append(setReaderCopy(element("h3", "diff-overview-title"), null, () => t("drawer.buildTaskDetail.diffSection")));
+  bar.append(stats);
+  overview.append(bar, summaryNote, legacyHeader);
   root.append(overview);
 
-  const directory = element("ul", "diff-file-nav-list");
+  const directoryDetails = element("details", "diff-file-nav-details");
+  const directorySummary = element("summary", "diff-file-nav-summary");
+  const directory = element("nav", "diff-file-nav");
+  const filter = element("input", "diff-file-nav-filter");
+  const emptyFilter = setReaderCopy(element("p", "diff-file-nav-empty"), null, () => t("diff.fileDirectory.noMatches"));
+  const groups = new Map<string, { section: HTMLElement; list: HTMLUListElement; entries: { searchPath: string; row: HTMLLIElement }[] }>();
   const list = element("div", "diff-files");
   const cards = new Map<string, FileCard>();
   const expanded = new Map<string, boolean>();
   let generation = 0, destroyed = false;
   let detachWrapPreference: (() => void) | undefined;
-  let files: FileDiff[] = [];
+  let files: FileDiff[] = [], diffFiles: FileDiff[] = [];
   let total: Counts | undefined;
   let coverageNote = "";
   const hostCurrent = (): boolean => !destroyed && (options.isRequestCurrent?.(options.requestKey ?? "") ?? true);
@@ -354,11 +371,26 @@ export function createDiffView(initialPayload: unknown, options: DiffViewOptions
     card.element.focus?.({ preventScroll: true });
   }
 
+  function filterDirectory(): void {
+    const query = filter.hidden ? "" : filter.value.trim().toLowerCase();
+    let hasMatches = false;
+    for (const { section, entries } of groups.values()) {
+      let groupMatches = false;
+      for (const { row, searchPath } of entries) {
+        row.hidden = !searchPath.includes(query);
+        groupMatches ||= !row.hidden;
+      }
+      section.hidden = !groupMatches;
+      hasMatches ||= groupMatches;
+    }
+    emptyFilter.hidden = !query || hasMatches;
+  }
+
   if (!options.compact) {
     const controls = element("div", "diff-toolbar");
     controls.setAttribute("role", "group");
-    controls.setAttribute("aria-label", "Diff 阅读控制");
-    const wrapButton = button("自动换行", "diff-wrap-toggle", "toggle-wrap");
+    setReaderCopy(controls, "aria-label", () => t("diff.createDiffView.setAttribute3"));
+    const wrapButton = setReaderCopy(button("", "diff-wrap-toggle", "toggle-wrap"), null, () => t("diff.createDiffView.wrapButton"));
     const narrow = globalThis.matchMedia?.("(max-width: 680px)");
     let preference: boolean | undefined;
     const shouldWrap = (): boolean => preference ?? narrow?.matches ?? false;
@@ -366,7 +398,7 @@ export function createDiffView(initialPayload: unknown, options: DiffViewOptions
       if (destroyed) return;
       const wrap = shouldWrap();
       wrapButton.setAttribute("aria-pressed", String(wrap));
-      wrapButton.title = wrap ? "切换为横向滚动" : "切换为自动换行";
+      setReaderCopy(wrapButton, "title", () => wrap ? t("diff.syncWrap.wrapButtonTitle") : t("diff.syncWrap.wrapButtonTitle2"));
       root.dataset.diffWrap = String(wrap);
       root.classList.toggle("diff-wrap", wrap);
       root.classList.toggle("diff-scroll", !wrap);
@@ -378,33 +410,38 @@ export function createDiffView(initialPayload: unknown, options: DiffViewOptions
       preference = !shouldWrap();
       syncWrap();
     });
-    const expand = button("全部展开", "diff-expand-all", "expand-all");
-    const collapse = button("全部折叠", "diff-collapse-all", "collapse-all");
+    const expand = setReaderCopy(button("", "diff-expand-all", "expand-all"), null, () => t("diff.createDiffView.expand"));
+    const collapse = setReaderCopy(button("", "diff-collapse-all", "collapse-all"), null, () => t("diff.createDiffView.collapse"));
     expand.addEventListener("click", () => { for (const card of cards.values()) card.setOpen(true); });
     collapse.addEventListener("click", () => { for (const card of cards.values()) card.setOpen(false); });
     controls.append(wrapButton, expand, collapse);
-    const nav = element("nav", "diff-file-nav");
-    nav.setAttribute("aria-label", "变更文件目录");
-    nav.append(directory);
-    root.append(controls, nav);
+    bar.append(controls);
+    filter.type = "search";
+    setReaderCopy(filter, "aria-label", () => t("diff.fileDirectory.filter"));
+    setReaderCopy(filter, "placeholder", () => t("diff.fileDirectory.filter"));
+    filter.addEventListener("input", filterDirectory);
+    setReaderCopy(directory, "aria-label", () => t("diff.createDiffView.setAttribute4"));
+    directoryDetails.append(directorySummary, filter, directory, emptyFilter);
+    root.append(directoryDetails);
   }
   root.append(list);
 
   function updateStats(): void {
     if (coverageNote) {
       // Patch headers may add paths, but cannot prove the status list is complete.
-      filesStat.textContent = `已列 ${files.length} 项`;
+      setReaderCopy(filesStat, null, () => t("diff.updateStats.filesStatTextContent", { filesCount: files.length }));
       plusStat.textContent = "+?";
       minusStat.textContent = "−?";
       return;
     }
+    setReaderCopy(filesStat, null, null);
     filesStat.textContent = String(files.length);
     const sum = { additions: 0, deletions: 0 };
-    for (const file of files) {
+    for (const file of diffFiles) {
       sum.additions += file.counts?.additions ?? file.patch?.additions ?? 0;
       sum.deletions += file.counts?.deletions ?? file.patch?.deletions ?? 0;
     }
-    const exact = files.every(file => file.counts !== undefined) ? sum
+    const exact = diffFiles.every(file => file.counts !== undefined) ? sum
       : total && total.additions >= sum.additions && total.deletions >= sum.deletions ? total : undefined;
     plusStat.textContent = signed(exact?.additions, "+", sum.additions);
     minusStat.textContent = signed(exact?.deletions, "−", sum.deletions);
@@ -413,8 +450,8 @@ export function createDiffView(initialPayload: unknown, options: DiffViewOptions
   function editorButton(file: FileDiff): HTMLButtonElement {
     const open = button("↗", "diff-file-editor", "open-editor");
     open.dataset.filePath = file.path;
-    open.title = "在编辑器中打开 " + file.path;
-    open.setAttribute("aria-label", open.title);
+    setReaderCopy(open, "title", () => t("diff.editorButton.openTitle", { path: file.path }));
+    setReaderCopy(open, "aria-label", () => t("diff.editorButton.openTitle", { path: file.path }));
     open.disabled = !options.openFile;
     open.addEventListener("click", () => { if (hostCurrent()) options.openFile?.(file.path); });
     return open;
@@ -427,12 +464,12 @@ export function createDiffView(initialPayload: unknown, options: DiffViewOptions
     name.dataset.filePath = file.path;
     name.dataset.status = file.status;
     if (select) {
-      name.setAttribute("aria-label", "查看 " + file.path + " 的 Diff");
+      setReaderCopy(name, "aria-label", () => t("diff.appendCompact.setAttribute", { path: file.path }));
       name.addEventListener("click", () => { if (hostCurrent()) select(file.path); });
     }
     name.append(status, element("span", "diff-file-path", file.path), counts);
     // Keep the two-column layout without offering an editor action for a directory.
-    list.append(file.directory ? element("span", "diff-file-kind", "目录") : editorButton(file), name);
+    list.append(file.directory ? setReaderCopy(element("span", "diff-file-kind", ""), null, () => t("diff.appendCompact.fileKind")) : editorButton(file), name);
   }
 
   function appendCard(file: FileDiff, index: number, splitPatch: boolean): void {
@@ -442,6 +479,7 @@ export function createDiffView(initialPayload: unknown, options: DiffViewOptions
     card.dataset.status = file.status;
     card.tabIndex = -1;
     const { status, counts, updateCounts } = fileMetadata(file);
+    const updateDirectoryCounts = appendDirectoryEntry(file, card.id);
     const heading = element("h4", "diff-file-path", file.path);
     heading.id = card.id + "-heading";
     card.setAttribute("aria-labelledby", heading.id);
@@ -455,7 +493,7 @@ export function createDiffView(initialPayload: unknown, options: DiffViewOptions
     const content = element("div", "diff-file-lines");
     content.tabIndex = 0;
     content.setAttribute("role", "region");
-    content.setAttribute("aria-label", file.path + " 的逐行 Diff（旧行号、新行号）");
+    setReaderCopy(content, "aria-label", () => t("diff.appendCard.setAttribute", { path: file.path }));
     const message = element("p", "diff-file-load-message");
     message.setAttribute("role", "status");
     body.append(content, message);
@@ -468,26 +506,25 @@ export function createDiffView(initialPayload: unknown, options: DiffViewOptions
       content.hidden = !(file.patch?.lines.length);
     }
     paint();
-    if (file.directory) message.textContent = "未跟踪目录，目录内文件已折叠。";
-    else if (file.status === "??" && !file.patch) message.textContent = "未跟踪文件，没有对应的 Git 补丁。";
-    else if (file.incomplete && !file.patch) message.textContent = "此文件未包含在汇总 Diff 中。";
-    else if (file.incomplete) message.textContent = splitPatch
-      ? "汇总已截断，此文件可能缺少暂存或工作区变更。" : "此文件预览已截断。";
-    else if (content.hidden) message.textContent = "此文件没有可显示的文本变更。";
+    if (file.directory) setReaderCopy(message, null, () => t("diff.appendCard.messageTextContent"));
+    else if (file.status === "??" && !file.patch) setReaderCopy(message, null, () => t("diff.appendCard.messageTextContent2"));
+    else if (file.incomplete && !file.patch) setReaderCopy(message, null, () => t("diff.appendCard.messageTextContent3"));
+    else if (file.incomplete) setReaderCopy(message, null, () => splitPatch
+      ? t("diff.appendCard.messageTextContent4") : t("diff.appendCard.messageTextContent5"));
+    else if (content.hidden) setReaderCopy(message, null, () => t("diff.appendCard.messageTextContent6"));
 
     const loader = options.loadFile;
     if (file.incomplete && loader) {
-      const load = button("按需加载此文件 Diff", "diff-file-load", "load-file");
+      const load = setReaderCopy(button("", "diff-file-load", "load-file"), null, () => t("diff.appendCard.load"));
       load.dataset.filePath = file.path;
-      const loadLabel = "按需加载 " + file.path + " 的 Diff";
-      load.setAttribute("aria-label", loadLabel);
-      const fail = (copy: string): void => {
+      setReaderCopy(load, "aria-label", () => t("diff.appendCard.loadFileAria", { path: file.path }));
+      const fail = (copy: () => string): void => {
         card.dataset.diffLoadState = "error";
         content.removeAttribute("aria-busy");
         load.removeAttribute("aria-disabled");
-        load.textContent = "重试加载此文件 Diff";
-        load.setAttribute("aria-label", "重试加载 " + file.path + " 的 Diff");
-        message.textContent = copy;
+        setReaderCopy(load, null, () => t("diff.fail.loadTextContent"));
+        setReaderCopy(load, "aria-label", () => t("diff.fail.setAttribute", { path: file.path }));
+        setReaderCopy(message, null, copy);
       };
       load.addEventListener("click", async () => {
         if (!hostCurrent() || card.dataset.diffLoadState === "loading" || card.dataset.diffLoadState === "loaded") return;
@@ -496,16 +533,19 @@ export function createDiffView(initialPayload: unknown, options: DiffViewOptions
         card.dataset.diffLoadState = "loading";
         load.setAttribute("aria-disabled", "true");
         content.setAttribute("aria-busy", "true");
-        message.textContent = "正在加载 Diff…";
+        setReaderCopy(message, null, () => t("diff.appendCard.messageTextContent7"));
         try {
           const reply = await loader(file.path);
           if (!applies()) return;
           const detail = payloadOf(reply);
-          if (detail.file_path !== file.path) { fail("Diff 响应未匹配请求文件，请重试。"); return; }
-          if (record(reply)?.isError === true || detail.available === false) { fail("加载 Diff 失败，请重试。"); return; }
+          if (detail.file_path !== file.path) { fail(() => t("diff.appendCard.fail")); return; }
+          if (record(reply)?.isError === true || detail.available === false) {
+            fail(() => backendMessage(detail.error, backendMessage(detail, t("diff.appendCard.fail2"))));
+            return;
+          }
           const patches = matchingFilePatch(detail, file.path);
           if (!patches) {
-            fail("Diff 响应未匹配请求文件，请重试。"); return;
+            fail(() => t("diff.appendCard.fail")); return;
           }
           file.patch = mergePatches(patches).get(file.path);
           file.incomplete = detail.truncated === true;
@@ -516,15 +556,16 @@ export function createDiffView(initialPayload: unknown, options: DiffViewOptions
             ?? (splitPatch ? undefined : stats.paths.get(file.path)) ?? (statMatches ? stats.total : undefined) ?? file.counts;
           paint();
           updateCounts();
+          updateDirectoryCounts();
           updateStats();
           content.removeAttribute("aria-busy");
           card.dataset.diffLoadState = "loaded";
-          message.textContent = file.incomplete ? "此文件 Diff 已截断至 64 KiB。"
-            : content.hidden ? string(detail.message) || "此文件没有可显示的文本变更。" : "已加载此文件 Diff。";
+          setReaderCopy(message, null, () => file.incomplete ? t("diff.appendCard.messageTextContent8")
+            : content.hidden ? backendMessage(detail) || t("diff.appendCard.messageTextContent6") : t("diff.appendCard.messageTextContent9"));
           if (document.activeElement === load) toggle.focus?.({ preventScroll: true });
           load.remove();
         } catch {
-          if (applies()) fail("加载 Diff 失败，请重试。");
+          if (applies()) fail(() => t("diff.appendCard.fail2"));
         }
       });
       body.append(load);
@@ -534,20 +575,43 @@ export function createDiffView(initialPayload: unknown, options: DiffViewOptions
       expanded.set(file.path, open);
       body.hidden = !open;
       toggle.setAttribute("aria-expanded", String(open));
-      toggle.textContent = open ? "折叠" : "展开";
-      toggle.setAttribute("aria-label", (open ? "折叠 " : "展开 ") + file.path);
+      setReaderCopy(toggle, null, () => open ? t("diff.setOpen.toggleTextContent") : t("diff.setOpen.toggleTextContent2"));
+      setReaderCopy(toggle, "aria-label", () => t(open ? "diff.setOpen.setAttribute" : "diff.setOpen.setAttribute2", { path: file.path }));
     };
     setOpen(expanded.get(file.path) ?? true);
     toggle.addEventListener("click", () => setOpen(body.hidden));
     cards.set(file.path, { element: card, setOpen });
     list.append(card);
-    const link = element("a", "diff-file-nav-link", file.status + " " + file.path);
-    link.href = "#" + card.id;
+  }
+
+  function appendDirectoryEntry(file: FileDiff, cardId: string): () => void {
+    const path = file.directory ? file.path.slice(0, -1) : file.path;
+    const separator = path.lastIndexOf("/");
+    const parent = separator < 0 ? "." : path.slice(0, separator);
+    let group = groups.get(parent);
+    if (!group) {
+      const section = element("div", "diff-file-nav-group");
+      const heading = element("p", "diff-file-nav-heading", parent);
+      heading.title = parent;
+      const list = element("ul", "diff-file-nav-list");
+      section.append(heading, list);
+      group = { section, list, entries: [] };
+      groups.set(parent, group);
+      directory.append(section);
+    }
+    const { status, counts, updateCounts } = fileMetadata(file, true);
+    const name = element("span", "diff-file-nav-name", file.path.slice(separator + 1));
+    const link = element("a", "diff-file-nav-link");
+    link.append(status, name, counts);
+    link.title = file.path;
+    link.href = "#" + cardId;
     link.dataset.diffFilePath = file.path;
     link.addEventListener("click", event => { event.preventDefault(); reveal(file.path); });
     const entry = element("li", "diff-file-nav-item");
     entry.append(link);
-    directory.append(entry);
+    group.list.append(entry);
+    group.entries.push({ searchPath: file.path.toLowerCase(), row: entry });
+    return updateCounts;
   }
 
   function setPayload(value: unknown): void {
@@ -555,37 +619,53 @@ export function createDiffView(initialPayload: unknown, options: DiffViewOptions
     generation++;
     const payload = payloadOf(value);
     const summary = summarize(payload);
+    const previousCount = files.length;
     files = summary.files;
+    diffFiles = summary.diffFiles;
     total = summary.total;
     list.replaceChildren();
     directory.replaceChildren();
+    groups.clear();
     cards.clear();
     const paths = new Set(files.map(file => file.path));
     for (const path of expanded.keys()) if (!paths.has(path)) expanded.delete(path);
     const { splitPatch } = summary;
     files.forEach((file, index) => options.compact ? appendCompact(file) : appendCard(file, index, splitPatch));
+    if (!options.compact) {
+      const count = files.length;
+      directoryDetails.hidden = count === 0;
+      if (!previousCount || (previousCount <= 12) !== (count <= 12)) directoryDetails.open = count <= 12;
+      setReaderCopy(directorySummary, null, () => t("diff.fileDirectory.summary", { count }));
+      filter.hidden = count < 8;
+      if (filter.hidden) filter.value = "";
+      filterDirectory();
+    }
     legacyHeader.hidden = summary.legacyHeader === undefined;
     legacyHeader.textContent = summary.legacyHeader ?? "";
     const truncated = payload.truncated === true;
     coverageNote = diffCoverageNote(payload);
     summaryNote.hidden = !coverageNote && !truncated;
-    summaryNote.textContent = coverageNote;
-    if (truncated) {
-      summaryNote.textContent += splitPatch ? "汇总 Diff 已截断，已显示的文件也可能缺少工作区变更。" : "汇总 Diff 已截断。";
-      if (options.loadFile && files.some(file => file.incomplete)) {
-        summaryNote.textContent += options.compact ? "可在全屏按需加载文件。" : "可按需加载未完整显示的文件。";
+    setReaderCopy(summaryNote, null, () => {
+      let copy = diffCoverageNote(payload);
+      if (truncated) {
+        copy += t(splitPatch ? "diff.setPayload.summaryNoteTextContent" : "diff.setPayload.summaryNoteTextContent2");
+        if (options.loadFile && files.some(file => file.incomplete)) {
+          copy += t(options.compact ? "diff.setPayload.summaryNoteTextContent3" : "diff.setPayload.summaryNoteTextContent4");
+        }
       }
-    }
+      return copy;
+    });
     updateStats();
   }
 
   setPayload(initialPayload);
-  return { element: root, setPayload, reveal, destroy: () => {
+  return { element: root, setPayload, reveal, refreshLocale: () => refreshReaderCopy(root), destroy: () => {
     if (destroyed) return;
     destroyed = true;
     generation++;
     detachWrapPreference?.();
     cards.clear();
+    groups.clear();
     root.replaceChildren();
   } };
 }

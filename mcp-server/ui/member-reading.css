@@ -1,27 +1,33 @@
 /* Keep the artwork square: sprite-strip advances by one full frame, as in the graph. */
-.member-head .member-mini.avatar, .detail-member-avatar .avatar {
-  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
-}
 .member-head .member-mini.avatar {
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
   --node-avatar-size: 36px;
   --avatar-art-size: var(--node-avatar-size);
   --avatar-sprite-size: var(--node-avatar-size);
 }
-.member-head .member-mini .state-bubble, .detail-member-avatar .state-bubble {
+.member-head .member-mini .state-bubble {
   display: inline-flex; top: 0; right: 0;
 }
 .member-head .member-mini .state-bubble { min-width: 14px; height: 11px; padding: 0 1px; font-size: 8px; }
-.member-overview .detail-member-avatar .avatar { --node-avatar-size: 96px; --avatar-art-size: var(--node-avatar-size); }
 .member-head { flex-wrap: wrap; }
 #member-shell .member-head .member-id { min-width: 4em; }
 .member-head .member-tabs { order: 1; }
 .member-head .member-open { order: 2; }
 .member-head .reading-toggle, .member-head .member-back { flex: none; }
+.member-art { display: inline-flex; flex: none; align-items: center; gap: 4px; }
+.member-art .detail-portrait-toggle[aria-pressed="true"] { border-color: var(--gold); }
+.member-head-meta {
+  order: 3; flex: 1 0 100%; display: flex; flex-wrap: wrap; align-items: center;
+  gap: 4px 10px; min-width: 0; padding-block-start: 4px;
+  border-block-start: 1px solid var(--line-soft);
+}
+.member-head-meta :is(.detail-meta, .member-turns) { align-items: center; min-width: 0; max-width: 100%; }
+.member-head-meta .detail-meta .meta-chip { display: block; }
 
 .member-metrics { display: flex; flex-direction: column; gap: 9px; min-width: 0; overflow-wrap: anywhere; }
 .member-overview > * { flex: none; }
 .member-turns, .member-quick-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.member-turn-progress { flex: 1 1 72px; height: 8px; min-width: 0; accent-color: var(--gold); }
+.member-turn-progress { flex: 0 1 64px; width: 64px; height: 6px; min-width: 36px; accent-color: var(--gold); }
 .member-preview-content, .member-optimistic-banner { overflow-wrap: anywhere; min-width: 0; }
 .member-preview-open { align-self: flex-start; }
 .member-preview .tr-preview-body { max-height: 8em; overflow: hidden; }

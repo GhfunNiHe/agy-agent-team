@@ -12,7 +12,7 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { ErrorCode, ListRootsRequestSchema, McpError, type CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { build } from 'esbuild';
 import { TaskBoard } from '../src/task-board.js';
-import { bindNativeMember } from '../src/activity.js';
+import { bindNativeMember, boardLeadConversation, updateBoardActivity, type NativeMemberBinding } from '../src/activity.js';
 import { EXECUTION_SCHEMA, executionDirectory, writeExecutionSnapshot } from '../src/external/execution-registry.js';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createToolContext } from '../src/tools/context.js';
@@ -41,6 +41,7 @@ const uiToolNames = [
   'team_ui_task_reassign_retry', 'team_ui_member_switch_model',
   'team_ui_board_archive', 'team_ui_boards_cleanup',
   'team_ui_runtime_policy_get', 'team_ui_runtime_policy_save',
+  'team_ui_preferences_get', 'team_ui_preferences_save',
   'team_ui_doctor', 'team_ui_doctor_fix',
   'team_ui_worktree_check', 'team_ui_worktree_merge', 'team_ui_worktree_gc',
 ] as const;
@@ -277,13 +278,13 @@ describe('Antigravity stdio MCP task board', () => {
   it('exposes all board, management and view tools and returns compact JSON', async () => {
     const { workspace } = await newSession();
     const client = await connect();
-    expect(client.getServerVersion()).toMatchObject({ name: 'agent-team-task-board', version: '1.0.2' });
+    expect(client.getServerVersion()).toMatchObject({ name: 'agent-team-task-board', version: '1.1.0' });
     const { tools } = await client.listTools();
     const config = JSON.parse(await readFile(new URL('../../mcp_config.json', import.meta.url), 'utf8'));
     expect(tools.map(({ name }) => name).sort()).toEqual(Object.keys(config.mcpServers['task-board'].tools).sort());
     expect(tools.map(({ name }) => name).sort()).toEqual([...externalToolNames, ...toolNames, ...managementToolNames, ...uiToolNames].sort());
-    expect(tools).toHaveLength(57);
-    expect(tools.filter((tool) => (tool._meta?.ui as { visibility?: string[] } | undefined)?.visibility?.join(',') === 'app')).toHaveLength(42);
+    expect(tools).toHaveLength(59);
+    expect(tools.filter((tool) => (tool._meta?.ui as { visibility?: string[] } | undefined)?.visibility?.join(',') === 'app')).toHaveLength(44);
     expect(tools.find((tool) => tool.name === 'team_plan_decide')?.inputSchema.properties).not.toHaveProperty('confirmed_by_user');
     for (const name of ['team_ui_plan_decide', 'team_ui_task_review']) {
       const tool = tools.find((candidate) => candidate.name === name);
@@ -305,6 +306,7 @@ describe('Antigravity stdio MCP task board', () => {
         'team_ui_task_reassign_retry', 'team_ui_member_switch_model',
         'team_ui_board_archive', 'team_ui_boards_cleanup',
         'team_ui_runtime_policy_get', 'team_ui_runtime_policy_save',
+        'team_ui_preferences_get', 'team_ui_preferences_save',
         'team_ui_doctor', 'team_ui_doctor_fix',
         'team_ui_worktree_check', 'team_ui_worktree_merge', 'team_ui_worktree_gc',
       ].includes(name);
@@ -580,6 +582,88 @@ describe('Antigravity stdio MCP task board', () => {
       },
     });
     expect((await readFile(journalPath(workspace, 'native-case'), 'utf8')).trimEnd().split('\n')).toHaveLength(2);
+  });
+
+  it('moves the same Lead to another board, replacing that board’s old Lead binding', async () => {
+    const { workspace, session } = await newSession();
+    const client = await connect({ home: session });
+    const lead = { workspace_root: workspace, member_id: 'lead', role: 'lead', caller_role: 'lead' };
+    const conversationId = randomUUID();
+    const staleId = randomUUID();
+    const defaultDir = join(workspace, '.agent-team', 'default');
+    const targetDir = join(workspace, '.agent-team', 'named');
+    const bindingsFile = join(workspace, '.agent-team', 'native-bindings.json');
+    const readBindings = async (): Promise<{ version: 1; bindings: NativeMemberBinding[] }> =>
+      JSON.parse(await readFile(bindingsFile, 'utf8'));
+    const bind = (board_id: string, conversation_id: string) => call(client, 'team_native_bind', { ...lead, board_id, conversation_id });
+    expect(await bind('default', conversationId)).toMatchObject({ error: false, body: { bound: true } });
+    expect(await bind('named', staleId)).toMatchObject({ error: false, body: { bound: true } });
+    const seeded = await readBindings();
+    const previous = seeded.bindings.find(binding => binding.conversation_id === conversationId)!;
+    // Give the original binding a deterministic earlier timestamp without sleeping.
+    previous.created_at = previous.updated_at = '2020-01-01T00:00:00.000Z';
+    await writeFile(bindingsFile, JSON.stringify(seeded));
+
+    expect(await bind('named', conversationId)).toEqual({
+      error: false, body: { board_id: 'named', member_id: 'lead', role: 'lead', bound: true },
+    });
+    const { bindings } = await readBindings();
+    expect(bindings).toEqual([{ ...previous, board_id: 'named', updated_at: expect.any(String) }]);
+    expect(Date.parse(bindings[0]!.updated_at)).toBeGreaterThan(Date.parse(previous.updated_at));
+    expect(JSON.parse(await readFile(join(defaultDir, 'activity.json'), 'utf8'))).not.toHaveProperty('lead_conversation_id');
+    expect(JSON.parse(await readFile(join(targetDir, 'activity.json'), 'utf8'))).toMatchObject({ lead_conversation_id: conversationId });
+
+    // Moving back after the source board is removed does not recreate it.
+    await rm(targetDir, { recursive: true });
+    expect(await bind('default', conversationId)).toMatchObject({ error: false, body: { bound: true } });
+    await expect(readdir(targetDir)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(JSON.parse(await readFile(join(defaultDir, 'activity.json'), 'utf8'))).toMatchObject({ lead_conversation_id: conversationId });
+  });
+
+  it.each(['worker', 'reviewer'] as const)('rejects reusing a %s conversation across boards, identities or roles', async (role) => {
+    const { workspace, session } = await newSession();
+    const client = await connect({ home: session });
+    const binding = { workspace_root: workspace, board_id: 'default', conversation_id: randomUUID(), member_id: 'native', role, caller_role: 'lead' };
+    const bind = (overrides: Partial<Omit<typeof binding, 'role'>> & { role?: NativeMemberBinding['role'] } = {}) =>
+      call(client, 'team_native_bind', { ...binding, ...overrides });
+    const conflict = { error: true, body: { error: { code: 'TEAM_INVALID_ARGUMENT', details: { reason: 'conversation-already-bound' } } } };
+    expect(await bind()).toMatchObject({ error: false });
+    const otherNativeRole = role === 'worker' ? 'reviewer' : 'worker';
+    for (const overrides of [{ board_id: 'named' }, { member_id: 'other' }, { role: otherNativeRole }, { role: 'lead' }, { board_id: 'named', role: 'lead' }] as const) {
+      expect(await bind(overrides)).toMatchObject(conflict);
+    }
+    const activity = JSON.parse(await readFile(join(workspace, '.agent-team', 'default', 'activity.json'), 'utf8'));
+    expect(activity.members).toContainEqual(expect.objectContaining({ member_id: 'native', role }));
+    const lead = { conversation_id: randomUUID(), member_id: 'lead', role: 'lead' } as const;
+    expect(await bind(lead)).toMatchObject({ error: false });
+    expect(await bind({ ...lead, role })).toMatchObject(conflict);
+    expect(await bind({ ...lead, board_id: 'named', role })).toMatchObject(conflict);
+    expect(await bind({ ...lead, board_id: 'named', member_id: 'other' })).toMatchObject(conflict);
+  });
+
+  it('leaves the original Lead binding and both activities intact when the destination has an external id conflict', async () => {
+    const { workspace, session } = await newSession();
+    const client = await connect({ home: session });
+    const source = new TaskBoard({ workspaceRoot: workspace });
+    const target = new TaskBoard({ workspaceRoot: workspace, boardId: 'named' });
+    const conversationId = randomUUID();
+    const now = new Date().toISOString();
+    try {
+      await bindNativeMember(source, { conversationId, memberId: 'lead', role: 'lead' });
+      await updateBoardActivity(target, (doc) => {
+        doc.members.push({ member_id: 'lead', label: 'external Lead', kind: 'external', role: 'worker', state: 'idle', state_at: now, updated_at: now, logs: [] });
+      });
+      const files = ['native-bindings.json', 'default/activity.json', 'named/activity.json'];
+      const readState = () => Promise.all(files.map(file => readFile(join(workspace, '.agent-team', file), 'utf8')));
+      const before = await readState();
+      expect(await call(client, 'team_native_bind', {
+        workspace_root: workspace, board_id: 'named', conversation_id: conversationId, member_id: 'lead', role: 'lead', caller_role: 'lead',
+      })).toMatchObject({ error: true, body: { error: { code: 'TEAM_INVALID_ARGUMENT', message: expect.stringContaining('external member') } } });
+      expect(await readState()).toEqual(before);
+      expect(await boardLeadConversation(source)).toMatchObject({ conversation_id: conversationId, board_id: 'default' });
+    } finally {
+      await Promise.all([source.close(), target.close()]);
+    }
   });
 
   it('enforces the strict floor, App-only decisions, and authorized automatic materialization', async () => {

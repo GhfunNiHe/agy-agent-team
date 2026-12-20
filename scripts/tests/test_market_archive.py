@@ -29,14 +29,18 @@ TAR_SHA = f"{TAR_NAME}.sha256"
 OUTPUT_NAMES = (ZIP_NAME, ZIP_SHA, TAR_NAME, TAR_SHA)
 NOTICE = "dist/assets/avatar-packs/community-vendor-logos/NOTICE.txt"
 SCREENSHOTS = (
-    "assets/screenshots/board.png",
-    "assets/screenshots/review.png",
-    "assets/screenshots/sidebar.png",
+    "assets/screenshots/en/board.png",
+    "assets/screenshots/en/review.png",
+    "assets/screenshots/en/sidebar.png",
+    "assets/screenshots/zh-CN/board.png",
+    "assets/screenshots/zh-CN/review.png",
+    "assets/screenshots/zh-CN/sidebar.png",
 )
 
 # Explicit market release payload; do not derive it from the implementation.
 EXPECTED_FILES = {
-    "AVATAR-PACK-SPEC.md", "CHANGELOG.md", "CHANGELOG.en.md", "LICENSE", "README.md", "README.en.md",
+    "AVATAR-PACK-SPEC.md", "CHANGELOG.md", "LICENSE", "README.md", "THIRD_PARTY_NOTICES.md",
+    "i18n/zh-CN/AVATAR-PACK-SPEC.md", "i18n/zh-CN/CHANGELOG.md", "i18n/zh-CN/README.md",
     "assets/logo.png", *SCREENSHOTS,
     "agents/team-reviewer.md", "agents/team-worker.md", "examples/models.example.json",
     "hooks.json", "mcp_config.json", "package.json", "plugin.json",
@@ -125,8 +129,8 @@ class MarketArchiveTests(unittest.TestCase):
             "mcpServers": {"task-board": {"env": {"AGENT_TEAM_PLUGIN_VERSION": VERSION}}},
         })
         self.put("mcp-server/src/ui/contract.ts", f'export const PLUGIN_VERSION = "{VERSION}";\r\n'.encode())
-        self.put("README.md", f"# Agent Team\n\n版本 `{VERSION}`。说明。\n".encode("utf-8"))
-        self.put("README.en.md", f"# Agent Team\n\nVersion `{VERSION}`. Notes.\n".encode("utf-8"))
+        self.put("README.md", f"# Agent Team\n\nVersion `{VERSION}`. Notes.\n".encode("utf-8"))
+        self.put("i18n/zh-CN/README.md", f"# Agent Team\n\n版本 `{VERSION}`。说明。\n".encode("utf-8"))
         self.put("skills/agent-team/SKILL.md", f"---\nname: agent-team\n---\n\n# Agent Team Protocol (v{VERSION})\n".encode())
 
     def build_fixture(self) -> dict[str, bytes]:
@@ -166,6 +170,12 @@ class MarketArchiveTests(unittest.TestCase):
 
     def test_four_assets_share_payload_and_have_exact_sha256_files(self) -> None:
         source = self.build_fixture()
+        for sentinel in (
+            "assets/screenshots/board.png",
+            "assets/screenshots/review.png",
+            "assets/screenshots/sidebar.png",
+        ):
+            self.put(sentinel, b"must not ship")
         source_package = source["package.json"]
         handshakes: list[tuple[Path, dict[str, bytes]]] = []
 
@@ -256,6 +266,20 @@ class MarketArchiveTests(unittest.TestCase):
                 self.build_fixture()
                 code, err, _ = self.run_with_tar(factory)
                 self.assert_rejected(code, err, keyword)
+
+    def test_tar_missing_each_required_screenshot_fails_without_outputs_or_handshake(self) -> None:
+        for screenshot in SCREENSHOTS:
+            with self.subTest(screenshot=screenshot):
+                image = Path(screenshot)
+                self.fresh_site(f"missing-tar-{image.parent.name}-{image.stem}")
+                self.build_fixture()
+
+                def missing(payload: dict[str, bytes], screenshot: str = screenshot) -> bytes:
+                    del payload[screenshot]
+                    return tar_gz(tar_entries(payload))
+
+                code, err, _ = self.run_with_tar(missing)
+                self.assert_rejected(code, err, "manifest")
 
     def test_tar_rejects_duplicate_members(self) -> None:
         self.build_fixture()

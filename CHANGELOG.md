@@ -1,88 +1,117 @@
-# 更新日志
+# Changelog
 
-<p><strong>简体中文</strong> &nbsp;·&nbsp; <a href="CHANGELOG.en.md">English</a> &nbsp;·&nbsp; <a href="README.md">返回首页</a></p>
+<p><strong>English</strong> &nbsp;·&nbsp; <a href="i18n/zh-CN/CHANGELOG.md">简体中文</a> &nbsp;·&nbsp; <a href="README.md">Back to home</a></p>
 
-本文件记录 Agent Team 的重要变化，风格参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
+This file records notable changes to Agent Team, in the style of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## 1.1.0
+
+These are the changes in 1.1.0. See [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) for the release date and official status.
+
+### Added
+
+- **English and Simplified Chinese UI**: Added the zero-dependency `mcp-server/ui/i18n/` module with 1,546 bilingual message keys, six validation gates in `scripts/verify-i18n.mjs`, and additive structured backend `*_i18n` fields that preserve existing responses. The global `~/.gemini/config/agent-team/ui-preferences.json` persists the language preference across the MCP App and Sidecar. Auto resolves URL `?lang=` → `hostContext.locale` → browser language preferences → `zh-CN`.
+- **Third-party notices and acknowledgements**: Added `THIRD_PARTY_NOTICES.md` to the source repository and both prebuilt archives (ZIP and TAR.GZ). An esbuild metafile audit of five entry points identified 45 non-dev runtime packages contributing to `dist/`, including two bundled versions of `retry`; the notices also cover the browser-bundled `@modelcontextprotocol/ext-apps` and built-in LobeHub Icons artwork. Both READMEs now end with acknowledgements and a statement that this independent community plugin is not affiliated with, sponsored by, or endorsed by Google or Google Antigravity.
+- **Six localized screenshots**: Replaced the README screenshots with three per language in `assets/screenshots/en/` and `assets/screenshots/zh-CN/`, based on a sanitized offline reconstruction of the `panel-wake-fixes` demo.
+
+### Changed
+
+- **Bilingual documentation layout**: The default English `README.md`, `CHANGELOG.md`, `AVATAR-PACK-SPEC.md`, and `CONTRIBUTING.md` are at the repository root; their Simplified Chinese counterparts are in `i18n/zh-CN/`. The `plugin.json` `suggestedPrompts` now match the English entry point. Both READMEs have shorter navigation and introductions, fold away packaging details and low-level approval and credential policies, and update interaction guidance and self-check commands.
+- **Project license**: Original code and documentation moved from MIT to the source-available MIT + NO CLAUDE License (`MITNC-1.0`, `LicenseRef-MITNC-1.0`). The root `package.json` declares `"license": "SEE LICENSE IN LICENSE"`. Bundled third-party dependencies and built-in LobeHub Icons retain their original open-source licenses (see `THIRD_PARTY_NOTICES.md` and the artwork’s `NOTICE.txt`).
+- **Release metadata and packaging**: Synchronized version declarations to `1.1.0`. The package allowlist and both Python test suites cover the six localized screenshots and `THIRD_PARTY_NOTICES.md`, with sentinel checks that keep old screenshots out of the archives.
+
+### Fixed
+
+- **Parallel projects**: The hook updates `active-workspace.json` only if the target workspace contains `.agent-team`. The UI protects boards with running members and boards explicitly opened or manually selected, so in-flight `selectBoard` or `recoverBoard` responses from another project no longer overwrite the current board list.
+- **Lead rebinding and `team-wake` diagnostics**: The same Lead session can rebind to a different board under lock with atomic binding-index updates; the old binding is also cleaned up under lock. Role changes remain forbidden, and the hook rechecks the binding under the activity lock. With `team-wake` enabled on a persistent board but no Lead bound, `spawn`, `message`, and `wait` now consistently report `sidecar_wake_active: false` and `wake_inactive_reason: "lead_not_bound"`.
+- **Stable and persistent alert dismissals**: Node signatures no longer include changing timestamps. `dismissedAttentionKeys` persists in `localStorage` with a 200-entry FIFO cap and prunes resolved alerts on the same board. Historical `blocked` external nodes that are no longer actionable and have no unfinished tasks can be silenced only under the same strict evidence rules.
+- **Member detail header**: Removed the duplicate 96px avatar and moved member metadata and round counts into `#member-head`. `#member-mini` keeps the original-art/pixel-art toggle and stays in sync across all three states and language changes.
+- **Duplicate Sidecar Web UI entry**: `sidecars/team-wake/sidecar.json` now uses headless mode (`has_web_ui: false`), retaining headless wake functionality and `web-ui.mjs`.
+- **Board menu and narrow English layout**: `renderBoardMenu()` refreshes the open menu in place, retaining its scroll position and focus when archiving, cleaning up, or switching visibility. Footer buttons wrap correctly at narrow widths in English.
+- **Diff navigation**: `.diff-file-nav` groups files by parent directory in collapsible `<details>` lists and offers a path filter at eight or more files. Untracked (`??`) files do not get fabricated `+0 −0` counts when data is unavailable; counts update as diffs load on demand. The expanded drawer no longer repeats its title.
+- **Diff file opening and clipboard fallback**: The UI checks host support for `app.openLink`; otherwise it copies the absolute path and shows a localized toast, retaining the `[redacted]` guard. The UI now shares one `copyText` clipboard fallback.
+
+**Verification boundary:** Verified in the current Antigravity desktop host that all three `app-only` write tools (`team_ui_approval_save`, `team_ui_plan_decide`, and `team_ui_task_review`) are blocked by the host layer (`is not enabled`).
 
 ## 1.0.2
 
-以下为 1.0.2 的变更。发布日期与正式状态以 [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) 为准。
+These are the changes in 1.0.2. See [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) for the release date and official status.
 
-### 修复
+### Fixed
 
-- **只读成员的 Git 参数守卫（P1-1）**：按参数出现在 Git 子命令前还是后分别判断，恢复 `git status -u`、`git diff -C` 和 `git grep -c` 等只读查询。子命令前的目录与配置覆盖等全局选项，以及子命令后的 `--output`、`--ext-diff` 等受限选项和分支写操作，仍会被拒绝。
+- **Git argument guard for read-only members (P1-1)**: Check options according to whether they appear before or after the Git subcommand, restoring read-only queries such as `git status -u`, `git diff -C`, and `git grep -c`. The guard rejects global options that override the directory or configuration, restricted subcommand options such as `--output` and `--ext-diff`, and branch mutations.
 
 ## 1.0.1
 
-以下为 1.0.1 的变更。发布日期与正式状态以 [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) 为准。
+These are the changes in 1.0.1. See [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) for the release date and official status.
 
-### 修复
+### Fixed
 
-- **搜索与抓取**：项目和草案不能为受保护绑定自行授权读取宿主环境变量；受保护的自定义绑定只能在用户控制且工作区不可改写的全局 `~/.gemini/config/agent-team/web-tools.json` 中管理，固定官方组合仍可按原规则使用。设置界面不能新增、改绑、清除或删除这类全局绑定，也不能改动全局复用授权；保存项目不会复制全局手填凭证。每次请求前都会重新核对授权，抓取还会在目标解析后、回退前再核对；自动选择时会跳过被拒的提供方，受拒路由不会发送请求或改用直连。「待全局确认」表示该绑定未获全局授权，并非缺少 Key；启用或保留受保护凭证前，先核实已有全局配置的来源与授权。旧项目项不会自动迁移或复制凭据，可在原条目上修正为受支持的绑定或删除。
-- **一键体检**：将运行版本与插件自身的 `plugin.json`、`package.json` 中可读取的版本逐一比较，不使用业务项目的同名清单补位。任一读到的清单版本不匹配，或已连接的 MCP 运行时报告不同版本时，会给出警告。若无此类不匹配且至少读到一份自身清单的版本，摘要会报告清单一致；这不代表两份清单都已验证。
-- **严格审批与复核**：`strict` 下只能在看板批准或驳回当前计划修订，批准前必须完整展示同一修订的任务。人工复核仅对服务端确认为 `manual_required` 的当前任务修订开放；`strict` 下只能在看板录入人工判词，审阅者仍在运行或状态不明时不可代录。
-- **审批策略**：未显式设置可信的 MCP 进程环境覆盖时，全局 `strict` 是项目审批的下限；读取失败、解析失败或无效的审批配置按 `strict` 处理并报告错误。
+- **Web search and fetch**: Projects and drafts can no longer authorize host-environment access for protected bindings. Protected custom bindings can be managed only in the global `~/.gemini/config/agent-team/web-tools.json` that you control and workspaces cannot modify; fixed official combinations remain available under the existing rules. The settings UI cannot add, rebind, clear, or delete these global bindings or change global credential-reuse authorizations, and saving a project does not copy keys entered directly in the global file. Authorization is rechecked before every request; fetch also rechecks after resolving the target and before fallback. Auto-selection skips denied providers; a denied route sends no request and does not fall back to direct fetch. **Needs global confirmation** means the binding lacks global authorization; it does not mean a key is missing. Before enabling or keeping protected credentials, verify the source and authorization of any existing global configuration. Unapproved legacy project entries are not migrated and their credentials are not copied; change the original entry to a supported binding or delete it.
+- **One-click diagnostics**: Compares the running version with each readable version from the plugin's own `plugin.json` and `package.json`, without falling back to manifests in the project workspace. The check warns if any manifest version differs or if a connected MCP runtime reports a different version. With no such mismatch and at least one readable manifest version, the summary reports agreement; this does not mean both manifests were verified.
+- **Strict approval and review**: In `strict`, approve or reject the current plan revision in the board UI only. Approval requires the board to show every task in full at that revision. Manual review is available only when the server marks the current task revision `manual_required`. In `strict`, manual verdicts are recorded in the board UI only; they are blocked while the reviewer is active or their status is unknown.
+- **Approval policy**: Without an explicit, trusted override in the MCP process environment, global `strict` is the minimum for projects. Unreadable, malformed, or invalid approval configuration is reported as an error and keeps `strict` in effect.
 
-### 兼容性
+### Compatibility
 
-- 移除模型工具 `team_approval_set_mode`，请改用看板设置。旧参数 `confirmed_by_user` 不再授予审批权限；`strict` 下模型不能通过 `team_plan_decide` 或 `team_task_update(action=review)` 写入计划决定或复核判词。
+- Removed the model tool `team_approval_set_mode`; use board settings instead. The legacy `confirmed_by_user` argument no longer grants approval authority. In `strict`, models cannot record plan decisions or review verdicts using `team_plan_decide` or `team_task_update(action=review)`.
 
-**验证边界：** 保存审批模式、决定计划与记录人工复核判词的三个 UI 写入口预期只供看板使用，不供普通模型工具调用。SEC-002A 按风险接受关闭，本版跳过真实 Antigravity 宿主隔离实测，未确认实际隔离。SEC-002B 不防御同一账户下拥有任意 Shell 或磁盘写权限的进程篡改插件，也不保证自然人身份或实际操作。
+**Verification boundary:** The three UI write endpoints for saving the approval mode, deciding a plan, and recording a manual review verdict are intended for the board only, not for ordinary model tools. SEC-002A is closed with risk accepted; isolation testing in the real Antigravity host was skipped for this version, so actual isolation remains unverified. SEC-002B does not cover plugin tampering by same-account processes with arbitrary shell or disk-write access, nor does it guarantee a natural person's identity or action.
 
-正式发布后，请在 [GitHub 的 v1.0.1 发行页面](https://github.com/rein1t/agy-agent-team/releases/tag/v1.0.1) 查看升级和校验步骤、发布日期及最终附件。
+Once the release is published, see the [v1.0.1 release page on GitHub](https://github.com/rein1t/agy-agent-team/releases/tag/v1.0.1) for upgrade and verification steps, the release date, and final assets.
 
 ## 1.0.0
 
-以下为 1.0.0 的变更。发布日期、正式状态与最终附件以 [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) 的 `v1.0.0` 条目为准。
+These are the changes in 1.0.0. See the `v1.0.0` entry on [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) for the release date, status, and final assets.
 
-### 新增
+### Added
 
-- 重写[中文首页](README.md)并新增完整的[英文版](README.en.md)，两页顶部可互相切换；加入三张 Skyglass 离线示例截图（深色合屏、两轮复核、浅色窄屏，均使用模拟数据）。新增中英文更新日志，顶部互链并可返回同语言首页。
-- 新增本地版本检查、打包与独立 MCP 校验：按同一白名单载荷生成 ZIP 与通用 `agent-team.tar.gz`，分别独立解包、校验内容并各自执行一次独立 MCP 握手；四件附件固定为 `agent-team-v1.0.0.zip`、`agent-team-v1.0.0.zip.sha256`、`agent-team.tar.gz`、`agent-team.tar.gz.sha256`。手动安装首选 ZIP；`agent-team.tar.gz` 供要求 `.tar.gz` 附件的市场渠道使用，不是 GitHub 自动生成的源码压缩包。
-- 新增源码仓库贡献指南 `CONTRIBUTING.md` 和只读 CI：在 Windows 与 Ubuntu 上检查版本、安装、类型、构建、测试、打包和 MCP。
-- 新增 Release 草稿工作流定义：发布需单独授权；只有通过验证的新标签事件才会创建草稿并绑定四件资产及其各自的 SHA-256，手动演练只读，不会自动正式发布。
+- Rewrote the [Chinese homepage](i18n/zh-CN/README.md) and added a complete [English version](README.md), with links at the top of both pages. Added three offline Skyglass example screenshots (dark full board, two review rounds, and a narrow light board; all use simulated data). Added Chinese and English changelogs that link to each other at the top and back to the homepage in the same language.
+- Added local version checks, packaging, and standalone MCP verification: a single allowlisted payload now builds both the ZIP and the generic `agent-team.tar.gz`. The four assets are fixed as `agent-team-v1.0.0.zip`, `agent-team-v1.0.0.zip.sha256`, `agent-team.tar.gz`, and `agent-team.tar.gz.sha256`. Each archive is extracted and content-checked independently and gets its own standalone MCP handshake. ZIP is the preferred manual install; `agent-team.tar.gz` is for marketplaces that require a `.tar.gz` asset and is not GitHub's auto-generated source archive.
+- Added the source-repository contribution guide `CONTRIBUTING.md` and a read-only CI workflow that checks versions, installation, types, build, tests, packaging, and MCP on Windows and Ubuntu.
+- Added a Release draft workflow definition: publishing requires separate authorization; only a new tag event that passes validation can create a draft and bind the four assets with their respective SHA-256 files. Manual rehearsals are read-only, and no formal release is created automatically.
 
-### 改进
+### Changed
 
-- 预构建 ZIP 与 tar.gz 内的 `package.json` 投影为最小运行时元数据，只保留 `name`、`version`、`type`、`license`、`engines`、`private`、`description`，不含 `scripts` 或 `dependencies`、`devDependencies`、`optionalDependencies` 等声明；打包不改写源码清单，其余文件逐字节保持原样。
-- 安装说明与贡献指南改为四件资产与双握手契约：手动安装首选 ZIP，两包同一载荷、各自独立校验并执行独立 MCP 握手，两个校验文件各自对应；说明可选 `sharp` 不随预构建包分发（缺少时仅可选 PNG 像素化不可用，内置头像与常规运行不依赖它），TypeScript、esbuild、Vitest 等构建测试依赖只在源码安装。
-- 测试只收集根目录 `mcp-server/tests`，并忽略根目录下的本地隔离目录；液态玻璃样式统一使用 LF 换行，避免 Windows 检出差异。
-- 当前版本声明同步至 `1.0.0`。
+- The `package.json` inside the prebuilt ZIP and tar.gz is projected to minimal runtime metadata containing only `name`, `version`, `type`, `license`, `engines`, `private`, and `description`; it carries no `scripts` or declarations such as `dependencies`, `devDependencies`, and `optionalDependencies`. Packaging does not rewrite the source manifest, and all other files keep their original bytes.
+- Installation docs and the contribution guide now describe the four assets and dual-handshake contract: ZIP is preferred for manual installs, both archives carry the same payload and are checked independently with their own MCP handshakes, and each checksum file matches only its archive. They also explain that the optional native dependency `sharp` is not shipped in prebuilt packages (without it, only optional PNG pixelation is unavailable; built-in avatars and regular operation do not depend on it), while build/test dependencies such as TypeScript, esbuild, and Vitest are installed only from source.
+- Tests are collected only from the root `mcp-server/tests`, and root-level local isolation directories are ignored. The liquid-glass stylesheet now uses LF line endings so Windows checkouts do not change its bytes.
+- Current version declarations are now synchronized to `1.0.0`.
 
-### 修复
+### Fixed
 
-- 将 Aux Pane 入口声明移至 `sidecars/team-wake/sidecar.json` 的 `ui_config.views`，修正官方 CLI 1.5.32 会忽略旧顶层 `entrypoint` 字段的问题。
-- 修复 390px 窄视口下活动栏底部实时动态按钮右端被裁切的问题。
-- 唤醒 Sidecar 的配置读取、写入与手动复制示例均只使用当前插件清单身份对应的 `sidecars` 键：正式安装为 `agent-team/team-wake`，实验安装 `rein1t--agent-team` 为 `rein1t--agent-team/team-wake`；不向另一个名字回退，不要混用两套键。
-- 修正头像 ZIP 导入对 raw Deflate 流后完整尾随字节的拒绝，使不同解压实现保持一致；仅在当前测试范围内验证，不代表所有环境均已验证。
-- 兼容实验安装名：本插件以 `rein1t--agent-team` 安装时，Hook 按自身 `plugin.json` 清单精确绑定作用域名 `rein1t--agent-team_task-board`，`agent-team` 安装继续使用短名 `agent-team_task-board`；两者均兼容 lazy `call_mcp_tool` 与 eager `mcp_…` 调用，覆盖计划批准/拒绝、任务完成与成员外部消息识别。这只是安装名兼容，不代表已上架或收录于任何市场。已知限制：
-  - 命名与校验：AGY Market 是社区目录，并非 Google 官方市场，其命名规则用双连字符连接命名空间与插件名；Google 官方严格 kebab-case 要求不允许双连字符。官方 CLI 1.5.32 对短名 `agent-team` 校验零警告；实验名默认安装成功，但 `--strict` 就双连字符和工具名前缀长度给出两条告警并非零退出。
-  - 工具名与前缀：本版将四个仅供应用调用的头像包导入工具由 `team_ui_avatar_pack_import_*` 改为 `team_ui_avatar_import_*`，实验名下最长完整名 62/64，已不超单名上限；但由安装名与服务键组成的 34 字符前缀 `mcp_rein1t--agent-team_task-board_` 仍触发通用长度预算告警，真实桌面能否加载该作用域也未验证。
-  - 使用与升级：优先使用规范短名 `agent-team`，不要自行修改插件名来规避这些限制；从旧版升级请整包同步更新并重载界面，勿混用新旧文件。
+- Moved the Aux Pane entry declaration to `ui_config.views` in `sidecars/team-wake/sidecar.json`, fixing the old top-level `entrypoint` field being ignored by official CLI 1.5.32.
+- Fixed right-edge clipping of the bottom activity bar's live activity button in a 390px-wide viewport.
+- Wake Sidecar configuration reads, writes, and the manual copy example all use only the `sidecars` key for the current plugin manifest identity: `agent-team/team-wake` for the regular install and `rein1t--agent-team/team-wake` for the experimental `rein1t--agent-team` install. They do not fall back to the other name; do not mix the two key sets.
+- Fixed avatar ZIP import to reject trailing complete bytes after a raw Deflate stream consistently across decompression implementations; this was verified within the current test scope and is not a claim that all environments have been verified.
+- Experimental install-name compatibility: when the plugin is installed as `rein1t--agent-team`, hooks bind exactly one scoped server name, `rein1t--agent-team_task-board`, from their own `plugin.json` manifest; an `agent-team` install keeps the short name `agent-team_task-board`. Both support lazy `call_mcp_tool` and eager `mcp_…` calls, covering plan approval/rejection, task completion, and member external-message detection. This is install-name compatibility, not a claim that the plugin is listed in any marketplace. Known limitations:
+  - Naming and validation: AGY Market is a community directory, not the official Google marketplace; its naming convention joins the namespace and plugin name with a double hyphen. Google's official strict kebab-case requirement does not allow double hyphens. Official CLI 1.5.32 reports zero warnings for the short name `agent-team`; the experimental name installs by default, but `--strict` reports two warnings (the double hyphen and the tool-name prefix length) and exits non-zero.
+  - Tool names and prefix: this release renames the four app-only avatar-pack import tools from `team_ui_avatar_pack_import_*` to `team_ui_avatar_import_*`. Under the experimental name, the longest full name is 62/64, no longer over the per-name limit; however, the 34-character prefix `mcp_rein1t--agent-team_task-board_`, formed from the install name and server key, still triggers a general length-budget warning. Loading this scope in the real desktop app has not been verified.
+  - Use and upgrade: prefer the canonical short name `agent-team`, and do not rename the plugin yourself to work around these limits. When upgrading from an older version, update the whole package and reload the UI; do not mix old and new files.
 
 ## [0.7.5](https://github.com/rein1t/agy-agent-team/releases/tag/v0.7.5) - 2026-12-17
 
-发布：Agent Team v0.7.5｜全页看板与跨项目恢复
+Release: Agent Team v0.7.5｜全页看板与跨项目恢复 (Full-page board and cross-project recovery).
 
-### 新增
+### Added
 
-- 在 Antigravity 左侧「插件」菜单提供独立的全页看板：无需先发送聊天消息即可查看已有任务看板，右侧 Aux Pane 继续保留。
-- 新增项目 MIT 许可证与第三方图标声明，并统一显示名称和图标。
+- An independent full-page board in Antigravity's left **Plugins** menu: existing task boards can be viewed without sending a chat message first, while the right-side Aux Pane remains available.
+- An MIT license for the project and third-party icon notices, along with a unified display name and icon.
 
-### 改进
+### Changed
 
-- 手动打开看板时只恢复已有看板，不自动创建默认看板。
-- Worker 与 Reviewer 默认沿用宿主模型设置，并优先遵循用户明确指定的模型；更新自动唤醒与降级等待指引，避免重复设置兜底计时器。
+- Opening the board manually only restores existing boards; it does not create a default board automatically.
+- Workers and Reviewers use the host model settings by default and give priority to a model the user explicitly specified. Auto-wakeup and fallback waiting guidance were updated to avoid setting duplicate fallback timers.
 
-### 修复
+### Fixed
 
-- 宿主工作区查询失败时可以重试，不会误选上次使用的项目。
-- 在同一视图中快速切换同名的跨项目看板时，保留各自未发送的直发和转达草稿；全页没有聊天能力时仍可编辑和复制草稿。
+- If the host workspace lookup fails, you can retry; it will not mistakenly select the previously used project.
+- Quickly switching between same-named boards from different projects in the same view keeps each board's unsent direct-message and relay drafts. Drafts can still be edited and copied when the full page has no chat capability.
 
 ## [0.7.4](https://github.com/rein1t/agy-agent-team/tree/v0.7.4) - 2026-12-16
 
-起始标签 `v0.7.4`（Agent Team v0.7.4）对应初始提交 `1c03672`。
+The starting tag `v0.7.4` (Agent Team v0.7.4) points to the initial commit `1c03672`.
 
-- 提供原生子代理与可选外部模型成员共享的持久化任务板：Lead 提交计划、分配任务并核对结果，成员按依赖与写入范围并行工作；只用原生成员时无需配置第三方模型。
-- 已包含审批、任务版本、验收与独立审阅、隔离工作树与手动合入、外部模型授权与预算、排障和本地验证等说明。
-- 按职责拆分外部成员运行时，原有公开入口和配置保持不变，无需调整现有配置。
+- Provides a persistent task board shared by native subagents and optional external-model members: the Lead submits a plan, assigns tasks, and checks results; members work in parallel according to dependencies and write scopes; using only native members needs no third-party model configuration.
+- Includes documentation on approval, task revisions, acceptance and independent review, isolated worktrees and manual merging, external-model authorization and budgets, troubleshooting, and local verification.
+- Splits the external-member runtime by responsibility while keeping existing public entry points and configuration unchanged, so no configuration changes are needed.

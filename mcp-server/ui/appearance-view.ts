@@ -1,3 +1,4 @@
+import { t } from "./i18n/index.js";
 import { applyDocumentTheme, applyHostStyleVariables, type McpUiHostContext } from "@modelcontextprotocol/ext-apps";
 import { type ViewContext, type ThemeMode, store, SURFACE_STYLE_KEY, THEME_KEY } from "./view-context.js";
 import { LiquidGlassEngine, type UiSurfaceStyle } from "./liquid-glass.js";
@@ -107,10 +108,15 @@ export function createAppearanceView(ctx: ViewContext) {
     applyDocumentTheme(theme);
     root.dataset.themeSource = source;
     elements.theme.dataset.themeMode = mode;
-    const name = mode === "host" ? "跟随宿主" : mode === "dark" ? "锁定深色" : "锁定浅色";
-    elements.theme.title = "主题：" + name + "（点击切换）";
-    elements.theme.setAttribute("aria-label", elements.theme.title);
+    syncThemeButton();
     themeMutationObserver?.takeRecords();
+  }
+
+  function syncThemeButton(): void {
+    const mode = state.themeMode;
+    const name = mode === "host" ? t("settings.followHost") : mode === "dark" ? t("settings.theme.darkLocked") : t("settings.theme.lightLocked");
+    elements.theme.title = t("settings.theme.cycle", { mode: name });
+    elements.theme.setAttribute("aria-label", elements.theme.title);
   }
 
   function setHostContext(context: McpUiHostContext | undefined): void {
@@ -150,12 +156,12 @@ export function createAppearanceView(ctx: ViewContext) {
       button.setAttribute("aria-pressed", String(button.dataset.themeChoice === state.themeMode));
     }
     const sourceLabels: Record<ThemeSource, string> = {
-      host: "宿主主题变量",
-      luminance: "宿主背景亮度探测",
-      scheme: "操作系统配色偏好",
-      lock: "手动锁定",
+      host: t("settings.theme.sourceHost"),
+      luminance: t("settings.theme.sourceLuminance"),
+      scheme: t("settings.theme.sourceScheme"),
+      lock: t("settings.theme.sourceLock"),
     };
-    setText(elements.themeDetectStatus, `当前生效：${theme === "dark" ? "深色" : "浅色"}（来源：${sourceLabels[source]}）`);
+    setText(elements.themeDetectStatus, t("settings.theme.effective", { theme: t(theme === "dark" ? "settings.theme.dark" : "settings.theme.light"), source: sourceLabels[source] }));
     elements.crewCompactMode.value = state.crewCompactOverride === null ? "auto" : String(state.crewCompactOverride);
     elements.crewCompactReset.hidden = state.crewCompactOverride === null;
     syncManualWorktreeUi();
@@ -179,9 +185,9 @@ export function createAppearanceView(ctx: ViewContext) {
     syncManualWorktreeUi();
     if (persist) {
       if (writeManualWorktreePreference(next)) {
-        showToast(next ? "已显示手动 Worktree 合入控件。" : "已隐藏手动 Worktree 合入控件。", "ok");
+        showToast(next ? t("settings.worktree.shown") : t("settings.worktree.hidden"), "ok");
       } else {
-        showToast("本地存储不可用，手动 Worktree 控件设置仅在本次会话生效。", "info");
+        showToast(t("settings.worktree.sessionOnly"), "info");
       }
     }
     // Cross-window changes are already dispatched by the storage watcher.
@@ -219,14 +225,14 @@ export function createAppearanceView(ctx: ViewContext) {
 
   function describeSurfaceStatus(style: UiSurfaceStyle): string {
     const deg = state.liquidGlass?.getDegradationState();
-    const base = style === "solid_minimal" ? "极简实色（已关闭半透明与环境微光）" : "液态玻璃（默认）";
-    if (!deg || style === "solid_minimal") return `当前主题：${base}`;
+    const base = style === "solid_minimal" ? t("settings.appearance.solidStatus") : t("settings.appearance.liquidGlass");
+    if (!deg || style === "solid_minimal") return t("settings.appearance.active", { style: base });
     const notes: string[] = [];
-    notes.push(deg.refractionEnabled ? "SVG SDF 三通道折射就绪" : "CSS 光学回退");
-    if (deg.motionAttr === "reduced") notes.push("减弱动态");
-    if (deg.transparencyAttr === "reduced") notes.push("降低透明");
-    if (deg.contrastAttr === "high") notes.push("高对比度");
-    return `当前主题：${base} · ${notes.join(" / ")}`;
+    notes.push(deg.refractionEnabled ? t("settings.appearance.refractionReady") : t("settings.appearance.cssFallback"));
+    if (deg.motionAttr === "reduced") notes.push(t("settings.appearance.reducedMotion"));
+    if (deg.transparencyAttr === "reduced") notes.push(t("settings.appearance.reducedTransparency"));
+    if (deg.contrastAttr === "high") notes.push(t("settings.appearance.highContrast"));
+    return t("settings.appearance.activeWithNotes", { style: base, notes: notes.join(" / ") });
   }
 
   function applySurfaceStyle(style: UiSurfaceStyle, persist = false): void {
@@ -245,12 +251,12 @@ export function createAppearanceView(ctx: ViewContext) {
         patch: { uiThemeStyle: style },
       }).then((result) => {
         if (result.isError) {
-          showToast("保存外观主题失败（已在本地生效）。", "error");
+          showToast(t("settings.appearance.saveFailed"), "error");
         } else {
-          showToast(style === "solid_minimal" ? "已切换为极简实色主题（全局生效）。" : "已切换为液态玻璃主题（全局生效）。", "ok");
+          showToast(style === "solid_minimal" ? t("settings.appearance.solidSaved") : t("settings.appearance.glassSaved"), "ok");
         }
       }).catch(() => {
-        showToast("保存外观主题失败（已在本地生效）。", "error");
+        showToast(t("settings.appearance.saveFailed"), "error");
       });
     }
   }
@@ -374,5 +380,11 @@ export function createAppearanceView(ctx: ViewContext) {
     themeMutationObserver = null;
   }
 
-  return { setHostContext, onThemeChange, syncThemeSettingsUi, applySurfaceStyle, calibrateSurfaceStyle, disposeAppearance };
+  function refreshAppearanceLocale(): void {
+    syncThemeButton();
+    syncThemeSettingsUi();
+    setText(elements.appearanceStatus, describeSurfaceStatus(state.surfaceStyle));
+  }
+
+  return { refreshAppearanceLocale, setHostContext, onThemeChange, syncThemeSettingsUi, applySurfaceStyle, calibrateSurfaceStyle, disposeAppearance };
 }

@@ -1,13 +1,14 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as esbuild from "esbuild";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import lockfile from "proper-lockfile";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
-import { bindNativeMember, boardLeadConversation, readBoardActivity } from "../src/activity";
+import { bindNativeMember, boardLeadConversation, readBoardActivity, recordNativeActivity } from "../src/activity";
 import { buildUiSnapshot } from "../src/ui/snapshot";
 import type { ApprovalMode } from "../src/approval";
 import { TaskBoard } from "../src/task-board";
@@ -293,6 +294,34 @@ describe("track-activity hook decisions", () => {
     expect(decisionOf(result.stdout)).toEqual({});
   });
 
+  it.each(["PreInvocation", "SessionStart"] as const)("only remembers a workspace with team state on %s", async (eventName) => {
+    const foreground = await mkdtemp(path.join(artifactRoot, "foreground-"));
+    const background = await mkdtemp(path.join(artifactRoot, "background-"));
+    const activeFile = path.join(artifactRoot, ".gemini", "config", "agent-team", "active-workspace.json");
+    const dispatch = async (workspace: string, conversationId: string) => {
+      const result = await runHook(trackHookPath, payload(workspace, conversationId, eventName, {
+        name: "read_file", args: { Path: "src/read.ts" },
+      }), { workspace, stateDir: path.join(workspace, ".agent-team") });
+      expect(result.code).toBe(0);
+      expect(decisionOf(result.stdout)).toEqual({});
+    };
+    const foregroundId = randomUUID();
+    const backgroundId = randomUUID();
+    await mkdir(path.join(foreground, ".agent-team"));
+    await dispatch(foreground, foregroundId);
+    const before = await readFile(activeFile, "utf8");
+    expect(JSON.parse(before)).toMatchObject({ workspace_root: await realpath(foreground), conversation_id: foregroundId });
+
+    await dispatch(background, backgroundId);
+    expect(await readFile(activeFile, "utf8")).toBe(before);
+
+    await mkdir(path.join(background, ".agent-team"));
+    await dispatch(background, backgroundId);
+    expect(JSON.parse(await readFile(activeFile, "utf8"))).toMatchObject({
+      workspace_root: await realpath(background), conversation_id: backgroundId,
+    });
+  });
+
   it("captures Lead from a verified host conversation and ignores other conversations", async () => {
     const boardId = "wake-binding";
     const board = new TaskBoard({ workspaceRoot: trackWorkspace, boardId });
@@ -316,6 +345,38 @@ describe("track-activity hook decisions", () => {
       expect(JSON.stringify(await buildUiSnapshot(board))).not.toContain(leadId);
     } finally {
       await board.close();
+    }
+  });
+
+  it("does not write a stale Lead event to the source after a cross-board move", async () => {
+    const source = new TaskBoard({ workspaceRoot: trackWorkspace, boardId: "wake-race-source" });
+    const destination = new TaskBoard({ workspaceRoot: trackWorkspace, boardId: "wake-race-destination" });
+    const conversationId = randomUUID();
+    const lead = { conversationId, memberId: "lead", role: "lead" } as const;
+    const activityFile = path.join(source.stateDir, source.boardId, "activity.json");
+    try {
+      await bindNativeMember(source, lead);
+      let sourceAfterMove: string | undefined;
+      const acquire = lockfile.lock;
+      const spy = vi.spyOn(lockfile, "lock").mockImplementationOnce(async (file, options) => {
+        // The hook has resolved the source binding but has not taken its lock.
+        expect(path.relative(activityFile, file)).toBe("");
+        await bindNativeMember(destination, lead);
+        sourceAfterMove = await readFile(activityFile, "utf8");
+        return acquire(file, options);
+      });
+      try {
+        expect(await recordNativeActivity(trackWorkspace, trackStateDir, conversationId, { state: "thinking" })).toBe(false);
+      } finally {
+        spy.mockRestore();
+      }
+      expect(sourceAfterMove).toBeDefined();
+      const sourceAfterHook = await readFile(activityFile, "utf8");
+      expect(sourceAfterHook).toBe(sourceAfterMove);
+      expect(JSON.parse(sourceAfterHook)).not.toHaveProperty("lead_conversation_id");
+      expect(await boardLeadConversation(destination)).toMatchObject({ conversation_id: conversationId });
+    } finally {
+      await Promise.all([source.close(), destination.close()]);
     }
   });
 

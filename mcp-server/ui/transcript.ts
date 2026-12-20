@@ -1,3 +1,4 @@
+import { formatDateTime, formatNumber, getLocale, t, type I18nKey } from "./i18n/index.js";
 /*
  * Phase 3.4 transcript view: the full conversation of one external teammate
  * (instructions, collapsible Thinking blocks, collapsible tool calls, full body)
@@ -36,6 +37,7 @@
  */
 
 import { createMarkdownElement, renderMarkdown } from "./markdown.js";
+import { copyText } from "./view-utils.js";
 
 export interface TranscriptLoadRequest {
   /** `tail` reads the newest window, `before` walks back from `beforeIndex`, `after` advances past `afterIndex`. */
@@ -81,6 +83,8 @@ export type TranscriptTab = "conversation" | "overview";
 
 export interface TranscriptView {
   element: HTMLElement;
+  /** Repaint loaded content without touching the paging session. */
+  refreshLocale: () => void;
   /** Pulls a newer page when allowed; resolves once the view settled. */
   refresh: () => Promise<void>;
   /**
@@ -240,8 +244,8 @@ function chipsOf(entry: TranscriptEntry): string[] {
     if (block.tool !== "" && !tools.includes(block.tool) && tools.length < 4) tools.push(block.tool);
   }
   if (tools.length > 0) return tools;
-  if (kinds.has("thinking")) return ["思考"];
-  if (kinds.has("text")) return ["文本"];
+  if (kinds.has("thinking")) return [t("transcript.chipsOf.thinking")];
+  if (kinds.has("text")) return [t("transcript.chipsOf.text")];
   return [];
 }
 
@@ -251,20 +255,18 @@ function isRunningTail(entry: TranscriptEntry): boolean {
 }
 
 function roleName(role: EntryRole): string {
-  if (role === "user") return "指令";
-  if (role === "assistant") return "输出";
-  if (role === "tool") return "工具结果";
-  if (role === "system") return "系统";
-  return "记录";
+  if (role === "user") return t("transcript.roleName.instruction");
+  if (role === "assistant") return t("transcript.roleName.output");
+  if (role === "tool") return t("transcript.roleName.toolOutput");
+  if (role === "system") return t("transcript.roleName.system");
+  return t("transcript.roleName.record");
 }
 
 function formatClock(iso: string): string {
   if (iso === "") return "";
   const time = Date.parse(iso);
   if (!Number.isFinite(time)) return "";
-  const date = new Date(time);
-  const pad = (value: number): string => String(value).padStart(2, "0");
-  return pad(date.getHours()) + ":" + pad(date.getMinutes()) + ":" + pad(date.getSeconds());
+  return formatDateTime(time, { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string): HTMLElementTagNameMap[K] {
@@ -297,36 +299,6 @@ function icon(pathData: string): SVGSVGElement {
 const ICON_CHEVRON = "M4 6l4 4 4-4";
 const ICON_COPY = "M6 3h6.5A1.5 1.5 0 0 1 14 4.5V11M10 5H3.5A1.5 1.5 0 0 0 2 6.5V13";
 
-// ── Clipboard: async API first, a hidden textarea only when it is unavailable.
-
-async function copyText(text: string): Promise<boolean> {
-  const clipboard = typeof navigator === "undefined" ? undefined : navigator.clipboard;
-  if (clipboard && typeof clipboard.writeText === "function") {
-    try {
-      await clipboard.writeText(text);
-      return true;
-    } catch {
-      // Permission, insecure origin or a sandboxed frame: fall through.
-    }
-  }
-  const area = el("textarea", "tr-visually-hidden");
-  area.value = text;
-  area.setAttribute("readonly", "");
-  area.setAttribute("tabindex", "-1");
-  const host = document.body;
-  if (!host) return false;
-  host.append(area);
-  area.select();
-  let copied = false;
-  try {
-    copied = typeof document.execCommand === "function" && document.execCommand("copy");
-  } catch {
-    copied = false;
-  }
-  area.remove();
-  return copied;
-}
-
 function truncatedNote(text: string): HTMLElement {
   const note = el("div", "tr-truncated");
   note.textContent = text;
@@ -353,7 +325,7 @@ function blockNode(block: TranscriptBlock, state: ViewState, foldId: string): HT
 
 function textNode(block: TranscriptBlock): HTMLElement {
   const wrap = markdownNode(block.text);
-  if (block.truncated) wrap.append(truncatedNote("该段内容在记录时已被截断。"));
+  if (block.truncated) wrap.append(truncatedNote(t("transcript.textNode.truncatedNote")));
   return wrap;
 }
 
@@ -373,26 +345,26 @@ function collapsibleNode(block: TranscriptBlock, state: ViewState, foldId: strin
   summary.append(foldChevron(), title);
   if (block.truncated) {
     const flag = el("span", "tr-chip");
-    flag.textContent = "已截断";
+    flag.textContent = t("transcript.collapsibleNode.truncated");
     summary.append(flag);
   }
   const meta = el("span", "tr-fold-meta");
-  meta.textContent = block.text.length.toLocaleString("zh-CN") + " 字";
+  meta.textContent = t("transcript.collapsibleNode.metaTextContent", { characterCount: formatNumber(block.text.length) });
   summary.append(meta);
   details.append(summary);
   const body = el("div", "tr-fold-body");
   if (block.kind === "tool_call") {
     const pre = el("pre", "tr-pre");
     const code = el("code");
-    code.textContent = block.text === "" ? "（无参数）" : block.text;
+    code.textContent = block.text === "" ? t("transcript.collapsibleNode.codeTextContent") : block.text;
     pre.append(code);
     body.append(pre);
-    if (block.text !== "") body.insertBefore(copyToolButton("复制参数", block.text), body.firstChild);
+    if (block.text !== "") body.insertBefore(copyToolButton(t("transcript.collapsibleNode.copyArguments"), block.text), body.firstChild);
   } else {
     body.append(markdownNode(block.text));
-    if (block.kind === "tool_result" && block.text !== "") body.insertBefore(copyToolButton("复制结果", block.text), body.firstChild);
+    if (block.kind === "tool_result" && block.text !== "") body.insertBefore(copyToolButton(t("transcript.collapsibleNode.copyResult"), block.text), body.firstChild);
   }
-  if (block.truncated) body.append(truncatedNote("该段内容在记录时已被截断。"));
+  if (block.truncated) body.append(truncatedNote(t("transcript.textNode.truncatedNote")));
   details.append(body);
   // Restore before listening, so the initial state never looks like a user toggle.
   details.open = state.folds.get(foldId) === true;
@@ -403,9 +375,9 @@ function collapsibleNode(block: TranscriptBlock, state: ViewState, foldId: strin
 }
 
 function foldTitle(block: TranscriptBlock): string {
-  if (block.kind === "thinking") return "思考";
-  const name = block.tool === "" ? (block.kind === "tool_call" ? "工具" : "工具结果") : block.tool;
-  return block.kind === "tool_call" ? "调用工具：" + name : "工具结果：" + name;
+  if (block.kind === "thinking") return t("transcript.chipsOf.thinking");
+  const name = block.tool === "" ? (block.kind === "tool_call" ? t("transcript.foldTitle.name") : t("transcript.roleName.toolOutput")) : block.tool;
+  return block.kind === "tool_call" ? t("transcript.foldTitle.copy", { name }) : t("transcript.foldTitle.copy2", { name });
 }
 
 // ── Long instructions: a prompt taller than four lines (or wider than ~260
@@ -474,14 +446,14 @@ function instructionNode(entry: TranscriptEntry, state: ViewState): HTMLElement 
   toggle.type = "button";
   toggle.dataset.action = "instruction";
   toggle.setAttribute("aria-expanded", open ? "true" : "false");
-  toggle.textContent = open ? "收起指令" : "展开完整指令";
+  toggle.textContent = open ? t("transcript.instructionNode.toggleTextContent") : t("transcript.instructionNode.toggleTextContent2");
   const meta = el("span", "tr-instr-meta");
-  meta.textContent = text.split("\n").length.toLocaleString("zh-CN") + " 行 · " + text.length.toLocaleString("zh-CN") + " 字";
+  meta.textContent = t("transcript.instructionNode.metaTextContent", { lineCount: formatNumber(text.split("\n").length), characterCount: formatNumber(text.length) });
   toggle.addEventListener("click", () => {
     const next = wrap.dataset.expanded !== "true";
     wrap.dataset.expanded = next ? "true" : "false";
     toggle.setAttribute("aria-expanded", next ? "true" : "false");
-    toggle.textContent = next ? "收起指令" : "展开完整指令";
+    toggle.textContent = next ? t("transcript.instructionNode.toggleTextContent") : t("transcript.instructionNode.toggleTextContent2");
     if (next) {
       state.openInstructions.add(entry.index);
       if (full.childElementCount === 0) appendBlocks(full, entry, state, false);
@@ -525,8 +497,8 @@ function toolCallCountOf(blocks: readonly TranscriptBlock[]): number {
 }
 
 function toolStepTitle(blocks: readonly TranscriptBlock[], live: boolean): string {
-  if (live) return "正在执行工具…";
-  return "已调用 " + toolCallCountOf(blocks).toLocaleString("zh-CN") + " 个工具";
+  if (live) return t("transcript.toolStepTitle.copy");
+  return t("transcript.toolStepTitle.copy2", { toolCount: formatNumber(toolCallCountOf(blocks)) });
 }
 
 /** `：read_file、list_dir…` with at most three names. */
@@ -616,12 +588,12 @@ function copyToolButton(title: string, payload: string): HTMLElement {
   button.title = title;
   button.setAttribute("aria-label", title);
   const label = el("span");
-  label.textContent = "复制";
+  label.textContent = t("transcript.copyToolButton.copy");
   button.append(icon(ICON_COPY), label);
   button.addEventListener("click", () => {
     void copyText(payload).then((ok) => {
       if (!button.isConnected) return;
-      setText(label, ok ? "已复制" : "复制失败");
+      setText(label, ok ? t("transcript.copyToolButton.copyFeedback") : t("transcript.copyToolButton.copyFeedback2"));
       button.dataset.tone = ok ? "ok" : "error";
     });
   });
@@ -728,7 +700,7 @@ function previewReplyItem(entry: TranscriptEntry, text: string): HTMLElement {
   item.dataset.role = "assistant";
   item.dataset.kind = "text";
   item.dataset.index = String(entry.index);
-  item.append(previewHead(entry, "回复"), previewBody(text));
+  item.append(previewHead(entry, t("transcript.previewReplyItem.previewHead")), previewBody(text));
   return item;
 }
 
@@ -738,12 +710,12 @@ function previewToolItem(entry: TranscriptEntry, block: TranscriptBlock): HTMLEl
   item.dataset.kind = block.kind;
   item.dataset.index = String(entry.index);
   const name = block.tool.trim();
-  const action = block.kind === "tool_call" ? "工具调用" : "工具结果";
+  const action = block.kind === "tool_call" ? t("transcript.previewToolItem.action") : t("transcript.roleName.toolOutput");
   const label = name === "" ? action : action + " · " + name;
   const text = block.text.trim();
   let source: string;
-  if (block.kind === "tool_call") source = text === "" ? "（无参数）" : previewFenced(text, "json");
-  else source = text === "" ? "（无输出）" : text;
+  if (block.kind === "tool_call") source = text === "" ? t("transcript.collapsibleNode.codeTextContent") : previewFenced(text, "json");
+  else source = text === "" ? t("transcript.previewToolItem.source") : text;
   item.append(previewHead(entry, label), previewBody(source));
   return item;
 }
@@ -780,7 +752,7 @@ export function renderTranscriptPreview(raw: unknown, options?: TranscriptPrevie
     const button = el("button", "tr-preview-open");
     button.type = "button";
     button.dataset.action = "open-conversation";
-    button.textContent = "全屏查看完整对话";
+    button.textContent = t("memberDetail.createMemberView.full");
     button.addEventListener("click", () => { onOpen(); });
     root.append(button);
   }
@@ -790,21 +762,21 @@ export function renderTranscriptPreview(raw: unknown, options?: TranscriptPrevie
 function overviewCard(state: ViewState): HTMLElement {
   const card = el("section", "tr-overview");
   const meta = el("div", "tr-overview-meta");
-  const hint = state.hasOlder ? "（向上可加载更早）" : "";
-  meta.textContent = state.label + " · " + (state.hasLoaded ? "已显示 " + state.order.length + " 条记录" + hint : "正在同步");
+  const hint = state.hasOlder ? t("transcript.overviewCard.hint") : "";
+  meta.textContent = (state.label || t("transcript.createTranscriptView.label")) + " · " + (state.hasLoaded ? t("transcript.overviewCard.metaTextContent", { orderCount: state.order.length, hint }) : t("transcript.overviewCard.metaTextContent2"));
   card.append(meta);
   const instructions = el("div", "tr-overview-group");
-  instructions.append(groupTitle("你的指令"));
+  instructions.append(groupTitle(t("transcript.overviewCard.groupTitle")));
   const replies = el("div", "tr-overview-group");
-  replies.append(groupTitle("执行与回复"));
+  replies.append(groupTitle(t("transcript.overviewCard.groupTitle2")));
   for (const key of state.order) {
     const entry = state.entries.get(key);
     if (!entry) continue;
     if (entry.role === "user") instructions.append(instructionLine(entry));
     else if (entry.role === "assistant") replies.append(replyLine(entry));
   }
-  if (instructions.childElementCount === 1) instructions.append(quietLine("还没有指令"));
-  if (replies.childElementCount === 1) replies.append(quietLine("还没有回复"));
+  if (instructions.childElementCount === 1) instructions.append(quietLine(t("transcript.overviewCard.quietLine")));
+  if (replies.childElementCount === 1) replies.append(quietLine(t("transcript.overviewCard.quietLine2")));
   card.append(instructions, replies);
   return card;
 }
@@ -899,7 +871,7 @@ function entryNode(entry: TranscriptEntry, live: boolean, key: string, state: Vi
   else appendBlocks(body, entry, state, running);
   if (body.childElementCount === 0) {
     const empty = el("p", "tr-paragraph");
-    empty.textContent = "（空消息）";
+    empty.textContent = t("transcript.entryNode.emptyTextContent");
     body.append(empty);
   }
   card.append(body);
@@ -952,7 +924,7 @@ interface ViewState {
   /** A load is in flight for the older direction; drives the top button. */
   loadingOlder: boolean;
   controller: AbortController | null;
-  error: string;
+  error: I18nKey | "";
   tab: Tab;
   /** The tab actually visible last time; a forced fallback still notifies the host. */
   visibleTab: Tab;
@@ -1020,7 +992,7 @@ export function createTranscriptView(options: TranscriptViewOptions): Transcript
     load: options.load,
     isActive: options.active,
     limit: normalizeLimit(options.limit),
-    label: label === "" ? "这位成员" : label,
+    label,
     entries: new Map<string, TranscriptEntry>(),
     order: [],
     oldestIndex: null,
@@ -1049,6 +1021,7 @@ export function createTranscriptView(options: TranscriptViewOptions): Transcript
   return {
     element: shell.root,
     refresh: () => refresh(state),
+    refreshLocale: () => refreshLocale(state),
     setOverview: (overview: HTMLElement | null) => setOverview(state, overview),
     setTab: (tab: TranscriptTab) => setTab(state, tab),
     destroy: () => dispose(state),
@@ -1057,7 +1030,7 @@ export function createTranscriptView(options: TranscriptViewOptions): Transcript
 function buildShell(state: ViewState, overview: HTMLElement | null, hideTabBar: boolean): Shell {
   const root = el("section", "tr");
   root.dataset.tab = "conversation";
-  root.setAttribute("aria-label", "对话记录");
+  root.setAttribute("aria-label", t("transcript.buildShell.setAttribute"));
   const view = el("div", "tr-pane");
   view.dataset.pane = "conversation";
   view.id = "tr-pane-conversation";
@@ -1070,14 +1043,14 @@ function buildShell(state: ViewState, overview: HTMLElement | null, hideTabBar: 
   const foot = el("div", "tr-foot");
   const older = el("button", "tr-more tr-older");
   older.type = "button";
-  older.textContent = "加载更早的记录";
+  older.textContent = t("transcript.buildShell.loadEarlier");
   older.hidden = true;
   older.addEventListener("click", () => {
     void loadOlder(state);
   });
   const latest = el("button", "tr-latest");
   latest.type = "button";
-  latest.textContent = "回到底部";
+  latest.textContent = t("transcript.buildShell.scrollToBottom");
   latest.hidden = true;
   latest.addEventListener("click", () => {
     void showLatest(state);
@@ -1107,19 +1080,41 @@ function buildShell(state: ViewState, overview: HTMLElement | null, hideTabBar: 
   return shell;
 }
 
+function refreshLocale(state: ViewState): void {
+  const shell = shells.get(state);
+  if (!shell || state.disposed) return;
+  const anchor = state.pinned ? null : captureAnchor(shell.list);
+  const scrollTop = shell.list.scrollTop;
+  const scrollLeft = shell.list.scrollLeft;
+  shell.root.setAttribute("aria-label", t("transcript.buildShell.setAttribute"));
+  shell.root.querySelector(".tr-tabs")?.setAttribute("aria-label", t("transcript.tabBar.setAttribute"));
+  for (const button of shell.root.querySelectorAll<HTMLButtonElement>("button.tr-tab")) {
+    const overview = button.dataset.tab === "overview";
+    setText(button, t(overview ? "member.focus.overview" : "transcript.buildShell.setAttribute"));
+    if (overview && button.disabled) button.title = t("transcript.tabBar.tasksTitle");
+  }
+  state.overviewRendered = -1;
+  render(state);
+  if (!state.pinned) {
+    shell.list.scrollTop = scrollTop;
+    if (anchor) restoreAnchor(shell.list, anchor);
+  }
+  shell.list.scrollLeft = scrollLeft;
+}
+
 function tabBar(state: ViewState, overview: HTMLElement | null): HTMLElement {
   const bar = el("div", "tr-tabs");
   bar.setAttribute("role", "tablist");
-  bar.setAttribute("aria-label", "对话与概览");
-  const conversation = tabButton("conversation", "对话记录");
-  const tasks = tabButton("overview", "概览与任务");
+  bar.setAttribute("aria-label", t("transcript.tabBar.setAttribute"));
+  const conversation = tabButton("conversation", t("transcript.buildShell.setAttribute"));
+  const tasks = tabButton("overview", t("member.focus.overview"));
   conversation.dataset.active = "true";
   conversation.setAttribute("aria-selected", "true");
   conversation.tabIndex = 0;
   const buttons = [conversation, tasks];
   if (overview === null) {
     tasks.disabled = true;
-    tasks.title = "没有可用的概览";
+    tasks.title = t("transcript.tabBar.tasksTitle");
     tasks.setAttribute("aria-disabled", "true");
   }
   for (const button of buttons) {
@@ -1273,7 +1268,7 @@ async function pullTail(state: ViewState): Promise<void> {
     }
   } catch (error) {
     if (!state.disposed) {
-      state.error = "对话记录加载失败，稍后会自动重试。";
+      state.error = "transcript.pullTail.stateError";
       void error;
     }
   } finally {
@@ -1310,7 +1305,7 @@ async function loadOlder(state: ViewState): Promise<void> {
     else applyPage(state, page, "older");
   } catch (error) {
     if (!state.disposed) {
-      state.error = "更早的记录加载失败，稍后重试。";
+      state.error = "transcript.loadOlder.stateError";
       void error;
     }
   } finally {
@@ -1550,9 +1545,10 @@ function render(state: ViewState): void {
   }
   const nodes = new Map<string, HTMLElement>();
   for (const item of plan) {
-    next.set(item.key, item.signature);
+    const signature = getLocale() + ":" + item.signature;
+    next.set(item.key, signature);
     const previous = held.get(item.key);
-    if (previous && state.rendered.get(item.key) === item.signature) {
+    if (previous && state.rendered.get(item.key) === signature) {
       nodes.set(item.key, previous);
       held.delete(item.key);
       continue;
@@ -1595,7 +1591,7 @@ function renderEmpty(state: ViewState): void {
   const shell = shells.get(state);
   if (!shell) return;
   const list = shell.list;
-  setText(shell.empty, state.error !== "" ? state.error : state.hasLoaded ? "还没有对话记录。成员开始工作后，这里会显示完整的对话。" : "正在同步对话记录…");
+  setText(shell.empty, state.error !== "" ? t(state.error) : state.hasLoaded ? t("transcript.renderEmpty.setText") : t("transcript.renderEmpty.setText2"));
   shell.empty.hidden = list.childElementCount > 0;
   list.hidden = list.childElementCount === 0 && state.hasLoaded;
 }
@@ -1606,7 +1602,7 @@ function renderFoot(state: ViewState): void {
   const older = shell.older;
   older.hidden = !state.hasOlder;
   older.disabled = state.loading || state.loadingOlder;
-  setText(older, state.loadingOlder ? "加载中…" : "加载更早的记录");
+  setText(older, state.loadingOlder ? t("common.loading") : t("transcript.buildShell.loadEarlier"));
   updateLatest(state);
 }
 
@@ -1616,7 +1612,7 @@ function updateLatest(state: ViewState): void {
   const newer = hasNewerEntries(state);
   shell.latest.hidden = !newer && (state.pinned || shell.list.childElementCount === 0);
   shell.latest.disabled = state.loading || state.loadingOlder;
-  setText(shell.latest, newer ? "回到最新" : "回到底部");
+  setText(shell.latest, newer ? t("transcript.updateLatest.goToLatest") : t("transcript.buildShell.scrollToBottom"));
 }
 
 function isNearBottom(list: HTMLElement): boolean {
@@ -1661,7 +1657,7 @@ async function showLatest(state: ViewState): Promise<void> {
     state.pinned = true;
   } catch (error) {
     if (!state.disposed) {
-      state.error = "对话记录加载失败，稍后会自动重试。";
+      state.error = "transcript.pullTail.stateError";
       void error;
     }
   } finally {

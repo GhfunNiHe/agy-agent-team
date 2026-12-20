@@ -4,6 +4,7 @@ import { Script } from "node:vm";
 import { build, transformSync } from "esbuild";
 import ts from "typescript";
 import { beforeAll, describe, expect, it, vi } from "vitest";
+import { t } from "../ui/i18n/index.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const CHROMIUM = "Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36";
@@ -267,7 +268,7 @@ LiquidGlassModule;`, { filename: enginePath });
   // Execute the actual theme handlers without starting the unrelated views or host transport.
   const appearance = fileURLToPath(new URL("../ui/appearance-view.ts", import.meta.url));
   const source = ts.createSourceFile(appearance, readFileSync(appearance, "utf8"), ts.ScriptTarget.Latest, true);
-  const names = new Set(["systemScheme", "hostContext", "appliedVariables", "themeMutationObserver", "backgroundTheme", "resolveTheme", "applyTheme", "setHostContext"]);
+  const names = new Set(["systemScheme", "hostContext", "appliedVariables", "themeMutationObserver", "backgroundTheme", "resolveTheme", "applyTheme", "syncThemeButton", "setHostContext"]);
   const factory = source.statements.find((node): node is ts.FunctionDeclaration =>
     ts.isFunctionDeclaration(node) && node.name?.text === "createAppearanceView");
   if (!factory?.body) throw new Error("Appearance view factory not found");
@@ -611,7 +612,7 @@ describe("task board host theme", () => {
     const primary = "--color-background-primary";
     const foreground = "--color-text-primary";
     const setHostContext = themeScript.runInNewContext({
-      ...fixture.context, state, elements: { theme: must(fixture.shell, "#theme-btn") }, liquidGlass: null,
+      ...fixture.context, state, t, elements: { theme: must(fixture.shell, "#theme-btn") }, liquidGlass: null,
       applyDocumentTheme: (theme: string) => { root.dataset.theme = theme; },
       applyHostStyleVariables: (variables: Record<string, string>, element: TestElement) => {
         for (const [key, value] of Object.entries(variables)) element.style.setProperty(key, value);

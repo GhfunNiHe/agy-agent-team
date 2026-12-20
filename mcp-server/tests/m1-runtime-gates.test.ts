@@ -1604,13 +1604,13 @@ function spawnRequest(workspace: string, extra: Record<string, unknown> = {}): R
  * as idle for a moment. wait() reports "ready" for an already-settled member, so
  * poll until the run is live instead of assuming the spawn response implies it.
  */
-async function waitForMemberRunning(client: Client, workspace: string, memberId = 'ext:worker'): Promise<void> {
+async function waitForMemberRunning(client: Client, workspace: string, memberId = 'ext:worker', boardId = BOARD_ID): Promise<void> {
   const deadline = Date.now() + 8_000;
   let last: unknown;
   while (Date.now() < deadline) {
     const status = await callTool(client, 'team_external_status', {
       workspace_root: workspace,
-      board_id: BOARD_ID,
+      board_id: boardId,
       member_id: memberId,
     });
     last = status.body.status;
@@ -1814,18 +1814,31 @@ describe('team-wake Sidecar anti-regression guard', () => {
     expect(killed.error).toBe(false);
   }, 60_000);
 
-  it('keeps the blocking wait and omits the Sidecar hint when Lead is not bound or the Sidecar is off', async () => {
+  it('keeps the blocking wait with an unbound Lead, and only reports it when the Sidecar is enabled', async () => {
     for (const sidecar of [true, false]) {
       const provider = await fakeProvider({ text: 'Holding the turn.', held: true });
       const session = await openSession({ sidecar });
       writeLoopbackModels(session.workspace, provider.baseUrl);
       if (!sidecar) await bindLead(session.client, session.workspace);
+      else writeWakeConsumerState(session.home);
 
+      const expectInactive = (body: Record<string, unknown>) => {
+        expect(body).not.toHaveProperty('sidecar_wake_degraded');
+        if (sidecar) {
+          expect(body).toMatchObject({
+            sidecar_wake_active: false,
+            wake_inactive_reason: 'lead_not_bound',
+            hint: expect.stringMatching(/team-wake is enabled.*no bound Lead.*team_native_bind.*conversation UUID/u),
+          });
+        } else {
+          expect(body).not.toHaveProperty('sidecar_wake_active');
+          expect(body).not.toHaveProperty('wake_inactive_reason');
+          expect(body).not.toHaveProperty('hint');
+        }
+      };
       const spawned = await callTool(session.client, 'team_external_spawn', spawnRequest(session.workspace));
       expect(spawned.error, 'sidecar=' + sidecar).toBe(false);
-      expect(spawned.body.sidecar_wake_active).toBeUndefined();
-      expect(spawned.body).not.toHaveProperty('sidecar_wake_degraded');
-      expect(spawned.body.hint).toBeUndefined();
+      expectInactive(spawned.body);
       await waitForMemberRunning(session.client, session.workspace);
 
       const messaged = await callTool(session.client, 'team_external_message', {
@@ -1835,9 +1848,7 @@ describe('team-wake Sidecar anti-regression guard', () => {
         message: 'Keep going.',
       });
       expect(messaged.error).toBe(false);
-      expect(messaged.body.sidecar_wake_active).toBeUndefined();
-      expect(messaged.body).not.toHaveProperty('sidecar_wake_degraded');
-      expect(messaged.body.hint).toBeUndefined();
+      expectInactive(messaged.body);
 
       const startedAt = Date.now();
       const waited = await callTool(session.client, 'team_external_wait', {
@@ -1849,9 +1860,7 @@ describe('team-wake Sidecar anti-regression guard', () => {
       const elapsed = Date.now() - startedAt;
       expect(waited.error).toBe(false);
       expect(waited.body).toMatchObject({ reason: 'timeout', messages: [] });
-      expect(waited.body.sidecar_wake_active).toBeUndefined();
-      expect(waited.body).not.toHaveProperty('sidecar_wake_degraded');
-      expect(waited.body.hint).toBeUndefined();
+      expectInactive(waited.body);
       expect(elapsed).toBeGreaterThanOrEqual(900);
 
       await callTool(session.client, 'team_external_kill', {
@@ -1861,6 +1870,40 @@ describe('team-wake Sidecar anti-regression guard', () => {
       });
     }
   }, 90_000);
+
+  it('does not give Sidecar diagnostics on scratch boards and uses ordinary wait', async () => {
+    const provider = await fakeProvider({ text: 'Holding the turn.', held: true });
+    const session = await openSession({ sidecar: true });
+    writeLoopbackModels(session.workspace, provider.baseUrl);
+    await bindLead(session.client, session.workspace);
+    writeWakeConsumerState(session.home);
+
+    const expectNoWakeFields = (body: Record<string, unknown>) => {
+      for (const key of ['sidecar_wake_active', 'sidecar_wake_degraded', 'sidecar_health', 'wake_inactive_reason', 'hint']) {
+        expect(body).not.toHaveProperty(key);
+      }
+    };
+    const spawned = await callTool(session.client, 'team_external_spawn', spawnRequest(session.workspace, { ephemeral: true }));
+    expect(spawned).toMatchObject({ error: false, body: { ephemeral: true, board_id: expect.stringMatching(/^ephemeral-/u) } });
+    const scratch = { workspace_root: session.workspace, board_id: spawned.body.board_id, member_id: 'ext:worker' };
+    try {
+      expectNoWakeFields(spawned.body);
+      await waitForMemberRunning(session.client, session.workspace, scratch.member_id, String(scratch.board_id));
+      const messaged = await callTool(session.client, 'team_external_message', { ...scratch, message: 'Keep going.' });
+      expect(messaged.error).toBe(false);
+      expectNoWakeFields(messaged.body);
+
+      const startedAt = Date.now();
+      const waited = await callTool(session.client, 'team_external_wait', {
+        workspace_root: session.workspace, board_id: scratch.board_id, member_ids: [scratch.member_id], mode: 'all', timeout_seconds: 1,
+      });
+      expect(waited).toMatchObject({ error: false, body: { reason: 'timeout' } });
+      expectNoWakeFields(waited.body);
+      expect(Date.now() - startedAt).toBeGreaterThanOrEqual(900);
+    } finally {
+      await callTool(session.client, 'team_external_kill', scratch);
+    }
+  }, 30_000);
 
   it('blocks and reports the unconfirmed gap when the Sidecar consumer is not healthy', async () => {
     const cases = [

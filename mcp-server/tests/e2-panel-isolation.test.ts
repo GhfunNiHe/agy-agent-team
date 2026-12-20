@@ -266,6 +266,10 @@ type AttentionItemLike = { id: string; signature: string; title: string; detail:
 type E2Views = {
   readSnapshot(data: unknown): SnapshotLike;
   collectAttentionItems(snapshot: unknown, scope?: { workspaceRoot?: string | null; boardId?: string | null }): AttentionItemLike[];
+  attentionScopePrefix(workspaceRoot: string, boardId: string): string;
+  DISMISSED_ATTENTION_KEY: string;
+  loadDismissedAttentionKeys(): Set<string>;
+  persistDismissedAttentionKeys(change: { added?: Iterable<string>; removed?: Iterable<string> }): void;
   createChromeView(ctx: unknown, actions: unknown): { renderAttentionBanner(): void };
   createDrawerView(ctx: unknown, actions: unknown): { renderDrawer(force?: boolean): void };
   createMemberView(ctx: unknown, actions: unknown): { renderMemberView(force?: boolean): void; closeMember?(): void };
@@ -277,7 +281,7 @@ beforeAll(async () => {
   const { outputFiles } = await build({
     stdin: {
       resolveDir: resolve(import.meta.dirname, "../ui"),
-      contents: ["snapshot-reader", "attention", "chrome-view", "drawer-view", "member-view", "worktree-controls"]
+      contents: ["snapshot-reader", "attention", "chrome-view", "drawer-view", "member-view", "worktree-controls", "view-context"]
         .map(name => `export * from "./${name}.ts";`).join("\n"),
     },
     platform: "browser", target: "es2022", bundle: true, globalName: "E2Views", format: "iife", write: false,
@@ -297,9 +301,12 @@ async function flush() {
   await setImmediate();
 }
 
-function mount() {
+function mount(storage = new Map<string, string>()) {
   const doc = createFakeDocument();
-  const views = script.runInNewContext(globalContext(doc)) as E2Views;
+  const views = script.runInNewContext({ ...globalContext(doc), localStorage: {
+    getItem: (key: string) => storage.get(key) ?? null,
+    setItem: (key: string, value: string) => { storage.set(key, value); },
+  } }) as E2Views;
   const fields = new Map<string, FakeNode>();
   const control = (name: string) => {
     if (!fields.has(name)) fields.set(name, new FakeNode("div", doc));
@@ -321,7 +328,7 @@ function mount() {
     surfaceStyle: "liquid_glass", destroyed: false, themeMode: "host", crewCompactOverride: null,
     liquidGlass: null, sending: false, relaySending: false, killArmedNodeId: null, selectionVersion: 0,
     deliveryMode: "follow_up", avatarRevision: 0, approval: null, activityOpen: false, autoFollowLatestBoard: false,
-    selectedPlan: false, focusedMemberId: null, focusTaskId: null, dismissedAttentionKeys: new Set<string>(),
+    selectedPlan: false, focusedMemberId: null, focusTaskId: null, dismissedAttentionKeys: views.loadDismissedAttentionKeys(),
     attentionExpanded: false, workspaces: [], boards: [], planDraftTab: "plan", avatarPlane: null,
   };
   const ctx: Record<string, any> = {
@@ -902,14 +909,81 @@ function mainFunctionSource(names: string[]): string {
   return transformSync(chunks.join("\n") + "\n({ " + names.join(", ") + " });", { loader: "ts" }).code;
 }
 
+describe("persisted attention episodes", () => {
+  it("dismisses all P0/P2 alerts through a reload and timestamp changes, until an alert actually changes", () => {
+    const storage = new Map<string, string>();
+    const snapshot = (updated_at: string, can_continue = false) => ({
+      board_id: "default",
+      nodes: [
+        { id: "approval", kind: "external", label: "Approval", state: "blocked", block_reason: "permission_required", updated_at },
+        { id: "error", kind: "external", label: "Error", state: "error", can_message: true, can_continue, updated_at },
+      ],
+    });
+    const before = mount(storage);
+    before.state.snapshot = before.views.readSnapshot(snapshot("2026-04-01T00:00:00Z"));
+    const chrome = before.views.createChromeView(before.ctx, {});
+    chrome.renderAttentionBanner();
+    const banner = before.control("attentionBanner");
+    expect(banner.hidden).toBe(false);
+    banner.querySelector(".attention-dismiss-btn")!.fire("click");
+    expect(banner.hidden).toBe(true);
+    const persisted = JSON.parse(storage.get(before.views.DISMISSED_ATTENTION_KEY)!);
+    expect(persisted).toHaveLength(2);
+    expect(persisted[0]).toContain("p0:node:approval:permission_required");
+    expect(persisted[1]).toContain("p2:node:error:error:");
+
+    const after = mount(storage);
+    const reloaded = after.views.createChromeView(after.ctx, {});
+    after.state.snapshot = after.views.readSnapshot(snapshot("2026-04-02T00:00:00Z"));
+    reloaded.renderAttentionBanner();
+    expect(after.control("attentionBanner").hidden).toBe(true);
+    after.state.snapshot = after.views.readSnapshot(snapshot("2026-04-03T00:00:00Z", true));
+    reloaded.renderAttentionBanner();
+    expect(after.control("attentionBanner").hidden).toBe(false);
+    expect(after.control("attentionBanner").text).toContain("Error");
+  });
+
+  it("tolerates invalid or disabled storage and bounds merged writes by FIFO", () => {
+    const storage = new Map<string, string>();
+    const { views } = mount(storage);
+    const otherPanel = mount(storage);
+    storage.set(views.DISMISSED_ATTENTION_KEY, "invalid JSON");
+    expect([...views.loadDismissedAttentionKeys()]).toEqual([]);
+    const initial = Array.from({ length: 200 }, (_, i) => `signature-${i}`);
+    views.persistDismissedAttentionKeys({ added: initial });
+    otherPanel.views.persistDismissedAttentionKeys({ added: ["last", "signature-100"] });
+    expect([...views.loadDismissedAttentionKeys()]).toEqual([...initial.slice(1), "last"]);
+    const disabled = script.runInNewContext(globalContext(createFakeDocument())) as E2Views;
+    expect([...disabled.loadDismissedAttentionKeys()]).toEqual([]);
+    expect(() => disabled.persistDismissedAttentionKeys({ added: ["safe"] })).not.toThrow();
+  });
+
+  it("silences historical blocked external nodes only with complete proof and keeps approval alerts", () => {
+    const { views } = mount();
+    const node = { id: "ext:alice", kind: "external", label: "Alice", state: "blocked", can_message: false, task_ids: ["t"] };
+    const task = { id: "t", subject: "Task", status: "completed" };
+    const snapshot = { board_id: "default", nodes: [node], tasks: [task], task_count: 1, runtime_connected: true };
+    const alerts = (value: unknown) => views.collectAttentionItems(views.readSnapshot(value));
+    expect(alerts(snapshot)).toEqual([]);
+    expect(alerts({ ...snapshot, runtime_connected: false })).toHaveLength(1);
+    expect(alerts({ ...snapshot, task_count: 2 })).toHaveLength(1);
+    expect(alerts({ ...snapshot, tasks: [{ ...task, status: "in_progress" }] })).toHaveLength(1);
+    expect(alerts({ ...snapshot, nodes: [{ ...node, can_message: undefined }] })).toHaveLength(1);
+    expect(alerts({ ...snapshot, nodes: [{ ...node, can_continue: true }] })).toHaveLength(1);
+    expect(alerts({ ...snapshot, nodes: [{ ...node, block_reason: "permission_required" }] })[0]?.id).toBe("p0:node:ext:alice");
+  });
+});
+
 describe("E2-7(3) main session and snapshot cleanup", () => {
-  it("clears dismissed attention and advances the session generation on session reset while still refreshing settings", () => {
+  it("retains scoped dismissals while advancing the session generation and refreshing settings", () => {
     const updateSettingsPanels = vi.fn();
+    const { views } = mount();
+    const dismissed = ["board-a", "board-b"].map(board => views.attentionScopePrefix("/ws/a", board) + "p0:node:alice:permission_required");
     const state: Record<string, any> = {
       token: "tokA", boardId: "board-a", workspaceRoot: "/ws/a", snapshot: {}, drafts: { k: "d" }, draftVersions: { k: 1 },
       relayDrafts: { r: "x" }, relayDraftVersions: { r: 1 }, surface: "main", standaloneMember: null,
       availableModelAliases: [], sending: false, relaySending: false, avatarPlane: null, approval: null,
-      dismissedAttentionKeys: new Set(["p2:node:ext:alice:error::本次失败"]), attentionExpanded: true,
+      dismissedAttentionKeys: new Set(dismissed), attentionExpanded: true,
     };
     const context: Record<string, any> = {
       state,
@@ -922,7 +996,7 @@ describe("E2-7(3) main session and snapshot cleanup", () => {
     };
     const api = new Script(mainFunctionSource(["clearSessionState"])).runInNewContext(context) as { clearSessionState(): void };
     api.clearSessionState();
-    expect(state.dismissedAttentionKeys.size).toBe(0);
+    expect([...state.dismissedAttentionKeys]).toEqual(dismissed);
     expect(state.attentionExpanded).toBe(false);
     expect(updateSettingsPanels).toHaveBeenCalledTimes(1);
     expect(state.token).toBeNull();
@@ -930,40 +1004,58 @@ describe("E2-7(3) main session and snapshot cleanup", () => {
     expect(state.sessionGeneration).toBe(1);
   });
 
-  it("clears dismissed attention and advances the generation on a board switch but preserves both on same-board polls", () => {
-    const { views } = mount();
-    const snapshot = (boardId: string, revision = 1) => views.readSnapshot({ board_id: boardId, tasks: [{ id: "task-1", subject: "任务", revision, status: "in_progress" }] });
-    const state: Record<string, any> = {
-      token: "tokA", sessionGeneration: 5, boardId: "board-a", workspaceRoot: "/ws/a", statusKind: "none", statusMessage: "",
-      surface: "main", standaloneMember: null, selectedNodeId: "", selectedTaskId: null, selectedPlan: false,
-      focusedMemberId: null, focusTaskId: null, autoFollowLatestBoard: false,
-      snapshot: snapshot("board-a"),
-      dismissedAttentionKeys: new Set(["p2:task:task-1:r1:blocked:reason"]), attentionExpanded: true,
-    };
-    const renderAttentionBanner = vi.fn();
-    const context: Record<string, any> = {
-      state,
-      showToast: vi.fn(), announce: vi.fn(), budgetNotice: vi.fn(() => ""), verifyNotice: vi.fn(() => ""),
+  it("keeps active dismissals across a board round trip and prunes only resolved signatures in the current scope", () => {
+    const storage = new Map<string, string>();
+    const { views, state, ctx, control } = mount(storage);
+    const blocked = { id: "ext:alice", kind: "external", label: "Alice", state: "blocked", block_reason: "permission_required" };
+    const snapshot = (boardId: string, active = true) => views.readSnapshot({
+      board_id: boardId, tasks: [], task_count: 0, nodes: active ? [blocked] : [],
+    });
+    const signature = (workspaceRoot: string, boardId: string) => views.collectAttentionItems(snapshot(boardId), { workspaceRoot, boardId })[0]!.signature;
+    const a = signature("/ws/a", "board-a"), b = signature("/ws/a", "board-b");
+    const other = signature("/ws/b", "board-a"), rootless = signature("", "board-a");
+    views.persistDismissedAttentionKeys({ added: [a, b, other, rootless] });
+    Object.assign(state, {
+      sessionGeneration: 5, boardId: "board-a", snapshot: snapshot("board-a"),
+      dismissedAttentionKeys: views.loadDismissedAttentionKeys(), attentionExpanded: true,
+    });
+    const chrome = views.createChromeView(ctx, {});
+    const context = {
+      ...views, state,
+      showToast: vi.fn(), announce: vi.fn(), budgetNotice: () => "", verifyNotice: () => "",
       findNode: () => null, findTask: () => null, closeDrawer: vi.fn(), setSurface: vi.fn(),
-      renderTopology: vi.fn(), renderBoard: vi.fn(), renderAttentionBanner, renderMemberView: vi.fn(),
+      renderTopology: vi.fn(), renderBoard: vi.fn(), renderAttentionBanner: chrome.renderAttentionBanner, renderMemberView: vi.fn(),
       renderDrawer: vi.fn(), renderActivity: vi.fn(), renderStatus: vi.fn(), updateHeader: vi.fn(),
-      updateAvatarSettings: vi.fn(), ensureAvatars: vi.fn(async () => {}), refreshBoardsForAutoFollow: vi.fn(async () => {}),
+      updateAvatarSettings: vi.fn(), ensureAvatars: vi.fn(), refreshBoardsForAutoFollow: vi.fn(),
       hasCurrentRunningMembers: () => false, autoFollowPollTick: 0,
     };
-    const api = new Script(mainFunctionSource(["applySnapshot"])).runInNewContext(context) as { applySnapshot(snapshot: unknown, force?: boolean): void };
+    const api = new Script(mainFunctionSource(["applySnapshot"])).runInNewContext(context) as { applySnapshot(snapshot: unknown, initial: boolean): void };
+    const banner = control("attentionBanner");
     api.applySnapshot(snapshot("board-b"), false);
     expect(state.boardId).toBe("board-b");
     expect(state.sessionGeneration).toBe(6);
-    expect(state.dismissedAttentionKeys.size).toBe(0);
+    expect([...state.dismissedAttentionKeys]).toEqual([a, b, other, rootless]);
     expect(state.attentionExpanded).toBe(false);
-    expect(renderAttentionBanner).toHaveBeenCalled();
-    state.dismissedAttentionKeys.add("keep-me");
-    state.attentionExpanded = true;
-    api.applySnapshot(snapshot("board-b", 2), false);
-    expect(state.dismissedAttentionKeys.has("keep-me")).toBe(true);
-    expect(state.attentionExpanded).toBe(true);
+    expect(banner.hidden).toBe(true);
+
+    api.applySnapshot(snapshot("board-b"), false);
     expect(state.sessionGeneration).toBe(6);
     api.applySnapshot(snapshot("board-a"), false);
     expect(state.sessionGeneration).toBe(7);
+    expect(banner.hidden).toBe(true);
+
+    state.workspaceRoot = "";
+    api.applySnapshot(snapshot("board-a", false), false);
+    expect([...views.loadDismissedAttentionKeys()]).toEqual([a, b, other, rootless]);
+    state.workspaceRoot = "/ws/a";
+    state.boardId = "";
+    api.applySnapshot({ ...snapshot("board-a", false)!, board_id: "" }, false);
+    expect([...views.loadDismissedAttentionKeys()]).toEqual([a, b, other, rootless]);
+    state.boardId = "board-a";
+    api.applySnapshot(snapshot("board-a", false), false);
+    expect([...state.dismissedAttentionKeys]).toEqual([b, other, rootless]);
+    expect([...views.loadDismissedAttentionKeys()]).toEqual([b, other, rootless]);
+    api.applySnapshot(snapshot("board-a"), false);
+    expect(banner.hidden).toBe(false); // A fresh episode of the same alert must be shown.
   });
 });

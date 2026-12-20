@@ -1,3 +1,57 @@
+import { onLocaleChange, t, tCompact, type I18nKey, type I18nParams } from "./i18n/index.js";
+import { ZH_CN } from "./i18n/locales/zh-CN.js";
+
+// Keep locale-dependent display text separate from form values. Refreshing labels in
+// place preserves open disclosures, focus, busy requests, and unsaved credentials.
+export type SettingsCopy = string | (() => string);
+type CopyTarget = "textContent" | "title" | "placeholder" | "aria-label" | "label";
+const settingsCopy = new WeakMap<HTMLElement, Map<CopyTarget, () => string>>();
+
+export function resolveSettingsCopy(copy: SettingsCopy): string {
+  return typeof copy === "function" ? copy() : copy;
+}
+
+function writeSettingsCopy(node: HTMLElement, target: CopyTarget, value: string): void {
+  if (target === "textContent") {
+    if (node.textContent !== value) node.textContent = value;
+  } else if (node.getAttribute(target) !== value) {
+    node.setAttribute(target, value);
+  }
+}
+
+export function bindSettingsCopy(node: HTMLElement, target: CopyTarget, copy: SettingsCopy): void {
+  let entries = settingsCopy.get(node);
+  if (typeof copy === "function") {
+    if (!entries) settingsCopy.set(node, entries = new Map());
+    entries.set(target, copy);
+    node.setAttribute("data-settings-copy", "");
+  } else {
+    entries?.delete(target);
+    if (!entries?.size) node.removeAttribute("data-settings-copy");
+  }
+  writeSettingsCopy(node, target, resolveSettingsCopy(copy));
+}
+
+export function refreshSettingsCopy(root: HTMLElement): void {
+  for (const node of [root, ...root.querySelectorAll<HTMLElement>("[data-settings-copy]")]) {
+    settingsCopy.get(node)?.forEach((copy, target) => writeSettingsCopy(node, target, copy()));
+  }
+}
+
+export function settingsDescriptorText(value: unknown, fallback: string): string {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return fallback;
+  const { key, params } = value as { key?: unknown; params?: unknown };
+  if (typeof key !== "string" || !Object.hasOwn(ZH_CN, key)) return fallback;
+  const safeParams: Record<string, I18nParams[string]> = Object.create(null);
+  if (params !== null && typeof params === "object" && !Array.isArray(params)) {
+    for (const [name, param] of Object.entries(params)) {
+      if (typeof param === "string" || typeof param === "number" || typeof param === "bigint" || typeof param === "boolean") {
+        safeParams[name] = param;
+      }
+    }
+  }
+  return t(key as I18nKey, safeParams);
+}
 import { connectionDiagnosticFeedback } from "./connection-diagnostic.js";
 import { glideChoice } from "./interaction-motion.js";
 import { animateSection } from "./shared-transition.js";
@@ -30,13 +84,13 @@ export const READ_ONLY_TOOLS: readonly Tool[] = [
 export const CODING_TOOLS: readonly Tool[] = TOOLS;
 const READ_ONLY_TOOL_SET = new Set<string>(READ_ONLY_TOOLS);
 const CODING_TOOL_SET = new Set<string>(CODING_TOOLS);
-const TOOL_PRESET_LABELS: ReadonlyArray<readonly [ToolPreset, string]> = [
-  ["read_only", "只读"],
-  ["coding", "编码"],
-  ["custom", "自定义"],
+const TOOL_PRESET_LABELS: ReadonlyArray<readonly [ToolPreset, I18nKey]> = [
+  ["read_only", "memberDetail.updateMetrics.chip"],
+  ["coding", "modelSettings.toolPresetLabels"],
+  ["custom", "modelSettings.toolPresetLabels2"],
 ];
 const LIMITS = { contextWindow: 10_000_000, maxTokens: 1_000_000, maxTurns: 1_000 } as const;
-const RATE_LABELS = { input: "输入单价", output: "输出单价", cacheRead: "缓存读取单价", cacheWrite: "缓存写入单价" } as const;
+const RATE_LABELS = { input: "modelSettings.input", output: "modelSettings.output", cacheRead: "modelSettings.cacheRead", cacheWrite: "modelSettings.cacheWrite" } as const;
 type RateKey = keyof typeof RATE_LABELS;
 const RATE_KEYS = Object.keys(RATE_LABELS) as RateKey[];
 const PROVIDER_ID = /^[a-z0-9][a-z0-9-]{0,63}$/u;
@@ -76,6 +130,7 @@ interface Model extends Omit<CatalogModel, "label"> {
 interface Provider {
   id: string;
   displayName: string;
+  displayName_i18n?: unknown;
   protocol: Protocol;
   baseUrl: string;
   apiKeyEnv?: string;
@@ -84,8 +139,10 @@ interface Provider {
   credential: { configured: boolean; keyPreview?: string; envVar?: string; envDetected: boolean };
 }
 
-interface Preset extends Pick<Provider, "id" | "displayName" | "protocol" | "baseUrl" | "apiKeyEnv"> {
+interface Preset extends Pick<Provider, "id" | "displayName" | "displayName_i18n" | "protocol" | "baseUrl" | "apiKeyEnv"> {
   models: CatalogModel[];
+  category?: string;
+  category_i18n?: unknown;
   envDetected?: boolean;
 }
 
@@ -207,7 +264,7 @@ function parseProviderBase(value: unknown): Omit<Preset, "models"> {
   if (!id || !PROVIDER_ID.test(id) || !displayName || !protocol || !baseUrl) throw new Error("invalid provider");
   try { new URL(baseUrl); } catch { throw new Error("invalid provider base URL"); }
   const env = text(row?.apiKeyEnv, 128);
-  return { id, displayName, protocol, baseUrl, apiKeyEnv: env && ENV_NAME.test(env) ? env : undefined };
+  return { id, displayName, displayName_i18n: row?.displayName_i18n, protocol, baseUrl, apiKeyEnv: env && ENV_NAME.test(env) ? env : undefined };
 }
 
 function parseSavedModel(value: unknown): Model {
@@ -263,9 +320,13 @@ function parseListing(value: unknown): Listing {
       const row = record(value);
       const base = parseProviderBase(row);
       const envDetected = base.apiKeyEnv && typeof row?.envDetected === "boolean" ? row.envDetected : undefined;
-      return { ...base, models: parseCatalog(row?.models), envDetected };
+      return { ...base, models: parseCatalog(row?.models), envDetected, category: text(row?.category, 120), category_i18n: row?.category_i18n };
     }),
   };
+}
+
+function providerName(provider: Pick<Provider, "displayName" | "displayName_i18n">): string {
+  return settingsDescriptorText(provider.displayName_i18n, provider.displayName);
 }
 
 function editable(model: CatalogModel & Partial<Model>): ModelDraft {
@@ -335,27 +396,27 @@ export function createModelSettingsPanel(root: HTMLElement, call: Call, onStateC
   const doc = root.ownerDocument;
   const panelId = ++nextPanel;
   let nextHint = 0;
-  const el = <K extends keyof HTMLElementTagNameMap>(tag: K, name?: string, text?: string): HTMLElementTagNameMap[K] => {
+  const el = <K extends keyof HTMLElementTagNameMap>(tag: K, name?: string, text?: SettingsCopy): HTMLElementTagNameMap[K] => {
     const node = doc.createElement(tag);
     if (name) node.className = name;
-    if (text) node.textContent = text;
+    if (text !== undefined) bindSettingsCopy(node, "textContent", text);
     return node;
   };
-  const button = (label: string, name = ""): HTMLButtonElement => {
+  const button = (label: SettingsCopy, name = ""): HTMLButtonElement => {
     const node = el("button", `ms-button${name ? ` ${name}` : ""}`, label);
     node.type = "button";
     return node;
   };
-  const input = (type: string, placeholder = "", maxLength?: number): HTMLInputElement => {
+  const input = (type: string, placeholder: SettingsCopy = "", maxLength?: number): HTMLInputElement => {
     const node = el("input", "ms-input");
     node.type = type;
-    node.placeholder = placeholder;
+    bindSettingsCopy(node, "placeholder", placeholder);
     node.spellcheck = false;
     node.setAttribute("autocapitalize", "off");
     if (maxLength !== undefined) node.maxLength = maxLength;
     return node;
   };
-  const field = (label: string, control: HTMLInputElement | HTMLSelectElement, hint?: string): HTMLElement => {
+  const field = (label: SettingsCopy, control: HTMLInputElement | HTMLSelectElement, hint?: SettingsCopy): HTMLElement => {
     const node = el("label", "ms-field");
     node.append(el("span", "ms-label", label), control);
     if (!hint) return node;
@@ -366,7 +427,7 @@ export function createModelSettingsPanel(root: HTMLElement, call: Call, onStateC
     wrapper.append(node, description);
     return wrapper;
   };
-  const option = (value: string, label: string): HTMLOptionElement => {
+  const option = (value: string, label: SettingsCopy): HTMLOptionElement => {
     const item = el("option", "", label);
     item.value = value;
     return item;
@@ -382,22 +443,23 @@ export function createModelSettingsPanel(root: HTMLElement, call: Call, onStateC
     node.setAttribute("aria-atomic", "true");
     return node;
   };
-  function setStatus(node: HTMLElement, message: string, tone: "error" | "success" | "neutral" = "neutral"): void {
-    node.textContent = message;
+  function setStatus(node: HTMLElement, message: SettingsCopy, tone: "error" | "success" | "neutral" = "neutral"): void {
+    bindSettingsCopy(node, "textContent", message);
     node.classList.toggle("ms-error", tone === "error");
     node.classList.toggle("ms-success", tone === "success");
   }
 
   const panel = el("section", "ms-panel");
-  panel.setAttribute("aria-label", "模型供应商");
+  bindSettingsCopy(panel, "aria-label", () => t("settings.connection.modelProviders"));
   panel.hidden = true;
   const header = el("header", "ms-header");
   const intro = el("div", "ms-copy");
-  intro.append(el("h3", "ms-heading", "模型供应商"), el("p", "ms-caption", "管理外部队友可用的模型、凭据与工具权限。"));
-  const add = button("添加模型供应商", "ms-primary");
+  intro.append(el("h3", "ms-heading", () => t("settings.connection.modelProviders")), el("p", "ms-caption", () => t("modelSettings.createModelSettingsPanel.caption")));
+  const add = button(() => t("modelSettings.createModelSettingsPanel.add"), "ms-primary");
+  add.dataset.action = "add-provider";
   header.append(intro, add);
   const feedback = status();
-  const retry = button("重新读取模型供应商");
+  const retry = button(() => t("modelSettings.createModelSettingsPanel.retry"));
   retry.hidden = true;
   const legacy = el("p", "ms-caption");
   legacy.hidden = true;
@@ -475,11 +537,11 @@ export function createModelSettingsPanel(root: HTMLElement, call: Call, onStateC
     const { credential } = provider;
     const local = loopback(new URL(provider.baseUrl).hostname);
     const ready = credential.configured || local;
-    const label = local ? "本地 · 无需密钥" : ready ? "凭据已就绪" : "缺少可用凭据";
+    const label = () => tCompact(local ? "modelSettings.credentialBadge.credentialsState" : ready ? "modelSettings.credentialBadge.credentialsState2" : "modelSettings.credentialBadge.credentialsState3");
     const state = el("span", `ms-credential${ready ? " ms-detected" : ""}`, label);
-    const auth = local ? "回环地址，无需密钥" : credential.envDetected ? `已检测到环境变量 ${credential.envVar ?? ""}`.trim()
-      : credential.keyPreview ? `已保存密钥：${credential.keyPreview}` : credential.envVar ? `未检测到环境变量 ${credential.envVar}` : "未配置密钥";
-    state.title = `${auth} · ${PROTOCOL_LABELS[provider.protocol]} · ${provider.baseUrl}`;
+    const auth = () => local ? t("modelSettings.credentialBadge.auth") : credential.envDetected ? t("modelSettings.credentialBadge.auth2", { envVar: credential.envVar ?? "" }).trim()
+      : credential.keyPreview ? t("modelSettings.credentialBadge.auth3", { keyPreview: credential.keyPreview }) : credential.envVar ? t("modelSettings.credentialBadge.auth4", { envVar: credential.envVar }) : t("modelSettings.credentialBadge.auth5");
+    bindSettingsCopy(state, "title", () => `${auth()} · ${PROTOCOL_LABELS[provider.protocol]} · ${provider.baseUrl}`);
     return state;
   }
 
@@ -492,29 +554,32 @@ export function createModelSettingsPanel(root: HTMLElement, call: Call, onStateC
     confirmButton = undefined;
     const names = listing?.providers ?? [];
     legacy.hidden = !listing?.legacyCount;
-    legacy.textContent = listing?.legacyCount ? `另有 ${listing.legacyCount} 个旧版模型，仍可使用；此处只管理供应商。` : "";
+    bindSettingsCopy(legacy, "textContent", () => listing?.legacyCount ? t("modelSettings.renderList.legacyTextContent", { legacyCount: listing.legacyCount }) : "");
     if (editor && !editor.existing) newMount.append(editor.form);
-    if (listing && !names.length && !editor) list.append(el("p", "ms-empty", "此作用域尚未配置模型供应商。可点击「添加模型供应商」开始。"));
+    if (listing && !names.length && !editor) list.append(el("p", "ms-empty", () => t("modelSettings.renderList.empty")));
     for (const provider of names) {
       const item = el("div", "ms-card");
+      item.dataset.providerId = provider.id;
       const row = el("div", "ms-provider");
       const info = el("div", "ms-copy");
       const title = el("div", "ms-provider-title");
-      title.append(el("h4", "ms-subheading", provider.displayName));
-      if (!provider.presetId) title.append(el("span", "ms-caption", "自定义"));
+      title.append(el("h4", "ms-subheading", () => providerName(provider)));
+      if (!provider.presetId) title.append(el("span", "ms-caption", () => t("modelSettings.toolPresetLabels2")));
       const credential = credentialBadge(provider);
       credential.id = `ms-hint-${panelId}-${++nextHint}`;
-      info.append(title, actions(credential, el("span", "ms-caption", `${provider.models.length} 个模型`)));
+      info.append(title, actions(credential, el("span", "ms-caption", () => t("modelSettings.renderList.caption", { modelsCount: provider.models.length }))));
       const expanded = editor?.existing?.id === provider.id;
-      const edit = button(expanded ? "收起" : "编辑", "ms-quiet");
-      edit.setAttribute("aria-label", `${expanded ? "收起" : "编辑"} ${provider.displayName}`);
+      const edit = button(() => expanded ? t("chrome.stats.collapseModels") : t("modelSettings.renderList.edit"), "ms-quiet");
+      edit.dataset.action = "edit-provider";
+      bindSettingsCopy(edit, "aria-label", () => `${expanded ? t("chrome.stats.collapseModels") : t("modelSettings.renderList.edit")} ${providerName(provider)}`);
       edit.setAttribute("aria-describedby", credential.id);
       edit.setAttribute("aria-expanded", String(expanded));
       edit.addEventListener("click", () => guardEditorChange(edit, () => expanded ? dismissEditor() : openEditor(provider)));
       editButtons.set(provider.id, edit);
-      const remove = button("删除", "ms-quiet ms-danger");
+      const remove = button(() => t("diff.createDiffView.minusStat"), "ms-quiet ms-danger");
+      remove.dataset.action = "delete-provider";
       deleteButtons.set(provider.id, remove);
-      remove.setAttribute("aria-label", `删除 ${provider.displayName}`);
+      bindSettingsCopy(remove, "aria-label", () => t("modelSettings.renderList.setAttribute", { displayName: providerName(provider) }));
       remove.setAttribute("aria-expanded", String(confirmId === provider.id));
       remove.addEventListener("click", () => guardEditorChange(remove, () => {
         closeEditor();
@@ -530,8 +595,10 @@ export function createModelSettingsPanel(root: HTMLElement, call: Call, onStateC
       if (expanded && editor) item.append(editor.form);
       if (confirmId === provider.id) {
         const confirmation = el("div", "ms-confirm");
-        const confirm = button("确认删除", "ms-danger");
-        const cancel = button("取消删除");
+        const confirm = button(() => t("modelSettings.renderList.confirm"), "ms-danger");
+        confirm.dataset.action = "confirm-delete";
+        const cancel = button(() => t("modelSettings.renderList.cancel"));
+        cancel.dataset.action = "cancel-delete";
         confirm.addEventListener("click", () => void deleteProvider(provider.id));
         cancel.addEventListener("click", () => {
           confirmId = undefined;
@@ -540,7 +607,7 @@ export function createModelSettingsPanel(root: HTMLElement, call: Call, onStateC
         });
         confirmButton = confirm;
         listButtons.push(cancel, confirm);
-        confirmation.append(el("p", "ms-caption", `删除 ${provider.displayName} 及其模型？`), actions(cancel, confirm));
+        confirmation.append(el("p", "ms-caption", () => t("modelSettings.renderList.caption2", { displayName: providerName(provider) })), actions(cancel, confirm));
         item.append(confirmation);
       }
       list.append(item);
@@ -553,9 +620,9 @@ export function createModelSettingsPanel(root: HTMLElement, call: Call, onStateC
     if (!active || writing) return;
     const target = editor;
     if (!target || !isDirty()) { change(); return; }
-    const stay = button("留在此处");
-    const discard = button("放弃未保存更改", "ms-danger");
-    target.discard.replaceChildren(el("p", "ms-caption", "当前供应商有未保存更改。"), actions(stay, discard));
+    const stay = button(() => t("chrome.discard.stay"));
+    const discard = button(() => t("chrome.discard.confirm"), "ms-danger");
+    target.discard.replaceChildren(el("p", "ms-caption", () => t("modelSettings.guardEditorChange.caption")), actions(stay, discard));
     target.discard.hidden = false;
     stay.addEventListener("click", () => {
       target.discard.hidden = true;
@@ -598,28 +665,30 @@ export function createModelSettingsPanel(root: HTMLElement, call: Call, onStateC
     target.password.disabled = local || target.clearKey.checked;
     target.apiKeyEnv.disabled = local;
     const validEnv = ENV_NAME.test(env);
-    target.password.placeholder = local ? "本地服务无需密钥"
-      : validEnv && (target.mode === "preset" || !canClear) ? `留空使用环境认证 (${env})`
-      : canClear && !target.clearKey.checked ? "留空保留已保存的密钥" : "输入 API 密钥（只写）";
-    const hints: string[] = [];
+    bindSettingsCopy(target.password, "placeholder", () => local ? t("modelSettings.updateCredential.passwordPlaceholder")
+      : validEnv && (target.mode === "preset" || !canClear) ? t("modelSettings.updateCredential.passwordPlaceholder2", { env })
+      : canClear && !target.clearKey.checked ? t("modelSettings.updateCredential.passwordPlaceholder3") : t("modelSettings.updateCredential.passwordPlaceholder4"));
     const envRows = listing?.providers.filter((provider) => provider.credential.envVar === env) ?? [];
     // The default ENV reading is for the selected preset and its own source, not an arbitrary override.
     const preset = target.mode === "preset" ? listing?.presets.find((entry) => entry.id === target.preset.value) : undefined;
     const presetStatus = preset && url && preset.apiKeyEnv === env && currentUrl(preset.baseUrl)?.origin === url.origin
       ? preset.envDetected : undefined;
     const envDetected = presetStatus === true || envRows.some((provider) => provider.credential.envDetected);
-    if (local) hints.push("本地回环地址无需密钥，保存时不会保留凭据。");
-    else {
-      if (env && !validEnv) hints.push("环境变量须使用英文标识符，不能填写密钥值。");
-      if (validEnv) hints.push(envDetected ? `已检测到环境变量 ${env}。`
-        : presetStatus !== undefined || envRows.length ? `未检测到环境变量 ${env}，可填写密钥。`
-        : `尚未检测环境变量 ${env}，保存后可确认；也可填写密钥。`);
-      if (canClear) hints.push(target.clearKey.checked ? "保存后将清除已存密钥。" : `已存密钥：${stored?.keyPreview}；留空保留。`);
-      if (target.envClearedForOrigin) hints.push("地址来源已更改，原环境变量已清空；请为新地址填写密钥或指定环境变量。");
-      else if (target.existing && url && !sameOrigin) hints.push("服务器来源已更改，请重新填写密钥或改用其他环境变量。");
-      if (!hints.length) hints.push("可填写密钥，或展开自定义设置指定环境变量。密钥不会回显。");
-    }
-    target.credential.textContent = hints.join(" ");
+    bindSettingsCopy(target.credential, "textContent", () => {
+      const hints: string[] = [];
+      if (local) hints.push(t("modelSettings.updateCredential.push"));
+      else {
+        if (env && !validEnv) hints.push(t("modelSettings.updateCredential.push2"));
+        if (validEnv) hints.push(envDetected ? t("modelSettings.updateCredential.push3", { env })
+          : presetStatus !== undefined || envRows.length ? t("modelSettings.updateCredential.push4", { env })
+          : t("modelSettings.updateCredential.push5", { env }));
+        if (canClear) hints.push(target.clearKey.checked ? t("modelSettings.updateCredential.push6") : t("modelSettings.updateCredential.push7", { keyPreview: stored?.keyPreview ?? "" }));
+        if (target.envClearedForOrigin) hints.push(t("modelSettings.updateCredential.push8"));
+        else if (target.existing && url && !sameOrigin) hints.push(t("modelSettings.updateCredential.push9"));
+        if (!hints.length) hints.push(t("modelSettings.updateCredential.push10"));
+      }
+      return hints.join(" ");
+    });
     target.credential.classList.toggle("ms-auth-ready", local || envDetected || (canClear && !target.clearKey.checked && !env));
     target.credential.classList.toggle("ms-auth-warn", !local && (env ? !envDetected : !canClear || target.clearKey.checked));
   }
@@ -650,15 +719,15 @@ export function createModelSettingsPanel(root: HTMLElement, call: Call, onStateC
     form.autocomplete = "off";
     form.noValidate = true;
     const fields = el("fieldset", "ms-fields");
-    const legend = el("legend", "ms-subheading", existing ? "编辑模型供应商" : "添加模型供应商");
+    const legend = el("legend", "ms-subheading", () => existing ? t("modelSettings.openEditor.providerEditorHeading") : t("modelSettings.createModelSettingsPanel.add"));
     fields.append(legend);
 
     const modeControls = el("div", "ms-mode");
     modeControls.setAttribute("role", "group");
-    modeControls.setAttribute("aria-label", "配置方式");
-    const presetMode = button("第三方模型提供商");
+    bindSettingsCopy(modeControls, "aria-label", () => t("modelSettings.openEditor.setAttribute"));
+    const presetMode = button(() => t("modelSettings.openEditor.presetMode"));
     presetMode.dataset.mode = "preset";
-    const customMode = button("自定义模型 API");
+    const customMode = button(() => t("modelSettings.openEditor.customMode"));
     customMode.dataset.mode = "custom";
     modeControls.append(presetMode, customMode);
     const modeFixed = el("p", "ms-caption ms-mode-fixed");
@@ -667,58 +736,74 @@ export function createModelSettingsPanel(root: HTMLElement, call: Call, onStateC
     let modeConfirmTarget: Mode | undefined;
     modeConfirm.hidden = true;
     const modeConfirmCopy = el("p", "ms-caption");
-    const modeConfirmSwitch = button("切换并清空", "ms-danger");
-    const modeConfirmStay = button("留在此处");
+    const modeConfirmSwitch = button(() => t("modelSettings.openEditor.modeConfirmSwitch"), "ms-danger");
+    modeConfirmSwitch.dataset.action = "switch-mode";
+    const modeConfirmStay = button(() => t("chrome.discard.stay"));
+    modeConfirmStay.dataset.action = "stay";
     modeConfirm.append(modeConfirmCopy, actions(modeConfirmStay, modeConfirmSwitch));
     const modeHint = el("p", "ms-caption");
     const primary = el("div", "ms-source-primary");
     const disclosure = el("details", "ms-provider-advanced");
     const advanced = el("div", "ms-provider-advanced-fields");
-    disclosure.append(el("summary", "", "自定义设置"), advanced);
+    disclosure.append(el("summary", "", () => t("modelSettings.openEditor.el")), advanced);
     fields.append(modeControls, modeFixed, modeConfirm, modeHint, primary, disclosure);
 
     const presets = new Map(listing.presets.map((entry) => [entry.id, entry]));
     const preset = el("select", "ms-input");
     preset.dataset.providerPreset = "";
     const presetIds = [...new Set([...presets.keys(), ...(existing?.presetId ? [existing.presetId] : [])])].sort();
-    for (const name of presetIds) preset.append(option(name, name));
+    for (const id of presetIds) {
+      const entry = presets.get(id);
+      preset.append(option(id, entry ? () => {
+        const category = settingsDescriptorText(entry.category_i18n, entry.category ?? "");
+        return category ? `${providerName(entry)} · ${category}` : providerName(entry);
+      } : id));
+    }
     preset.value = existing?.presetId ?? presetIds[0] ?? "";
     presetMode.disabled = !presetIds.length;
     const id = input("text", "my-provider", 64);
     id.value = existing?.id ?? "";
     id.readOnly = !!existing;
-    const displayName = input("text", "例如：我的模型服务", 120);
+    id.name = "id";
+    const displayName = input("text", () => t("modelSettings.openEditor.displayName"), 120);
     displayName.value = existing?.displayName ?? "";
+    displayName.name = "displayName";
     const protocol = el("select", "ms-input");
     for (const name of PROTOCOLS) protocol.append(option(name, PROTOCOL_LABELS[name]));
     protocol.value = existing?.protocol ?? "openai-completions";
+    protocol.name = "protocol";
     const baseUrl = input("url", "https://api.example.com/v1", 2048);
     baseUrl.value = existing?.baseUrl ?? "";
-    const apiKeyEnv = input("text", "例如：OPENAI_API_KEY", 128);
+    baseUrl.name = "baseUrl";
+    const apiKeyEnv = input("text", () => t("modelSettings.openEditor.apiKeyEnv"), 128);
     apiKeyEnv.value = existing?.apiKeyEnv ?? "";
+    apiKeyEnv.name = "apiKeyEnv";
     const password = input("password", "", 4096);
     password.autocomplete = "new-password";
     const clearKey = el("input");
     clearKey.type = "checkbox";
     const clearLabel = el("label", "ms-check");
-    clearLabel.append(clearKey, el("span", "", "清除已存密钥"));
+    clearLabel.append(clearKey, el("span", "", () => t("modelSettings.openEditor.el2")));
     const credential = status();
     credential.classList.add("ms-auth-hint");
     credential.id = `ms-hint-${panelId}-${++nextHint}`;
     password.setAttribute("aria-describedby", credential.id);
-    const presetField = field("提供商", preset);
-    const idField = field("Provider ID", id, existing ? "保存后不可修改。" : "小写字母、数字或连字符；保存后不可变更。");
-    const nameField = field("显示名称", displayName);
-    const protocolField = field("API 协议", protocol);
-    const addressField = field("API 地址 (Base URL)", baseUrl);
-    const environmentField = field("API Key 环境变量", apiKeyEnv);
-    const envLabel = environmentField.querySelector(".ms-label")!;
-    const passwordField = field("API 密钥", password);
-    const restore = button("恢复预设默认", "ms-quiet");
-    const defaults = actions(restore, el("p", "ms-caption", "恢复连接字段，不会移除已添加的模型。"));
+    const presetField = field(() => t("modelSettings.openEditor.presetField"), preset);
+    const idField = field(() => t("modelSettings.openEditor.idField"), id, () => existing ? t("modelSettings.openEditor.idField2") : t("modelSettings.openEditor.idField3"));
+    const nameField = field(() => t("modelSettings.openEditor.nameField"), displayName);
+    const protocolField = field(() => t("modelSettings.openEditor.protocolField"), protocol);
+    const addressField = field(() => t("modelSettings.openEditor.addressField"), baseUrl);
+    const environmentField = field(() => t("modelSettings.openEditor.environmentField"), apiKeyEnv);
+    const envLabel = environmentField.querySelector<HTMLElement>(".ms-label")!;
+    const passwordField = field(() => t("modelSettings.openEditor.passwordField"), password);
+    const restore = button(() => t("modelSettings.openEditor.restore"), "ms-quiet");
+    restore.dataset.action = "restore-preset";
+    const defaults = actions(restore, el("p", "ms-caption", () => t("modelSettings.openEditor.caption")));
 
-    const fetchButton = button("获取可用模型", "ms-quiet");
-    const testButton = button("测试连接", "ms-quiet");
+    const fetchButton = button(() => t("modelSettings.openEditor.fetchButton"), "ms-quiet");
+    fetchButton.dataset.action = "fetch-models";
+    const testButton = button(() => t("modelSettings.openEditor.testButton"), "ms-quiet");
+    testButton.dataset.action = "test-connection";
     const pickerSection = el("section", "ms-picker");
     pickerSection.hidden = true;
     const modelList = el("div", "ms-models");
@@ -726,12 +811,13 @@ export function createModelSettingsPanel(root: HTMLElement, call: Call, onStateC
     const modelHeader = el("header", "ms-header");
     const modelCount = el("p", "ms-caption ms-model-count");
     const heading = el("div", "ms-copy");
-    heading.append(el("h5", "ms-subheading", "模型目录"), modelCount);
+    heading.append(el("h5", "ms-subheading", () => t("modelSettings.openEditor.subheading")), modelCount);
     modelHeader.append(heading, actions(fetchButton, testButton));
-    const manual = input("text", "例如：deepseek-chat", 200);
-    const manualToggle = button("+ 添加模型", "ms-manual-toggle");
-    const manualAdd = button("添加模型");
-    const manualRow = actions(field("手动添加模型 ID", manual), manualAdd);
+    const manual = input("text", () => t("modelSettings.openEditor.manual"), 200);
+    manual.name = "manualModelId";
+    const manualToggle = button(() => t("modelSettings.openEditor.manualToggle"), "ms-manual-toggle");
+    const manualAdd = button(() => t("modelSettings.openEditor.manualAdd"));
+    const manualRow = actions(field(() => t("modelSettings.openEditor.manualRow"), manual), manualAdd);
     manualRow.classList.add("ms-manual-row");
     manualRow.hidden = true;
     manualRow.id = `ms-hint-${panelId}-${++nextHint}`;
@@ -740,8 +826,9 @@ export function createModelSettingsPanel(root: HTMLElement, call: Call, onStateC
     const note = status();
     modelSection.append(modelHeader, note, pickerSection, modelList, actions(manualToggle), manualRow);
     fields.append(modelSection);
-    const saveButton = button("保存", "ms-primary");
-    const cancel = button("取消");
+    const saveButton = button(() => t("common.save"), "ms-primary");
+    saveButton.dataset.action = "save";
+    const cancel = button(() => t("common.cancel"));
     const footer = actions(cancel, saveButton);
     footer.classList.add("ms-footer");
     const discard = el("div", "ms-confirm ms-draft-discard");
@@ -803,13 +890,14 @@ export function createModelSettingsPanel(root: HTMLElement, call: Call, onStateC
       customMode.setAttribute("aria-pressed", String(!builtIn));
       modeControls.hidden = !!existing;
       modeFixed.hidden = !existing;
-      if (existing) modeFixed.textContent = `配置方式：${builtIn ? "第三方模型提供商" : "自定义模型 API"}`;
-      modeHint.textContent = builtIn ? "使用提供商预设的连接参数，可按需调整。" : "为兼容的模型服务指定 API 地址和协议。";
-      envLabel.textContent = builtIn ? "API Key 环境变量覆盖" : "API Key 环境变量";
+      if (existing) bindSettingsCopy(modeFixed, "textContent", () => builtIn ? t("modelSettings.renderMode.modeFixedTextContent") : t("modelSettings.renderMode.modeFixedTextContent2"));
+      bindSettingsCopy(modeHint, "textContent", () => builtIn ? t("modelSettings.renderMode.modeHintTextContent") : t("modelSettings.renderMode.modeHintTextContent2"));
+      bindSettingsCopy(envLabel, "textContent", () => builtIn ? t("modelSettings.renderMode.envLabelTextContent") : t("modelSettings.openEditor.environmentField"));
       primary.replaceChildren(...(builtIn ? [presetField, passwordField, credential]
         : [idField, nameField, addressField, protocolField, passwordField, credential]));
       advanced.replaceChildren(...(builtIn ? [addressField, environmentField, clearLabel, defaults] : [environmentField, clearLabel]));
       disclosure.open = false;
+      refreshSettingsCopy(form);
     }
     function modeDirty(): boolean {
       return target.models.size > 0 || !!target.picker?.checked.size || !!manual.value.trim() || password.value.length > 0
@@ -837,7 +925,7 @@ export function createModelSettingsPanel(root: HTMLElement, call: Call, onStateC
       (next === "preset" ? preset : id).focus();
       glideChoice(modeControls, previous);
       animateSection(primary, next === "preset");
-      if (cleared) setStatus(note, "已切换配置方式；之前添加的模型已清空。", "neutral");
+      if (cleared) setStatus(note, () => t("modelSettings.applyMode.setStatus"), "neutral");
     }
     function switchMode(next: Mode): void {
       const decision = modeSwitchDecision({
@@ -846,7 +934,7 @@ export function createModelSettingsPanel(root: HTMLElement, call: Call, onStateC
       if (decision === "switch") { applyMode(next); return; }
       if (decision !== "confirm") return;
       modeConfirmTarget = next;
-      modeConfirmCopy.textContent = "切换配置方式会套用目标方式的默认连接参数，并清空已添加的模型列表。已输入的密钥不会带入预设。";
+      bindSettingsCopy(modeConfirmCopy, "textContent", () => t("modelSettings.switchMode.modeConfirmCopyTextContent"));
       modeConfirm.hidden = false;
       modeConfirmStay.focus();
     }
@@ -955,8 +1043,10 @@ export function createModelSettingsPanel(root: HTMLElement, call: Call, onStateC
   function updatePickerCount(target: Editor, picker: Picker): void {
     let kept = 0;
     for (const id of target.models.keys()) if (!picker.candidates.has(id)) kept++;
-    picker.count.textContent = `已勾选 ${picker.checked.size} / ${picker.candidates.size} 个` +
-      (kept ? ` · 保留未列出的 ${kept} 个模型` : "");
+    bindSettingsCopy(picker.count, "textContent", () => t("modelSettings.updatePickerCount.countTextContent", {
+      selectedCount: picker.checked.size, totalCount: picker.candidates.size,
+      additionalModels: kept ? t("modelSettings.updatePickerCount.countTextContent2", { kept }) : "",
+    }));
   }
 
   function renderPicker(target: Editor, picker: Picker): void {
@@ -983,28 +1073,29 @@ export function createModelSettingsPanel(root: HTMLElement, call: Call, onStateC
       });
       picker.options.append(label);
     }
-    if (!visible.length) picker.options.append(el("p", "ms-caption", search ? "没有匹配的模型。" : "没有可选模型，可以手动添加模型 ID。"));
+    if (!visible.length) picker.options.append(el("p", "ms-caption", () => search ? t("modelSettings.renderPicker.caption") : t("modelSettings.renderPicker.caption2")));
     picker.more.hidden = visible.length === found.length;
-    picker.more.textContent = `显示更多（剩余 ${found.length - visible.length} 个）`;
+    bindSettingsCopy(picker.more, "textContent", () => t("modelSettings.renderPicker.showMoreWithCount", { remainingCount: found.length - visible.length }));
   }
 
   function showPicker(target: Editor, catalog: CatalogModel[], trigger: HTMLButtonElement, focus: boolean): void {
-    const search = input("search", "按模型 ID 或名称筛选", 200);
+    const search = input("search", () => t("modelSettings.showPicker.search"), 200);
     const count = status();
     const options = el("div", "ms-options");
     options.setAttribute("role", "group");
-    options.setAttribute("aria-label", "可用模型勾选列表");
-    const more = button("显示更多");
-    const apply = button("更新列表", "ms-primary");
-    const cancel = button("关闭列表");
+    bindSettingsCopy(options, "aria-label", () => t("modelSettings.showPicker.setAttribute"));
+    const more = button(() => t("modelSettings.showPicker.more"));
+    const apply = button(() => t("modelSettings.showPicker.apply"), "ms-primary");
+    apply.dataset.action = "apply-models";
+    const cancel = button(() => t("modelSettings.showPicker.cancel"));
     const candidates = new Map(catalog.map((model) => [model.id, model]));
     const checked = new Set([...target.models.keys()].filter((id) => candidates.has(id)));
     const picker: Picker = { candidates, checked, search, count, options, more, limit: PICKER_PAGE };
     target.picker = picker;
-    target.pickerSection.setAttribute("aria-label", "可用模型");
+    bindSettingsCopy(target.pickerSection, "aria-label", () => t("modelSettings.showPicker.setAttribute2"));
     target.pickerSection.replaceChildren(
-      el("h5", "ms-subheading", "可用模型"), field("搜索模型", search), count, options, more,
-      el("p", "ms-caption", "更新列表只改变草稿；保存后才会生效。"), actions(apply, cancel),
+      el("h5", "ms-subheading", () => t("modelSettings.showPicker.setAttribute2")), field(() => t("modelSettings.showPicker.field"), search), count, options, more,
+      el("p", "ms-caption", () => t("modelSettings.showPicker.caption")), actions(apply, cancel),
     );
     target.pickerSection.hidden = false;
     search.addEventListener("input", () => { picker.limit = PICKER_PAGE; renderPicker(target, picker); });
@@ -1019,7 +1110,7 @@ export function createModelSettingsPanel(root: HTMLElement, call: Call, onStateC
       if (!active || writing || target !== editor || target.picker !== picker) return;
       const retained = [...target.models.keys()].filter((id) => !picker.candidates.has(id)).length;
       if (retained + picker.checked.size > availableSlots(target)) {
-        setStatus(target.feedback, "每个作用域最多启用 64 个模型。请减少勾选。", "error");
+        setStatus(target.feedback, () => t("modelSettings.showPicker.setStatus"), "error");
         target.feedback.scrollIntoView({ block: "nearest" });
         return;
       }
@@ -1030,7 +1121,7 @@ export function createModelSettingsPanel(root: HTMLElement, call: Call, onStateC
       invalidateProbe(target);
       closePicker(target);
       renderModels(target);
-      setStatus(target.feedback, `草稿已更新，共 ${target.models.size} 个模型；请保存。`, "success");
+      setStatus(target.feedback, () => t("modelSettings.showPicker.setStatus2", { size: target.models.size }), "success");
       (target.modelNodes.values().next().value?.summary ?? target.manualToggle).focus();
     });
     cancel.addEventListener("click", () => { closePicker(target); trigger.focus(); });
@@ -1056,17 +1147,17 @@ export function createModelSettingsPanel(root: HTMLElement, call: Call, onStateC
     if (!active || writing || target !== editor) return;
     const id = target.manual.value.trim();
     if (!id || id.length > 200 || CONTROL.test(id)) {
-      setStatus(target.feedback, "请输入 1–200 个字符的模型 ID。", "error");
+      setStatus(target.feedback, () => t("modelSettings.addManual.setStatus"), "error");
       target.manual.focus();
       return;
     }
     if (target.models.has(id)) {
-      setStatus(target.feedback, "该模型 ID 已添加。", "error");
+      setStatus(target.feedback, () => t("modelSettings.addManual.setStatus2"), "error");
       target.manual.focus();
       return;
     }
     if (target.models.size >= availableSlots(target)) {
-      setStatus(target.feedback, "每个作用域最多启用 64 个模型。请先移除不需要的模型。", "error");
+      setStatus(target.feedback, () => t("modelSettings.addManual.setStatus3"), "error");
       target.feedback.scrollIntoView({ block: "nearest" });
       return;
     }
@@ -1079,7 +1170,7 @@ export function createModelSettingsPanel(root: HTMLElement, call: Call, onStateC
       renderPicker(target, target.picker);
     }
     renderModels(target);
-    setStatus(target.feedback, "模型已添加到草稿。", "success");
+    setStatus(target.feedback, () => t("modelSettings.addManual.setStatus4"), "success");
     target.manual.focus();
   }
 
@@ -1102,47 +1193,50 @@ export function createModelSettingsPanel(root: HTMLElement, call: Call, onStateC
       const grid = el("div", "ms-field-grid");
       const alias = input("text", "", 256);
       alias.value = model.alias;
+      alias.name = "alias";
       alias.addEventListener("input", () => { model.alias = alias.value; updateModelCaption(target, model); });
-      grid.append(field("模型别名 (alias)", alias));
+      grid.append(field(() => t("modelSettings.renderModels.field"), alias));
       const numberField = (key: keyof typeof LIMITS, label: string): HTMLInputElement => {
-        const control = input("number", "默认");
+        const control = input("number", () => t("settings.approval.sourceDefault"));
         control.min = "1";
         control.max = String(LIMITS[key]);
+        control.name = key;
         control.step = "1";
         control.value = model[key];
         control.addEventListener("input", () => { model[key] = control.value; });
         grid.append(field(label, control));
         return control;
       };
-      const contextWindow = numberField("contextWindow", "上下文窗口 (contextWindow)");
-      const maxTokens = numberField("maxTokens", "最大输出 Tokens (maxTokens)");
+      const contextWindow = numberField("contextWindow", t("modelSettings.renderModels.contextWindow"));
+      const maxTokens = numberField("maxTokens", t("modelSettings.renderModels.maxTokens"));
       const effort = el("select", "ms-input");
-      effort.append(option("", "默认"));
+      effort.append(option("", () => t("settings.approval.sourceDefault")));
       for (const value of EFFORTS) effort.append(option(value, value));
       effort.value = model.reasoningEffort;
       effort.addEventListener("change", () => { model.reasoningEffort = choice(EFFORTS, effort.value) ?? ""; });
-      grid.append(field("推理强度 (reasoningEffort)", effort));
-      const maxTurns = numberField("maxTurns", "最大轮数 (maxTurns)");
+      grid.append(field(() => t("modelSettings.renderModels.field2"), effort));
+      const maxTurns = numberField("maxTurns", t("modelSettings.renderModels.maxTurns"));
       const rates = new Map<RateKey, HTMLInputElement>();
       for (const key of RATE_KEYS) {
-        const control = input("number", "未配置");
+        const control = input("number", () => t("modelSettings.renderModels.control"));
         control.min = "0";
         control.max = "100000";
         control.step = "any";
         control.value = model.pricing[key] ?? "";
+        control.name = `pricing.${key}`;
         control.addEventListener("input", () => { model.pricing[key] = control.value; });
         rates.set(key, control);
-        grid.append(field(RATE_LABELS[key] + "（美元 / 百万 Token）", control));
+        grid.append(field(() => t("modelSettings.renderModels.field3", { rateLabel: t(RATE_LABELS[key]) }), control));
       }
       const tools = el("fieldset", "ms-toolset");
-      tools.append(el("legend", "ms-label", "允许使用的工具"));
+      tools.append(el("legend", "ms-label", () => t("modelSettings.renderModels.label")));
       const presetRow = el("div", "ms-tool-presets");
       presetRow.setAttribute("role", "group");
-      presetRow.setAttribute("aria-label", "快捷工具组合");
+      bindSettingsCopy(presetRow, "aria-label", () => t("modelSettings.renderModels.setAttribute"));
       const presetButtons: HTMLButtonElement[] = [];
       const toolCheckboxes = new Map<Tool, HTMLInputElement>();
       for (const [presetKey, presetLabel] of TOOL_PRESET_LABELS) {
-        const presetBtn = button(presetLabel);
+        const presetBtn = button(() => t(presetLabel));
         presetBtn.dataset.toolPreset = presetKey;
         presetBtn.addEventListener("click", () => {
           if (!active || writing || target !== editor) return;
@@ -1179,8 +1273,8 @@ export function createModelSettingsPanel(root: HTMLElement, call: Call, onStateC
       }
       syncToolPresetButtons(presetButtons, model.allowedTools);
       tools.append(presetRow, toolList);
-      const remove = button("移除", "ms-quiet");
-      remove.setAttribute("aria-label", `移除模型 ${model.id}`);
+      const remove = button(() => t("modelSettings.renderModels.remove"), "ms-quiet");
+      bindSettingsCopy(remove, "aria-label", () => t("modelSettings.renderModels.setAttribute2", { id: model.id }));
       remove.addEventListener("click", () => {
         if (!active || writing || target !== editor) return;
         invalidateProbe(target);
@@ -1199,12 +1293,12 @@ export function createModelSettingsPanel(root: HTMLElement, call: Call, onStateC
       updateModelCaption(target, model);
       nodes.push(row);
     }
-    target.modelCount.textContent = nodes.length ? `已选 ${nodes.length} 个模型` : "从可用结果勾选，或手动添加模型 ID。";
-    target.modelList.replaceChildren(...(nodes.length ? nodes : [el("p", "ms-empty", "尚未选择模型。")]));
+    bindSettingsCopy(target.modelCount, "textContent", () => nodes.length ? t("modelSettings.renderModels.modelCountTextContent", { nodesCount: nodes.length }) : t("modelSettings.renderModels.modelCountTextContent2"));
+    target.modelList.replaceChildren(...(nodes.length ? nodes : [el("p", "ms-empty", () => t("modelSettings.renderModels.empty"))]));
   }
 
   class FormIssue extends Error {
-    constructor(message: string, readonly control: HTMLElement, readonly details?: HTMLDetailsElement) { super(message); }
+    constructor(readonly copy: SettingsCopy, readonly control: HTMLElement, readonly details?: HTMLDetailsElement) { super(resolveSettingsCopy(copy)); }
   }
 
   function clearFieldIssue(target: Editor): void {
@@ -1223,7 +1317,7 @@ export function createModelSettingsPanel(root: HTMLElement, call: Call, onStateC
     const { control } = error;
     const details = error.details ?? control.closest("details");
     if (details) details.open = true;
-    const note = el("p", "ms-status ms-error ms-field-error", error.message);
+    const note = el("p", "ms-status ms-error ms-field-error", error.copy);
     note.id = `ms-hint-${panelId}-${++nextHint}`;
     const describedBy = control.getAttribute("aria-describedby");
     control.setAttribute("aria-describedby", describedBy ? `${describedBy} ${note.id}` : note.id);
@@ -1233,7 +1327,7 @@ export function createModelSettingsPanel(root: HTMLElement, call: Call, onStateC
   }
 
   function modelPayload(target: Editor, providerId: string): Model[] {
-    if (target.models.size > availableSlots(target)) throw new FormIssue("每个作用域最多启用 64 个模型。", target.manualToggle);
+    if (target.models.size > availableSlots(target)) throw new FormIssue(() => t("modelSettings.modelPayload.copy"), target.manualToggle);
     const used = new Set<string>();
     for (const provider of listing?.providers ?? []) {
       if (provider.id === target.existing?.id) continue;
@@ -1246,41 +1340,41 @@ export function createModelSettingsPanel(root: HTMLElement, call: Call, onStateC
       const validAlias = ALIAS.test(effectiveAlias) && !effectiveAlias.split("/").some((segment) => !segment || segment.endsWith("."))
         && !["constructor", "prototype"].includes(effectiveAlias.toLowerCase());
       if (alias && !validAlias) {
-        throw new FormIssue("请填写有效的模型别名：最多 256 个英文字母、数字或 . _ : / -，且以字母或数字开头。", node.alias, node.details);
+        throw new FormIssue(() => t("modelSettings.modelPayload.map"), node.alias, node.details);
       }
       // The server creates a safe fallback when a remote ID is not alias-shaped.
       if (validAlias) {
         const key = effectiveAlias.toLowerCase();
-        if (used.has(key)) throw new FormIssue("该模型别名已被此作用域内的模型使用。请修改别名。", node.alias, node.details);
+        if (used.has(key)) throw new FormIssue(() => t("modelSettings.modelPayload.map2"), node.alias, node.details);
         used.add(key);
       }
-      const readNumber = (key: keyof typeof LIMITS, label: string): number | undefined => {
+      const readNumber = (key: keyof typeof LIMITS, label: I18nKey): number | undefined => {
         const control = node.numeric[key];
         if (!control.value && !control.validity.badInput) return undefined;
         const value = integer(control.valueAsNumber, 1, LIMITS[key]);
-        if (value === undefined) throw new FormIssue(`${label}须为 1–${LIMITS[key]} 之间的整数。`, control, node.details);
+        if (value === undefined) throw new FormIssue(() => t("modelSettings.readNumber.copy", { label: t(label), limit: LIMITS[key] }), control, node.details);
         return value;
       };
-      const contextWindow = readNumber("contextWindow", "上下文窗口");
-      const maxTokens = readNumber("maxTokens", "最大输出 Tokens");
-      const maxTurns = readNumber("maxTurns", "最大轮数");
+      const contextWindow = readNumber("contextWindow", "modelSettings.modelPayload.contextWindow");
+      const maxTokens = readNumber("maxTokens", "modelSettings.modelPayload.maxTokens");
+      const maxTurns = readNumber("maxTurns", "modelSettings.modelPayload.maxTurns");
       if (maxTokens !== undefined && maxTokens > (contextWindow ?? DEFAULT_CONTEXT)) {
-        throw new FormIssue("最大输出 Tokens 不能超过上下文窗口。", node.numeric.maxTokens, node.details);
+        throw new FormIssue(() => t("modelSettings.modelPayload.map3"), node.numeric.maxTokens, node.details);
       }
-      if (!model.allowedTools.size) throw new FormIssue("请至少勾选一个允许使用的工具。", node.tools.querySelector("input") ?? node.tools, node.details);
+      if (!model.allowedTools.size) throw new FormIssue(() => t("modelSettings.modelPayload.map4"), node.tools.querySelector("input") ?? node.tools, node.details);
       const pricing: NonNullable<Model["pricing"]> = {};
       for (const [key, control] of node.rates) {
         if (!control.value && !control.validity.badInput) continue;
         const rate = control.valueAsNumber;
         if (!Number.isFinite(rate) || rate < 0 || rate > 100_000) {
-          throw new FormIssue(`${RATE_LABELS[key]}须为 0–100000 之间的数值。`, control, node.details);
+          throw new FormIssue(() => t("modelSettings.modelPayload.map5", { rateLabel: t(RATE_LABELS[key]) }), control, node.details);
         }
         pricing[key] = rate;
       }
       if (Object.keys(pricing).length) {
         for (const key of ["input", "output"] as const) {
           if (pricing[key] === undefined) {
-            throw new FormIssue(`请补填${RATE_LABELS[key]}，免费时填 0。不计价时请留空所有单价。`, node.rates.get(key)!, node.details);
+            throw new FormIssue(() => t("modelSettings.modelPayload.map6", { rateLabel: t(RATE_LABELS[key]) }), node.rates.get(key)!, node.details);
           }
         }
       }
@@ -1300,44 +1394,44 @@ export function createModelSettingsPanel(root: HTMLElement, call: Call, onStateC
   }
 
   const actionLabels = {
-    fetch: ["正在获取模型目录…", "获取模型失败。请检查地址、协议和凭据；也可以手动添加模型 ID。"],
-    test: ["正在测试连接…", "连接测试失败。请检查地址、协议、凭据和网络。"],
-    save: ["正在保存供应商…", "保存失败。请检查供应商配置、凭据和模型别名后重试。"],
+    fetch: [() => t("modelSettings.createModelSettingsPanel.fetch"), () => t("modelSettings.createModelSettingsPanel.fetch2")],
+    test: [() => t("modelSettings.createModelSettingsPanel.test"), () => t("modelSettings.createModelSettingsPanel.test2")],
+    save: [() => t("modelSettings.createModelSettingsPanel.save"), () => t("modelSettings.createModelSettingsPanel.save2")],
   } as const;
 
   // Synchronous: the raw password is only read immediately before an explicit app call.
   // Neither the editor nor the async response handler retains a copy of the draft.
   function requestEditor(target: Editor, action: EditorAction, signal?: AbortSignal): Promise<Record<string, unknown>> {
     const id = target.existing?.id ?? target.id.value.trim();
-    if (!PROVIDER_ID.test(id)) throw new FormIssue("Provider ID 必须由 1–64 个小写字母、数字或连字符组成，并以字母或数字开头。", target.id);
-    if (!target.existing && listing?.providers.some((row) => row.id === id)) throw new FormIssue("此作用域中已存在该 Provider ID。", target.id);
+    if (!PROVIDER_ID.test(id)) throw new FormIssue(() => t("modelSettings.requestEditor.copy"), target.id);
+    if (!target.existing && listing?.providers.some((row) => row.id === id)) throw new FormIssue(() => t("modelSettings.requestEditor.copy2"), target.id);
     const displayName = target.displayName.value.trim();
-    if (!displayName || displayName.length > 120 || CONTROL.test(displayName)) throw new FormIssue("请输入 1–120 个字符的显示名称。", target.displayName);
+    if (!displayName || displayName.length > 120 || CONTROL.test(displayName)) throw new FormIssue(() => t("modelSettings.requestEditor.copy3"), target.displayName);
     const protocol = choice(PROTOCOLS, target.protocol.value);
-    if (!protocol) throw new FormIssue("请选择协议。", target.protocol);
+    if (!protocol) throw new FormIssue(() => t("modelSettings.requestEditor.copy4"), target.protocol);
     const baseUrl = target.baseUrl.value.trim();
     const url = currentUrl(baseUrl);
     if (!url || !url.hostname || url.href.length > 2048 || baseUrl.length > 2048 || !/^https?:\/\/[^/?#]+/iu.test(baseUrl) || /[\\\u0000- \u007f]/u.test(baseUrl)) {
-      throw new FormIssue("请输入完整的 HTTP(S) Base URL。", target.baseUrl);
+      throw new FormIssue(() => t("modelSettings.requestEditor.copy5"), target.baseUrl);
     }
     const local = loopback(url.hostname);
     if (url.username || url.password || baseUrl.includes("?") || baseUrl.includes("#") || /^https?:\/\/[^/?#]*@/iu.test(baseUrl) || (!local && url.protocol !== "https:")) {
-      throw new FormIssue("远程地址必须使用 HTTPS；地址不能包含凭据、查询参数或片段。", target.baseUrl);
+      throw new FormIssue(() => t("modelSettings.requestEditor.copy6"), target.baseUrl);
     }
     const apiKeyEnv = local ? "" : target.apiKeyEnv.value.trim();
-    if (apiKeyEnv && !ENV_NAME.test(apiKeyEnv)) throw new FormIssue("请输入环境变量名称，而不是 Key 的值。", target.apiKeyEnv);
+    if (apiKeyEnv && !ENV_NAME.test(apiKeyEnv)) throw new FormIssue(() => t("modelSettings.requestEditor.copy7"), target.apiKeyEnv);
     const clearKey = !local && target.clearKey.checked;
     const models = action === "save" ? modelPayload(target, id) : undefined;
     const apiKey = local || clearKey ? "" : target.password.value.trim();
-    if (apiKey.length > 4096 || !/^[\x20-\x7e\x80-\xff]*$/u.test(apiKey)) throw new FormIssue("API Key 必须为单行且不能超过 4096 个字符。", target.password);
+    if (apiKey.length > 4096 || !/^[\x20-\x7e\x80-\xff]*$/u.test(apiKey)) throw new FormIssue(() => t("modelSettings.requestEditor.copy8"), target.password);
     const stored = target.existing?.credential;
     const sameOrigin = target.existing && url.origin === currentUrl(target.existing.baseUrl)?.origin;
     const retainsKey = sameOrigin && !clearKey && !!stored?.keyPreview;
     if (!local && target.existing && !sameOrigin && apiKeyEnv && apiKeyEnv.toLowerCase() === target.existing.apiKeyEnv?.toLowerCase()) {
-      throw new FormIssue("地址来源已变更。请使用不同的环境变量，或清空变量并填写新 Key。", target.apiKeyEnv);
+      throw new FormIssue(() => t("modelSettings.requestEditor.copy9"), target.apiKeyEnv);
     }
     if (!local && !apiKey && !retainsKey && !apiKeyEnv) {
-      throw new FormIssue("远程服务器需要 API Key 或环境变量。", clearKey ? target.apiKeyEnv : target.password);
+      throw new FormIssue(() => t("modelSettings.requestEditor.copy10"), clearKey ? target.apiKeyEnv : target.password);
     }
     const draft = {
       id, displayName, protocol, baseUrl,
@@ -1375,20 +1469,20 @@ export function createModelSettingsPanel(root: HTMLElement, call: Call, onStateC
       if (action === "fetch") {
         const models = parseCatalog(record(payload)?.models);
         showPicker(target, models, target.fetchButton, false);
-        setStatus(target.feedback, models.length ? `已获取 ${models.length} 个模型。` : "未返回模型；可以手动添加模型 ID。", "success");
+        setStatus(target.feedback, () => models.length ? t("modelSettings.runEditor.setStatus", { modelsCount: models.length }) : t("modelSettings.runEditor.setStatus2"), "success");
         focus = target.picker?.search;
       } else if (action === "test") {
         const result = record(payload);
         const modelCount = integer(result?.modelCount, 0, Number.MAX_SAFE_INTEGER);
         if (result?.ok !== true || modelCount === undefined) throw new Error("invalid test result");
-        setStatus(target.feedback, `连接成功（返回 ${modelCount} 个模型）。`, "success");
+        setStatus(target.feedback, () => t("modelSettings.runEditor.setStatus3", { modelCount }), "success");
         focus = target.testButton;
       } else {
         const id = target.existing?.id ?? target.id.value.trim();
         listing = parseListing(payload);
         closeEditor();
         renderList();
-        setStatus(feedback, "模型供应商已保存。", "success");
+        setStatus(feedback, () => t("modelSettings.runEditor.setStatus4"), "success");
         focus = editButtons.get(id) ?? add;
       }
     } catch (error) {
@@ -1400,8 +1494,8 @@ export function createModelSettingsPanel(root: HTMLElement, call: Call, onStateC
       } else {
         // Only localized diagnostics are shown; MCP error messages might echo credentials.
         const diagnostic = action === "save" ? undefined : connectionDiagnosticFeedback(error);
-        setStatus(target.feedback, diagnostic === undefined ? actionLabels[action][1]
-          : action === "fetch" ? `${diagnostic}也可以点击「+ 添加模型」手动输入模型 ID。` : diagnostic, "error");
+        setStatus(target.feedback, () => diagnostic === undefined ? actionLabels[action][1]()
+          : action === "fetch" ? t("modelSettings.runEditor.setStatus5", { diagnostic }) : diagnostic, "error");
         focus = action === "fetch" ? target.fetchButton : action === "test" ? target.testButton : target.saveButton;
       }
     } finally {
@@ -1417,17 +1511,17 @@ export function createModelSettingsPanel(root: HTMLElement, call: Call, onStateC
     if (!active || writing || confirmId !== id) return;
     const version = generation;
     const originFocus = doc.activeElement;
-    setStatus(feedback, "正在删除供应商…");
+    setStatus(feedback, () => t("modelSettings.deleteProvider.setStatus"));
     setWriting(true);
     try {
       const payload = await call("team_ui_models_delete", { scope, id });
       if (!active || version !== generation) return;
       listing = parseListing(payload);
       confirmId = undefined;
-      setStatus(feedback, "模型供应商已删除。", "success");
+      setStatus(feedback, () => t("modelSettings.deleteProvider.setStatus2"), "success");
       renderList();
     } catch {
-      if (active && version === generation) setStatus(feedback, "删除供应商失败。请重试。", "error");
+      if (active && version === generation) setStatus(feedback, () => t("modelSettings.deleteProvider.setStatus3"), "error");
     } finally {
       if (active && version === generation) {
         setWriting(false);
@@ -1440,7 +1534,7 @@ export function createModelSettingsPanel(root: HTMLElement, call: Call, onStateC
     if (!active || loading || writing) return;
     const version = generation;
     const retryFocused = doc.activeElement === retry;
-    setStatus(feedback, "正在读取模型供应商…");
+    setStatus(feedback, () => t("modelSettings.load.setStatus"));
     retry.hidden = true;
     loading = true;
     syncDisabled();
@@ -1452,7 +1546,7 @@ export function createModelSettingsPanel(root: HTMLElement, call: Call, onStateC
       renderList();
     } catch {
       if (active && version === generation) {
-        setStatus(feedback, "无法读取此作用域的模型供应商，请重新读取。", "error");
+        setStatus(feedback, () => t("modelSettings.load.setStatus2"), "error");
         retry.hidden = false;
       }
     } finally {
@@ -1478,6 +1572,7 @@ export function createModelSettingsPanel(root: HTMLElement, call: Call, onStateC
 
   add.addEventListener("click", () => guardEditorChange(add, () => editor && !editor.existing ? dismissEditor() : openEditor()));
   retry.addEventListener("click", () => void load());
+  const unsubscribeLocale = onLocaleChange(() => refreshSettingsCopy(panel));
   return {
     update(nextScope, nextActive, nextContextKey) {
       if (disposed || (scope === nextScope && active === nextActive && contextKey === nextContextKey)) return;
@@ -1493,6 +1588,7 @@ export function createModelSettingsPanel(root: HTMLElement, call: Call, onStateC
     dispose() {
       if (disposed) return;
       disposed = true;
+      unsubscribeLocale();
       active = false;
       reset();
       panel.remove();

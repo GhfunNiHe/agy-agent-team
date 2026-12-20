@@ -1,10 +1,11 @@
+import { t, type I18nKey } from "./i18n/index.js";
 import { App } from "@modelcontextprotocol/ext-apps";
-import { canSendHostMessage, deliverHostMessage, HOST_MESSAGE_UNAVAILABLE, isSidecarWebUi, parseStandaloneMemberRoute, type SidecarHostBridge } from "./host-transport.js";
+import { canSendHostMessage, deliverHostMessage, isSidecarWebUi, parseStandaloneMemberRoute, type SidecarHostBridge } from "./host-transport.js";
 import { resolveAvatar, type LoadedAvatarPages, type ResolvedAvatar } from "./avatar-view.js";
 import { type TranscriptTab } from "./transcript.js";
 import { type LiquidGlassEngine, type UiSurfaceStyle } from "./liquid-glass.js";
 import { resolveCrewCompact, type ActivityFilterMode } from "./attention.js";
-import { type ApprovalState, type BoardSummary, type UiSnapshotView, type WorkspaceOption } from "./snapshot-reader.js";
+import { type ApprovalState as SnapshotApprovalState, type BoardSummary, type UiSnapshotView, type WorkspaceOption } from "./snapshot-reader.js";
 import { PLUGIN_VERSION, type UiNode, type UiTask } from "../src/ui/contract.js";
 import { must, clamp, actionButton } from "./view-utils.js";
 import { readManualWorktreePreference } from "./worktree-preference.js";
@@ -14,6 +15,8 @@ export const SURFACE_STYLE_KEY = "agent-team.ui-theme-style";
 export const TOP_SIZE_KEY = "agent-team.top-size";
 export const VIEW_MODE_KEY = "agent-team.view-mode";
 export const CREW_COMPACT_KEY = "agent-team.crew-compact";
+export const DISMISSED_ATTENTION_KEY = "agent-team.dismissed-attention";
+const MAX_DISMISSED_ATTENTION = 200;
 
 export const MIN_TOP_SIZE = 24;
 export const MAX_TOP_SIZE = 68;
@@ -32,6 +35,23 @@ function readStored(key: string): string | null {
 
 export function store(key: string, value: string): void {
   try { localStorage.setItem(key, value); } catch { /* Optional preference. */ }
+}
+
+export function loadDismissedAttentionKeys(): Set<string> {
+  try {
+    const items: unknown = JSON.parse(readStored(DISMISSED_ATTENTION_KEY) ?? "[]");
+    return new Set(Array.isArray(items) ? items.filter((key): key is string => typeof key === "string") : []);
+  } catch {
+    return new Set();
+  }
+}
+
+export function persistDismissedAttentionKeys(change: { added?: Iterable<string>; removed?: Iterable<string> }): void {
+  // Merge only this panel's changes: another mounted panel may have updated a different board.
+  const keys = loadDismissedAttentionKeys();
+  if (change.removed) for (const key of change.removed) keys.delete(key);
+  if (change.added) for (const key of change.added) keys.add(key);
+  store(DISMISSED_ATTENTION_KEY, JSON.stringify([...keys].slice(-MAX_DISMISSED_ATTENTION)));
 }
 
 function savedViewMode(): ViewMode {
@@ -56,7 +76,8 @@ function savedCrewCompactOverride(): boolean | null {
   return null;
 }
 
-export const freshApproval = (): ApprovalState => ({ status: "unknown", settings: null, scope: "global", saving: false, message: "" });
+export type ApprovalState = Omit<SnapshotApprovalState, "message"> & { message: I18nKey | null };
+export const freshApproval = (): ApprovalState => ({ status: "unknown", settings: null, scope: "global", saving: false, message: null });
 
 interface ToolCallReply {
   isError?: boolean;
@@ -78,6 +99,9 @@ export function createViewContext() {
     token: null as string | null,
     boardId: "",
     workspaceRoot: "",
+    // View-local ownership: a default panel may follow the host, a manually opened one may not.
+    openedExplicitly: false,
+    pinnedWorkspaceRoot: "",
     // Bumped whenever the mounted session or board is torn down so stale in-flight
     // confirmations, cached views and late replies cannot cross a board/session switch.
     sessionGeneration: 0,
@@ -89,7 +113,7 @@ export function createViewContext() {
     surfaceStyle: savedSurfaceStyle(),
     // Advanced manual Worktree merge controls stay hidden unless the user opts in locally.
     showManualWorktreeMerge: readManualWorktreePreference(),
-    dismissedAttentionKeys: new Set<string>(),
+    dismissedAttentionKeys: loadDismissedAttentionKeys(),
     settingsTab: "appearance" as SettingsTab,
     connectionScope: "global" as ConnectionScope,
     connectionTab: "model" as ConnectionTab,
@@ -125,7 +149,7 @@ export function createViewContext() {
     sending: false,
     relaySending: false,
     statusKind: "loading" as "none" | "loading" | "needs_selection" | "error",
-    statusMessage: "",
+    statusMessage: null as I18nKey | null,
     viewMode: savedViewMode(),
     activityOpen: false,
     topSize: clamp(Number(readStored(TOP_SIZE_KEY)) || DEFAULT_TOP_SIZE, MIN_TOP_SIZE, MAX_TOP_SIZE),
@@ -188,6 +212,8 @@ export function createViewContext() {
     appearanceSwitch: must(document, "#appearance-switch"),
     appearanceButtons: [...document.querySelectorAll<HTMLButtonElement>("[data-surface-style]")],
     appearanceStatus: must(document, "#appearance-status"),
+    displayLanguage: must<HTMLSelectElement>(document, "#display-language"),
+    displayLanguageStatus: must(document, "#display-language-status"),
     themeModeSwitch: must(document, "#theme-mode-switch"),
     themeModeButtons: [...document.querySelectorAll<HTMLButtonElement>("[data-theme-choice]")],
     themeDetectStatus: must(document, "#theme-detect-status"),
@@ -276,7 +302,7 @@ export function createViewContext() {
     text.textContent = message;
     elements.toast.append(text);
     if (undo) {
-      const undoBtn = actionButton(undo.label ?? "撤销", () => {
+      const undoBtn = actionButton(undo.label ?? t("common.undo"), () => {
         elements.toast.hidden = true;
         if (toastTimer !== null) { window.clearTimeout(toastTimer); toastTimer = null; }
         undo.onUndo();
@@ -294,13 +320,13 @@ export function createViewContext() {
 
   async function sendHostMessage(text: string): Promise<void> {
     if (!canSendHostMessage(app, state.sidecarBridge)) {
-      showToast(HOST_MESSAGE_UNAVAILABLE, "error");
+      showToast(t("chrome.sync.messageUnavailable"), "error");
       return;
     }
     try {
       if (!await deliverHostMessage(app, state.sidecarBridge, text)) throw new Error("unavailable");
     } catch {
-      showToast("宿主连接不可用，无法联系 lead。", "error");
+      showToast(t("chrome.sync.leadUnavailable"), "error");
     }
   }
 

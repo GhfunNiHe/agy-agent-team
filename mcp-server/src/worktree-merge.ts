@@ -27,6 +27,7 @@ import * as path from "node:path";
 
 import { redactCredentialShapes } from "./external/config.js";
 import { TeamError } from "./types.js";
+import { uiI18n, type UiI18nDescriptor } from "./ui/display-helpers.js";
 import { isBoardArtifactRelativePath } from "./write-scope-policy.js";
 import {
   consumeWorktreeConfirmation,
@@ -71,17 +72,19 @@ export interface WorktreeTaskBinding {
   readonly leaseCreatedAt: number;
 }
 
+type WorktreeMessage = { message: string; message_i18n: UiI18nDescriptor };
+
 /** Reject incomplete or internally inconsistent task bindings before any Git work. */
-function validateTaskBinding(binding: WorktreeTaskBinding | undefined): string | null {
+function validateTaskBinding(binding: WorktreeTaskBinding | undefined): WorktreeMessage | null {
   if (binding === undefined) return null;
   if (!binding.workspaceRoot || !binding.stateDir
     || !binding.boardId || !binding.taskId || !binding.owner || !binding.memberId
     || !Number.isInteger(binding.taskRevision) || binding.taskRevision < 1
     || !Number.isSafeInteger(binding.leaseCreatedAt) || binding.leaseCreatedAt < 1) {
-    return "任务级 worktree 合入缺少完整的任务归属信息（仓库/state/board/task/revision/owner/lease）。";
+    return { message: "任务级 worktree 合入缺少完整的任务归属信息（仓库/state/board/task/revision/owner/lease）。", message_i18n: uiI18n("backend.worktree.bindingIncomplete") };
   }
   if (binding.owner !== binding.memberId) {
-    return "任务级 worktree 合入的成员与任务 owner 不一致，请刷新任务后重试。";
+    return { message: "任务级 worktree 合入的成员与任务 owner 不一致，请刷新任务后重试。", message_i18n: uiI18n("backend.worktree.bindingOwnerMismatch") };
   }
   return null;
 }
@@ -90,11 +93,11 @@ function validateTaskBinding(binding: WorktreeTaskBinding | undefined): string |
 function validateTaskBindingForRepo(
   binding: WorktreeTaskBinding | undefined,
   root: string,
-): string | null {
+): WorktreeMessage | null {
   const failure = validateTaskBinding(binding);
   if (failure !== null || binding === undefined) return failure;
   if (canonicalFsPath(binding.workspaceRoot) !== canonicalFsPath(root)) {
-    return "任务级 worktree 合入绑定的仓库与本次操作的仓库不一致，请刷新后重试。";
+    return { message: "任务级 worktree 合入绑定的仓库与本次操作的仓库不一致，请刷新后重试。", message_i18n: uiI18n("backend.worktree.bindingRepoMismatch") };
   }
   return null;
 }
@@ -129,6 +132,7 @@ export interface WorktreeCheckResult {
   readonly worktree_head: string | null;
   readonly main_head: string | null;
   readonly message: string;
+  readonly message_i18n?: UiI18nDescriptor;
   /** True when write_scopes were supplied and out-of-scope enforcement is active. */
   readonly scoped: boolean;
   /** Three-dot (merge-base) change list, kept for explanation only; may include already-consumed changes. */
@@ -195,6 +199,7 @@ export interface WorktreeMergeResult {
   readonly commit_failed?: boolean;
   readonly changed_files: string[];
   readonly message: string;
+  readonly message_i18n?: UiI18nDescriptor;
   /**
    * True when the merge left no Git ancestry link from the worktree HEAD to the
    * workspace HEAD (squash), so the fail-closed GC below will keep the worktree
@@ -219,6 +224,7 @@ export interface WorktreeGcResult {
   readonly removed_paths: string[];
   readonly skipped_paths: string[];
   readonly message: string;
+  readonly message_i18n?: UiI18nDescriptor;
 }
 
 export interface GitExecResult {
@@ -351,31 +357,31 @@ async function assertRegisteredLinkedWorktree(
   root: string,
   wt: string,
   timeoutMs: number,
-): Promise<{ ok: true } | { ok: false; message: string }> {
+): Promise<{ ok: true } | ({ ok: false } & WorktreeMessage)> {
   try {
     const st = nodeFs.lstatSync(wt);
     if (st.isSymbolicLink() || !st.isDirectory()) {
-      return { ok: false, message: "指定的 worktree_path 不是有效的真实目录。" };
+      return { ok: false, message: "指定的 worktree_path 不是有效的真实目录。", message_i18n: uiI18n("backend.worktree.invalidDirectory") };
     }
   } catch {
-    return { ok: false, message: "主工作区或 worktree 目录不存在。" };
+    return { ok: false, message: "主工作区或 worktree 目录不存在。", message_i18n: uiI18n("backend.worktree.missingDirectory") };
   }
 
   const rootCanon = canonicalFsPath(root);
   const wtCanon = canonicalFsPath(wt);
   if (wtCanon === rootCanon) {
-    return { ok: false, message: "指定的 worktree_path 不能与主工作区目录相同。" };
+    return { ok: false, message: "指定的 worktree_path 不能与主工作区目录相同。", message_i18n: uiI18n("backend.worktree.sameDirectory") };
   }
 
   const listRes = await runSafeGit(root, ["worktree", "list", "--porcelain", "-z"], timeoutMs);
   if (!listRes.ok) {
-    return { ok: false, message: "无法列出主工作区已注册的 Git worktree。" };
+    return { ok: false, message: "无法列出主工作区已注册的 Git worktree。", message_i18n: uiI18n("backend.worktree.listFailed") };
   }
 
   const registered = worktreeEntries(listRes.stdout).some(({ wt: listed, fields }) =>
     canonicalFsPath(listed) === wtCanon && !fields.some((field) => field.startsWith("prunable")));
   if (!registered) {
-    return { ok: false, message: "指定的 worktree_path 不是当前主工作区已注册的 linked worktree。" };
+    return { ok: false, message: "指定的 worktree_path 不是当前主工作区已注册的 linked worktree。", message_i18n: uiI18n("backend.worktree.notRegistered") };
   }
   return { ok: true };
 }
@@ -405,10 +411,12 @@ export async function checkWorktreeMergeConflicts(
     message: "主工作区或 worktree 目录不存在。",
   };
   const bindingFailure = validateTaskBindingForRepo(binding, root);
-  if (bindingFailure !== null) return { ...failed, message: bindingFailure };
-  if (!nodeFs.existsSync(root) || !nodeFs.existsSync(wt)) return failed;
+  if (bindingFailure !== null) return { ...failed, ...bindingFailure };
+  if (!nodeFs.existsSync(root) || !nodeFs.existsSync(wt)) {
+    return { ...failed, message_i18n: uiI18n("backend.worktree.missingDirectory") };
+  }
   const ownership = await assertRegisteredLinkedWorktree(root, wt, timeoutMs);
-  if (!ownership.ok) return { ...failed, message: ownership.message };
+  if (!ownership.ok) return { ...failed, message: ownership.message, message_i18n: ownership.message_i18n };
 
   const statusArgs = ["status", "--porcelain", "--no-renames", "-z", "--untracked-files=normal", "--ignore-submodules=none"];
   const [mainHeadRes, wtHeadRes, mainStatusRes, wtStatusRes] = await Promise.all([
@@ -423,7 +431,11 @@ export async function checkWorktreeMergeConflicts(
   if (!mainHeadRes.ok || !wtHeadRes.ok || !mainStatusRes.ok || !wtStatusRes.ok
     || !OID.test(mainHead) || !OID.test(wtHead)) {
     const reason = [mainHeadRes, wtHeadRes, mainStatusRes, wtStatusRes].find((result) => !result.ok)?.stderr;
-    return { ...failed, message: sanitizeText(reason || "无法读取 Git 状态。", redact) };
+    return {
+      ...failed,
+      message: sanitizeText(reason || "无法读取 Git 状态。", redact),
+      ...(!reason ? { message_i18n: uiI18n("backend.worktree.gitStatus") } : {}),
+    };
   }
 
   const mainDirty = mainStatusRes.stdout.length > 0;
@@ -441,7 +453,11 @@ export async function checkWorktreeMergeConflicts(
     "diff", "--name-only", "--no-renames", "--no-ext-diff", "--no-textconv", "-z", mainHead + "..." + wtHead, "--",
   ], timeoutMs);
   if (!diffRes.ok) {
-    return { ...observed, message: sanitizeText(diffRes.stderr || "无法读取 Git 变更列表。", redact) };
+    return {
+      ...observed,
+      message: sanitizeText(diffRes.stderr || "无法读取 Git 变更列表。", redact),
+      ...(!diffRes.stderr ? { message_i18n: uiI18n("backend.worktree.gitChanges") } : {}),
+    };
   }
   const historicalChangedFiles = [...new Set([...diffRes.stdout.split("\0").filter(Boolean), ...wtDirtyFiles])];
   const checked = {
@@ -456,7 +472,7 @@ export async function checkWorktreeMergeConflicts(
     // remains the human escape hatch and is not subject to the lease binding.
     return {
       ...checked,
-      message: "任务未声明 write_scopes，无法自动判定合入范围；请先为任务补充写域，或由人工执行仓库级 worktree 合入。",
+      message: "任务未声明 write_scopes，无法自动判定合入范围；请先为任务补充写域，或由人工执行仓库级 worktree 合入。", message_i18n: uiI18n("backend.worktree.taskUnscoped"),
     };
   }
   if (mainHead === wtHead) {
@@ -465,6 +481,9 @@ export async function checkWorktreeMergeConflicts(
       message: worktreeDirty
         ? "Worktree 存在未提交改动，请先提交后再执行冲突预检与合入。"
         : "Worktree 相对主工作区 HEAD 暂无新提交或改动。",
+      message_i18n: worktreeDirty
+        ? uiI18n("backend.worktree.uncommittedSameHead")
+        : uiI18n("backend.worktree.noNewCommits"),
     };
   }
 
@@ -477,6 +496,8 @@ export async function checkWorktreeMergeConflicts(
       ok: false,
       message: mergeTreeRes.timedOut ? "冲突预检超时。"
         : sanitizeText(mergeTreeRes.stderr || "无法读取 Git 合并结果。", redact),
+      ...(mergeTreeRes.timedOut ? { message_i18n: uiI18n("backend.worktree.preflightTimeout") }
+        : !mergeTreeRes.stderr ? { message_i18n: uiI18n("backend.worktree.gitMergeResult") } : {}),
     };
   }
 
@@ -489,13 +510,17 @@ export async function checkWorktreeMergeConflicts(
   if (!hasConflicts) {
     const treeOid = mergeTreeRes.stdout.trim().split(/\r?\n/u)[0] ?? "";
     if (!OID.test(treeOid)) {
-      return { ...checked, ok: false, message: "无法解析 Git 合并结果树，请重新执行冲突预检。" };
+      return { ...checked, ok: false, message: "无法解析 Git 合并结果树，请重新执行冲突预检。", message_i18n: uiI18n("backend.worktree.invalidTree") };
     }
     const netRes = await runSafeGit(root, [
       "diff", "--name-only", "--no-renames", "--no-ext-diff", "--no-textconv", "-z", mainHead, treeOid, "--",
     ], timeoutMs);
     if (!netRes.ok) {
-      return { ...checked, ok: false, message: sanitizeText(netRes.stderr || "无法读取预计合并结果。", redact) };
+      return {
+      ...checked, ok: false,
+      message: sanitizeText(netRes.stderr || "无法读取预计合并结果。", redact),
+      ...(!netRes.stderr ? { message_i18n: uiI18n("backend.worktree.gitNetResult") } : {}),
+    };
     }
     netChangedFiles.push(...netRes.stdout.split("\0").filter(Boolean));
   }
@@ -512,20 +537,29 @@ export async function checkWorktreeMergeConflicts(
   const canMerge = !hasConflicts && !mainDirty && !worktreeDirty && outOfScopeFiles.length === 0 && netContentChanged;
 
   let message = "预检通过，无冲突，可安全合入主工作区。";
+  let messageI18n = uiI18n("backend.worktree.preflightPassed");
   if (hasConflicts) {
     message = conflictFiles.length > 0
       ? "检测到合并冲突（" + conflictFiles.length + " 个文件）：" + conflictFiles.slice(0, 5).join(", ")
       : "检测到合并冲突，无法自动合入。";
+    messageI18n = conflictFiles.length > 0
+      ? uiI18n("backend.worktree.conflictFiles", { count: conflictFiles.length, files: conflictFiles.slice(0, 5).join(", ") })
+      : uiI18n("backend.worktree.conflict");
   } else if (outOfScopeFiles.length > 0) {
     message = "存在超出任务 write_scopes 的改动文件：" + outOfScopeFiles.slice(0, 5).join(", ");
+    messageI18n = uiI18n("backend.worktree.outOfScope", { files: outOfScopeFiles.slice(0, 5).join(", ") });
   } else if (mainDirty) {
     message = "主工作区存在未提交改动，请先清理后再合入。";
+    messageI18n = uiI18n("backend.worktree.mainDirty");
   } else if (worktreeDirty) {
     message = "Worktree 仍有未提交改动，请先提交后再合入。";
+    messageI18n = uiI18n("backend.worktree.worktreeDirty");
   } else if (!netContentChanged) {
     message = "Worktree 的改动已全部包含在主工作区中（净内容一致），没有可合入的改动。";
+    messageI18n = uiI18n("backend.worktree.alreadyIncluded");
   }
 
+  const safeMessage = sanitizeText(message, redact);
   const result: WorktreeCheckResult = {
     ...checked,
     committed_changed_files: hasConflicts ? [] : netChangedFiles,
@@ -534,7 +568,8 @@ export async function checkWorktreeMergeConflicts(
     can_merge: canMerge,
     has_conflicts: hasConflicts,
     conflict_files: conflictFiles,
-    message: sanitizeText(message, redact),
+    message: safeMessage,
+    ...(safeMessage === message ? { message_i18n: messageI18n } : {}),
   };
   if (!canMerge || binding === undefined) return result;
 
@@ -688,6 +723,7 @@ async function uncertainMergeDetails(
   const verification = await inspectWorktreeMergeState(root, expectedMainHead, undefined, git);
   return new TeamError("TEAM_CONFLICT", UNCERTAIN_MERGE_MESSAGE, {
     outcome: "uncertain",
+    message_i18n: uiI18n("backend.worktree.mergeTimeout"),
     timed_out: true,
     stage,
     no_auto_retry: true,
@@ -705,10 +741,10 @@ export async function mergeWorktreeIntoWorkspace(
   options: WorktreeMergeOptions,
 ): Promise<WorktreeMergeResult> {
   if (options.confirmed !== true) {
-    throw new TeamError("TEAM_INVALID_ARGUMENT", "Merging a worktree requires explicit confirmed: true.");
+    throw new TeamError("TEAM_INVALID_ARGUMENT", "Merging a worktree requires explicit confirmed: true.", { message_i18n: uiI18n("backend.worktree.confirmationRequired") });
   }
   if (options.strategy !== "squash" && options.strategy !== "merge") {
-    throw new TeamError("TEAM_INVALID_ARGUMENT", "strategy must be 'squash' or 'merge'.");
+    throw new TeamError("TEAM_INVALID_ARGUMENT", "strategy must be 'squash' or 'merge'.", { message_i18n: uiI18n("backend.worktree.invalidStrategy") });
   }
 
   // The confirmation store is process-local and the preflight is a read-then-write
@@ -732,13 +768,13 @@ async function mergeWorktreeUnderLock(
   let confirmation: WorktreeConfirmationRecord | undefined;
   if (binding !== undefined) {
     const bindingFailure = validateTaskBindingForRepo(binding, root);
-    if (bindingFailure !== null) throw new TeamError("TEAM_INVALID_ARGUMENT", bindingFailure);
+    if (bindingFailure !== null) throw new TeamError("TEAM_INVALID_ARGUMENT", bindingFailure.message, { message_i18n: bindingFailure.message_i18n });
     const confirmationId = options.confirmationId?.trim() ?? "";
     if (confirmationId === "") {
       throw new TeamError(
         "TEAM_INVALID_ARGUMENT",
         "任务级 worktree 合入缺少 confirmation_id，请重新执行冲突预检后再次确认合入。",
-        { confirmation: "missing" },
+        { message_i18n: uiI18n("backend.worktree.confirmationMissing"), confirmation: "missing" },
       );
     }
     const consumed = consumeWorktreeConfirmation(confirmationId);
@@ -748,7 +784,12 @@ async function mergeWorktreeUnderLock(
         consumed.reason === "expired"
           ? "合入确认已过期，请重新执行冲突预检。"
           : "合入确认无效或已被使用，请重新执行冲突预检。",
-        { confirmation: consumed.reason },
+        {
+          confirmation: consumed.reason,
+          message_i18n: consumed.reason === "expired"
+            ? uiI18n("backend.worktree.confirmationExpired")
+            : uiI18n("backend.worktree.confirmationInvalid"),
+        },
       );
     }
     confirmation = consumed.record;
@@ -769,7 +810,7 @@ async function mergeWorktreeUnderLock(
       throw new TeamError(
         "TEAM_CONFLICT",
         "任务、工作树或合入策略在预检后已变化，请重新执行冲突预检。",
-        { confirmation: "stale", changed },
+        { message_i18n: uiI18n("backend.worktree.confirmationChanged"), confirmation: "stale", changed },
       );
     }
   }
@@ -782,19 +823,21 @@ async function mergeWorktreeUnderLock(
     redact: options.redact,
   });
 
+  const messageDetails = preflight.message_i18n === undefined ? {} : { message_i18n: preflight.message_i18n };
   if (!preflight.available || !preflight.ok) {
-    throw new TeamError("TEAM_CONFLICT", preflight.message);
+    throw new TeamError("TEAM_CONFLICT", preflight.message, messageDetails);
   }
   if (preflight.has_conflicts) {
-    throw new TeamError("TEAM_CONFLICT", preflight.message, { conflict_files: preflight.conflict_files });
+    throw new TeamError("TEAM_CONFLICT", preflight.message, { ...messageDetails, conflict_files: preflight.conflict_files });
   }
   if (preflight.out_of_scope_files.length > 0) {
     throw new TeamError("TEAM_INVALID_WRITE_SCOPE", preflight.message, {
+      ...messageDetails,
       out_of_scope_files: preflight.out_of_scope_files,
     });
   }
   if (preflight.can_merge !== true || !preflight.worktree_head) {
-    throw new TeamError("TEAM_CONFLICT", preflight.message);
+    throw new TeamError("TEAM_CONFLICT", preflight.message, messageDetails);
   }
 
   if (confirmation !== undefined
@@ -803,6 +846,7 @@ async function mergeWorktreeUnderLock(
       "TEAM_CONFLICT",
       "主工作区或 Worktree 在预检后已变化，请重新执行冲突预检。",
       {
+        message_i18n: uiI18n("backend.worktree.confirmationHeadChanged"),
         confirmation: "stale",
         changed: [
           ...(preflight.main_head !== confirmation.mainHead ? ["main_head"] : []),
@@ -834,6 +878,7 @@ async function mergeWorktreeUnderLock(
         "TEAM_CONFLICT",
         "主工作区或 Worktree 在预检后已被修改，请重新执行冲突预检。",
         {
+          message_i18n: uiI18n("backend.worktree.preflightHeadModified"),
           ...(confirmation === undefined ? {} : { confirmation: "stale" }),
           changed: [
             ...(currentMainHead !== preflight.main_head ? ["main_head"] : []),
@@ -860,7 +905,10 @@ async function mergeWorktreeUnderLock(
     throw new TeamError(
       "TEAM_CONFLICT",
       sanitizeText(mergeRes.stderr || mergeRes.stdout || "Git merge failed.", options.redact),
-      { outcome: "failed", stage: "merge" },
+      {
+        outcome: "failed", stage: "merge",
+        ...(!mergeRes.stderr && !mergeRes.stdout ? { message_i18n: uiI18n("backend.worktree.gitMergeFailed") } : {}),
+      },
     );
   }
 
@@ -879,6 +927,7 @@ async function mergeWorktreeUnderLock(
         "TEAM_CONFLICT",
         "git merge 已退出，但只读核实未能确认目标提交已落入主分支历史（可能因 --no-commit 仅暂存或存在未完成合入），合入结果待核实：请先核实主工作区 HEAD、暂存区（git status）与 MERGE_HEAD，切勿自动重试或强制回滚。",
         {
+          message_i18n: uiI18n("backend.worktree.mergeUnverified"),
           outcome: "uncertain",
           stage: "merge",
           no_auto_retry: true,
@@ -896,6 +945,7 @@ async function mergeWorktreeUnderLock(
       staged: false,
       changed_files: preflight.changed_files,
       message: `已通过 merge 合入 ${preflight.changed_files.length} 个文件的改动（保留原 worktree 提交记录与分支）。`,
+      message_i18n: uiI18n("backend.worktree.merged", { count: preflight.changed_files.length }),
       manual_cleanup_required: false,
       worktree_path: displayPath,
     };
@@ -915,6 +965,7 @@ async function mergeWorktreeUnderLock(
         staged: false,
         changed_files: preflight.changed_files,
         message: `已通过 squash 合入并提交 ${preflight.changed_files.length} 个文件的改动。` + SQUASH_CLEANUP_HINT,
+        message_i18n: uiI18n("backend.worktree.squashCommitted", { count: preflight.changed_files.length }),
         manual_cleanup_required: squash,
         worktree_path: displayPath,
       };
@@ -945,6 +996,9 @@ async function mergeWorktreeUnderLock(
     ...(commitFailed ? { commit_failed: true } : {}),
     changed_files: preflight.changed_files,
     message: stagedMessage + SQUASH_CLEANUP_HINT,
+    message_i18n: commitFailed
+      ? uiI18n("backend.worktree.squashCommitFailed", { detail: commitFailure })
+      : uiI18n("backend.worktree.squashStaged"),
     manual_cleanup_required: squash,
     worktree_path: displayPath,
   };
@@ -1103,6 +1157,7 @@ export async function gcStaleWorktrees(options: WorktreeGcOptions): Promise<Work
     return {
       pruned: false, removed_paths: [], skipped_paths: [],
       message: sanitizeText(list.stderr || "当前工作区不是有效的 Git 仓库。", options.redact),
+      ...(!list.stderr ? { message_i18n: uiI18n("backend.worktree.gcInvalidRepository") } : {}),
     };
   }
   const git: CleanupGit = async (cwd, args) => {
@@ -1135,5 +1190,10 @@ export async function gcStaleWorktrees(options: WorktreeGcOptions): Promise<Work
     message: removed.length > 0
       ? `${options.dryRun ? "可安全清理" : "已清理"} ${removed.length} 个 worktree（另有 ${skipped.length} 个保留）。`
       : "未发现可安全清理的过期 worktree。",
+    message_i18n: removed.length === 0
+      ? uiI18n("backend.worktree.gcNone")
+      : options.dryRun
+        ? uiI18n("backend.worktree.gcPreview", { removed: removed.length, skipped: skipped.length })
+        : uiI18n("backend.worktree.gcRemoved", { removed: removed.length, skipped: skipped.length }),
   };
 }

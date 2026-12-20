@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { copyFile, link, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -176,6 +177,45 @@ describe("install-specific wake Sidecar settings", () => {
       expect(await readFile(fixture.config, "utf8")).toBe(before);
     } finally { await fixture.bridge.close(); }
   });
+
+  it("reports an unbound board even when the scoped Sidecar is ready and another board has a Lead", async () => {
+    const fixture = await setup(JSON.stringify({ ...manifest, name: scoped }), short);
+    const id = `${scoped}/team-wake`;
+    const stateDir = join(dirname(fixture.config), "agent-team");
+    const heartbeat = () => writeFile(join(stateDir, "wake-sidecar-state.json"), JSON.stringify({
+      version: 1, delivered: [], heartbeatAt: new Date().toISOString(),
+    }));
+    try {
+      await writeConfig(fixture, { sidecars: { [id]: { enabled: true } } });
+      await mkdir(stateDir, { recursive: true });
+      await withMcp(fixture, async (client, token) => {
+        const scope = { workspace_root: fixture.workspace };
+        const bind = await client.callTool({ name: "team_native_bind", arguments: {
+          ...scope, board_id: "other", conversation_id: randomUUID(), member_id: "lead", role: "lead", caller_role: "lead",
+        } });
+        expect(bind.isError, JSON.stringify(bind.content)).not.toBe(true);
+        await heartbeat();
+        const report = await client.callTool({ name: "team_ui_doctor", arguments: { view_token: token } });
+        expect(report.structuredContent).toMatchObject({ checks: expect.arrayContaining([expect.objectContaining({
+          id: "sidecar_readiness", details: expect.objectContaining({ sidecar_id: id, wake_consumer_status: "ready", wake_ready: true }),
+        })]) });
+
+        const wait = async (board_id: string) => {
+          const res = await client.callTool({ name: "team_external_wait", arguments: { ...scope, board_id, timeout_seconds: 1 } });
+          expect(res.isError, JSON.stringify(res.content)).not.toBe(true);
+          return JSON.parse((res.content as { text: string }[])[0]!.text);
+        };
+        expect(await wait("default")).toMatchObject({
+          reason: "ready", sidecar_wake_active: false, wake_inactive_reason: "lead_not_bound",
+          hint: expect.stringContaining("team_native_bind"), members: [], messages: [],
+        });
+        await heartbeat();
+        const bound = await wait("other");
+        expect(bound).toMatchObject({ reason: "sidecar_wake_active", sidecar_wake_active: true });
+        expect(bound).not.toHaveProperty("wake_inactive_reason");
+      });
+    } finally { await fixture.bridge.close(); }
+  }, 15_000);
 
   it("does not authorize a missing manifest through the real MCP entry", async () => {
     const fixture = await setup(undefined, scoped);

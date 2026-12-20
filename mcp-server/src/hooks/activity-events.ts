@@ -2,7 +2,6 @@ import {
   recordNativeActivity,
   recordNativeMessage,
   resolveHookWorkspace,
-  resolveHookWorkspaceRoot,
 } from "../activity.js";
 import type { ActivityState, HookWorkspace } from "../activity.js";
 import { rememberActiveWorkspace } from "../ui/board-recovery.js";
@@ -110,20 +109,16 @@ export async function trackActivity(
 ): Promise<void> {
   const conversationId = textField(input.conversationId);
   if (conversationId === null) return;
-  if (eventName === "PreInvocation" || eventName === "SessionStart") {
-    const activeRoot = await resolveHookWorkspaceRoot(input);
-    if (activeRoot !== null) {
-      await rememberActiveWorkspace(activeRoot, { conversationId });
-    }
-  }
-  const workspace = await resolveHookWorkspace(input);
+  const startsSession = eventName === "PreInvocation" || eventName === "SessionStart";
+  const workspace = await resolveHookWorkspace(input, process.env, { requireExistingStateDir: startsSession });
   if (workspace === null) return;
   const now = new Date().toISOString();
   // The Antigravity hook stdin carries the active model id. It is optional, so a
   // hook that omits it never clears the model persisted by an earlier event.
   const modelName = textField(input.modelName);
 
-  if (eventName === "PreInvocation" || eventName === "SessionStart") {
+  if (startsSession) {
+    await rememberActiveWorkspace(workspace.workspaceRoot, { conversationId });
     await recordNativeActivity(workspace.workspaceRoot, workspace.stateDir, conversationId, {
       state: eventName === "PreInvocation" ? "thinking" : "idle",
       ...(modelName !== null ? { modelName } : {}),

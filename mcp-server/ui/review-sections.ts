@@ -1,8 +1,28 @@
+import { formatDateTime, formatNumber, t, type I18nKey, type I18nParams } from "./i18n/index.js";
 // P1-03: a reviewer verdict must never be presented as the author's delivery.
 // New snapshots carry separate evidence; older ones only have output, so the
 // UI detects the documented verdict prefix and labels it honestly instead.
 
 import type { UiTask } from "../src/ui/contract.js";
+
+import { ZH_CN } from "./i18n/locales/zh-CN.js";
+
+function descriptorRecord(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown> : undefined;
+}
+
+export function resolveBackendText(value: unknown, fallback: string): string {
+  const desc = descriptorRecord(value);
+  const key = desc?.key;
+  if (typeof key !== "string" || !Object.hasOwn(ZH_CN, key)) return fallback;
+  const raw = descriptorRecord(desc?.params);
+  const params: Record<string, I18nParams[string]> = Object.create(null);
+  for (const [name, entry] of Object.entries(raw ?? {})) {
+    if (typeof entry === "string" || typeof entry === "boolean" || typeof entry === "bigint" || typeof entry === "number") params[name] = entry;
+  }
+  return t(key as I18nKey, params);
+}
 
 export type ReviewVerdict = "approved" | "changes_requested" | "invalid";
 
@@ -17,22 +37,22 @@ export function reviewEligibilityOf(value: unknown): ReviewEligibility | undefin
 }
 
 export function reviewEligibilityLabel(eligibility: ReviewEligibility): string {
-  if (eligibility === "manual_required") return "等待人工复核";
-  if (eligibility === "active") return "自动审阅进行中";
-  if (eligibility === "unknown") return "审阅状态未知";
-  return "无需人工复核";
+  if (eligibility === "manual_required") return t("review.reviewEligibilityLabel.copy");
+  if (eligibility === "active") return t("review.reviewEligibilityLabel.copy2");
+  if (eligibility === "unknown") return t("review.reviewEligibilityLabel.copy3");
+  return t("review.reviewEligibilityLabel.copy4");
 }
 
 /** Active/unknown are read-only: only manual_required may render a verdict control. */
 export function reviewEligibilityHint(eligibility: ReviewEligibility): string {
   if (eligibility === "active") {
-    return "自动审阅进行中：服务端确认存在活跃的审阅实例。当前仅可读取审阅记录，不能提交人工判词。";
+    return t("review.reviewEligibilityHint.copy");
   }
   if (eligibility === "unknown") {
-    return "审阅状态未知：服务端无法确认自动审阅已经结束。当前仅可读取审阅记录，不能提交人工判词；请等待或刷新。";
+    return t("review.reviewEligibilityHint.copy2");
   }
   if (eligibility === "manual_required") {
-    return "服务端确认自动审阅已结束且该修订需要人工裁决。请核对本修订的交付、验证记录与审阅历史；人工判词仅对此修订生效。";
+    return t("review.reviewEligibilityHint.copy3");
   }
   return "";
 }
@@ -54,28 +74,28 @@ export function planDecisionSourceOf(value: unknown): PlanDecisionSource {
     ? value : "legacy_unknown";
 }
 
-const provenanceLabels: Record<ReviewHistorySource | PlanDecisionSource, string> = {
-  ui: "来源：看板 UI 通道",
-  model: "来源：模型判词",
-  automatic_policy: "来源：自动审批策略",
-  independent_reviewer: "来源：独立 reviewer",
-  legacy_unknown: "来源：历史记录（来源未知）",
+const provenanceLabels: Record<ReviewHistorySource | PlanDecisionSource, I18nKey> = {
+  ui: "review.ui",
+  model: "review.model",
+  automatic_policy: "review.automaticPolicy",
+  independent_reviewer: "review.independentReviewer",
+  legacy_unknown: "review.legacyUnknown",
 };
 
 /** Provenance channel label only — never an identity or proof that a natural person acted. */
 export function reviewSourceLabel(source: unknown): string | null {
   if (source === "ui" || source === "model" || source === "independent_reviewer" || source === "legacy_unknown") {
-    return provenanceLabels[source];
+    return t(provenanceLabels[source]);
   }
   return null;
 }
 
 export function reviewHistorySourceLabel(value: unknown): string {
-  return provenanceLabels[reviewHistorySourceOf(value)];
+  return t(provenanceLabels[reviewHistorySourceOf(value)]);
 }
 
 export function planDecisionSourceLabel(value: unknown): string {
-  return provenanceLabels[planDecisionSourceOf(value)];
+  return t(provenanceLabels[planDecisionSourceOf(value)]);
 }
 
 export interface ReviewHistoryEntry {
@@ -112,14 +132,14 @@ export interface ReviewEvidenceTask extends Pick<UiTask, "output" | "review_stat
 const VERDICT_PREFIX = /^\s*(APPROVED|CHANGES_REQUESTED)\b/u;
 
 export function verdictLabel(verdict: string | undefined): string {
-  if (verdict === "approved") return "通过";
-  if (verdict === "changes_requested") return "退回返工";
-  if (verdict === "invalid") return "无效判词";
-  if (verdict === "passed") return "通过";
-  if (verdict === "caught_and_fixed") return "已拦截并修复";
-  if (verdict === "in_review") return "审阅中";
-  if (verdict === "pending") return "待审阅";
-  return verdict ?? "待审阅";
+  if (verdict === "approved") return t("review.verdictLabel.copy");
+  if (verdict === "changes_requested") return t("review.verdictLabel.copy2");
+  if (verdict === "invalid") return t("review.verdictLabel.copy3");
+  if (verdict === "passed") return t("review.verdictLabel.copy");
+  if (verdict === "caught_and_fixed") return t("board.review.fixed");
+  if (verdict === "in_review") return t("board.review.inProgress");
+  if (verdict === "pending") return t("review.verdictLabel.copy4");
+  return verdict ?? t("review.verdictLabel.copy4");
 }
 
 /** Old backends replaced output with the verdict; detect the documented prefix. */
@@ -139,7 +159,7 @@ export interface AuthorOutputView {
 export function authorOutput(task: ReviewEvidenceTask): AuthorOutputView | null {
   if (typeof task.output !== "string" || task.output.length === 0) return null;
   if (isLegacyVerdictOutput(task)) return null;
-  return { title: "任务输出（作者交付）", text: task.output, caveat: null };
+  return { title: t("review.authorOutput.authorOutput"), text: task.output, caveat: null };
 }
 
 export interface VerdictView {
@@ -161,15 +181,15 @@ export function verdictView(task: ReviewEvidenceTask): VerdictView | null {
     typeof task.review_verdict === "string" && task.review_verdict.length > 0 ? task.review_verdict : undefined,
   );
   const meta = [
-    task.review_model ? "审阅模型：" + task.review_model : "",
-    "轮次：" + String(task.review_rounds ?? 0) + "/" + String(task.max_review_rounds ?? 2),
-    task.review_attempts ? "尝试：" + String(task.review_attempts) : "",
-    task.review_rework_count ? "返工：" + String(task.review_rework_count) : "",
+    task.review_model ? t("board.review.model", { model: task.review_model }) : "",
+    t("review.verdictView.meta", { rounds: formatNumber(task.review_rounds ?? 0), maxRounds: String(task.max_review_rounds ?? 2) }),
+    task.review_attempts ? t("review.verdictView.meta2", { reviewAttempts: formatNumber(task.review_attempts) }) : "",
+    task.review_rework_count ? t("review.verdictView.meta3", { reviewReworkCount: formatNumber(task.review_rework_count) }) : "",
   ].filter(Boolean).join(" · ");
   return {
     title: separate !== null
-      ? "审阅判词（本轮）"
-      : "最近审阅判词（旧版后端覆盖了作者输出）",
+      ? t("review.verdictView.currentVerdict")
+      : t("review.verdictView.legacyVerdict"),
     text,
     badge,
     meta,
@@ -189,15 +209,15 @@ export function reviewRows(task: ReviewEvidenceTask): ReviewRow[] {
   if (history.length > 0) {
     return history.map((entry, index) => {
       const round = entry.round ?? index + 1;
-      const status = entry.status ? "状态：" + verdictLabel(entry.status) : "";
-      const verdict = entry.verdict ? "判词：" + verdictLabel(entry.verdict) : "";
-      const model = entry.model ? "模型：" + entry.model : "";
+      const status = entry.status ? t("review.reviewRows.status", { verdict: verdictLabel(entry.status) }) : "";
+      const verdict = entry.verdict ? t("review.reviewRows.verdict", { verdict: verdictLabel(entry.verdict) }) : "";
+      const model = entry.model ? t("review.reviewRows.model", { model: entry.model }) : "";
       // The reader/taskEvidence normalize every row to a channel value (old rows
       // become legacy_unknown); a raw caller that supplies no provenance keeps
       // the historical detail shape instead of guessing an actor.
       const source = entry.source === undefined ? "" : reviewHistorySourceLabel(entry.source);
       return {
-        title: "第 " + String(round) + " 轮 · " + verdictLabel(entry.verdict ?? entry.status),
+        title: t("review.reviewRows.title", { round: formatNumber(round), verdict: verdictLabel(entry.verdict ?? entry.status) }),
         detail: [status, verdict, model, source].filter(Boolean).join(" · "),
         ...(entry.text ? { text: entry.text } : {}),
       };
@@ -205,8 +225,8 @@ export function reviewRows(task: ReviewEvidenceTask): ReviewRow[] {
   }
   if (task.review_status === undefined) return [];
   return [{
-    title: "审阅门禁 · " + verdictLabel(task.review_status),
-    detail: "轮次：" + String(task.review_rounds ?? 0) + "/" + String(task.max_review_rounds ?? 2),
+    title: t("review.reviewRows.title2", { verdict: verdictLabel(task.review_status) }),
+    detail: t("review.verdictView.meta", { rounds: formatNumber(task.review_rounds ?? 0), maxRounds: String(task.max_review_rounds ?? 2) }),
   }];
 }
 
@@ -218,26 +238,26 @@ export interface VerifyView {
 /** Verification evidence is listed next to (not inside) the author output. */
 export function verifyEvidence(task: ReviewEvidenceTask): VerifyView | null {
   const lines = [
-    task.verify_cmd ? "命令：" + task.verify_cmd : "",
-    task.verify_failures ? "连续失败：" + String(task.verify_failures) : "",
-    task.verify_attempts ? "验证尝试：" + String(task.verify_attempts) : "",
-    task.verify_total_failures ? "累计失败：" + String(task.verify_total_failures) : "",
+    task.verify_cmd ? t("review.verifyEvidence.lines", { verifyCmd: task.verify_cmd }) : "",
+    task.verify_failures ? t("review.verifyEvidence.lines2", { verifyFailures: formatNumber(task.verify_failures) }) : "",
+    task.verify_attempts ? t("review.verifyEvidence.lines3", { verifyAttempts: formatNumber(task.verify_attempts) }) : "",
+    task.verify_total_failures ? t("review.verifyEvidence.lines4", { verifyTotalFailures: formatNumber(task.verify_total_failures) }) : "",
   ].filter(Boolean);
   const summary = typeof task.verify_summary === "string" && task.verify_summary.trim().length > 0
     ? task.verify_summary
     : null;
   if (lines.length === 0 && summary === null) return null;
-  return { title: "验证证据", lines: summary === null ? lines : [...lines, summary] };
+  return { title: t("review.verifyEvidence.verifyEvidence"), lines: summary === null ? lines : [...lines, summary] };
 }
 
 export function acceptanceLabel(task: ReviewEvidenceTask): string | null {
-  return task.accepted === true ? "已验收" : null;
+  return task.accepted === true ? t("review.acceptanceLabel.accepted") : null;
 }
 
 /** Do not infer a pass from task completion, acceptance, or a missing failure counter. */
 export function verifyStatus(task: ReviewEvidenceTask): string {
-  if (task.verify_failures) return `连续失败 ${task.verify_failures} 次`;
+  if (task.verify_failures) return t("review.verifyStatus.copy", { verifyFailures: task.verify_failures });
   const firstLine = task.verify_summary?.trim().split(/\r?\n/u, 1)[0];
   if (firstLine) return firstLine;
-  return task.verify_attempts ? `已尝试 ${task.verify_attempts} 次` : "暂无验证结果";
+  return task.verify_attempts ? t("review.verifyStatus.copy2", { verifyAttempts: task.verify_attempts }) : t("review.verifyStatus.copy3");
 }
