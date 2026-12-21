@@ -165,7 +165,7 @@ describe("Phase 2A backend localization contract", () => {
     const message_i18n = { key: "backend.worktree.confirmationRequired" };
     const details = { confirmation: "invalid", message_i18n };
     const server = await startRuntimeControlServer({
-      version: "1.1.0", workspaceRoot: root, home,
+      version: "1.1.1", workspaceRoot: root, home,
       handler: async () => {
         throw new TeamError(code, message, details);
       },
@@ -189,7 +189,7 @@ describe("Phase 2A backend localization contract", () => {
   it("describes doctor summaries, offline runtime reasons, and sidecar errors additively", async () => {
     const home = workspace();
     const root = workspace();
-    const options = { home, workspaceRoot: root, env: {}, inMcpProcess: true, runningVersion: "1.1.0" };
+    const options = { home, workspaceRoot: root, env: {}, inMcpProcess: true, runningVersion: "1.1.1" };
     const legacy = await runTeamDoctor(options);
     expect(legacy.checks.every((check) => !Object.keys(check).some((key) => key.includes("_i18n")))).toBe(true);
     const report = await runTeamDoctor({ ...options, includeI18n: true });

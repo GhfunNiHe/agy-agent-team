@@ -159,12 +159,19 @@
               </div>
             </div>
             <div class="appearance-row">
+              <label class="settings-label" for="artifact-path-copy-mode" data-i18n="settings.artifactPathCopy.label">产物路径复制格式</label>
+              <select class="settings-input" id="artifact-path-copy-mode">
+                <option value="relative" data-i18n="settings.artifactPathCopy.relative">项目相对路径（默认）</option>
+                <option value="absolute" data-i18n="settings.artifactPathCopy.absolute">完整绝对路径</option>
+              </select>
+            </div>
+            <div class="appearance-row">
               <label class="board-maintenance-check" for="show-manual-worktree-merge">
                 <input type="checkbox" id="show-manual-worktree-merge" aria-describedby="show-manual-worktree-merge-description">
                 <span data-i18n="settings.worktree.showManual">显示手动 Worktree 合入控件</span>
               </label>
             </div>
-            <p class="appearance-meta" id="show-manual-worktree-merge-description" data-i18n="settings.worktree.manualHelp">默认隐藏，合入需要明确确认；开启后仅在详情页显示「冲突预检」与「合入主工作区」操作栏，开关本身不执行 Git 操作。</p>
+            <p class="appearance-meta" id="show-manual-worktree-merge-description" data-i18n="settings.worktree.manualHelp">开启后在详情页显示「冲突预检」和「合入主工作区」操作栏。</p>
           </div>
           <div id="settings-avatars"></div>
         </section>

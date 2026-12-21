@@ -579,9 +579,7 @@ export function createSettingsView(ctx: ViewContext, actions: {
           : settingsDescriptorText(item.summary_i18n, readString(item.summary));
       });
       card.append(head, summary);
-      const details = readRecord(item.details);
-      const detailCopy = () => settingsDescriptorText(item.details_i18n,
-        readString(item.details) || settingsDescriptorText(details?.wake_ack_meaning_i18n, readString(details?.wake_ack_meaning)));
+      const detailCopy = () => settingsDescriptorText(item.details_i18n, readString(item.details));
       if (detailCopy()) {
         const detail = el("p", "doctor-item-summary");
         bindSettingsCopy(detail, "textContent", detailCopy);

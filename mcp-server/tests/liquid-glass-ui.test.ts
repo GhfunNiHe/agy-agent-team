@@ -604,6 +604,88 @@ describe("Liquid Glass webview", () => {
   });
 });
 
+describe("Liquid Glass surface CSS", () => {
+  const css = transformSync(GLASS_CSS, { loader: "css", target: "es2022", supported: { nesting: false } }).code;
+  const glassRoot = ":root:not([data-surface=solid-minimal])";
+  const filters = ["-webkit-backdrop-filter", "backdrop-filter"];
+  const chips = [".meta-chip", ".task-chip"];
+  const inlines = [".ms-confirm", ".as-confirm-inline", ".runtime-policy-preview", ".worktree-bar", ".worktree-actions", ".tr-code", ".md-table-wrap"];
+  const surfaces = [".toast", ".status-card", ".board-focus", ".stats-popover", ".attention-banner", ...chips, ...inlines];
+  const rules = (source: string) => [...source.matchAll(/^ *([^\n{}]+) \{\n([^{}]*)^ *\}/gm)]
+    .map(([, selector, body]) => ({ selector: selector!.trim(), body: body! }));
+  const media = (query: string) => {
+    const start = css.indexOf(`@media ${query} {\n`);
+    expect(start, query).toBeGreaterThanOrEqual(0);
+    return css.slice(css.indexOf("\n", start) + 1, css.indexOf("\n}", start));
+  };
+  const glass = rules(css).filter(rule => rule.selector.startsWith(`${glassRoot} `));
+
+  it.each([
+    [".toast", "pill", 185],
+    [".status-card", "panel", 175],
+  ])("uses regular glass, a specular edge, and matching prefixed frost for %s", (selector, radius, saturation) => {
+    const material = glass.find(rule => rule.selector.includes(selector) && rule.body.includes("background: var(--lg-regular);"))?.body ?? "";
+    expect(material).toContain("box-shadow: var(--lg-shadow), inset 0 1px 0 var(--lg-specular);");
+    const shape = glass.find(rule => rule.selector === `${glassRoot} ${selector}`)?.body ?? "";
+    for (const filter of filters) expect(shape).toContain(`${filter}: blur(18px) saturate(${saturation}%);`);
+    expect(glass.some(rule => rule.selector.includes(selector) && rule.body.includes(`border-radius: var(--lg-r-${radius});`))).toBe(true);
+    expect(shape).toContain("border: 1px solid var(--lg-border);");
+    if (selector === ".toast") expect(shape).toContain("padding: 8px 16px;");
+  });
+
+  it("uses semantic color tints without changing the high-legibility error text", () => {
+    for (const [tone, color] of [["ok", "green"], ["error", "red"]]) {
+      const variant = glass.find(rule => rule.selector === `${glassRoot} .toast[data-tone=${tone}]`)?.body ?? "";
+      expect(variant).toContain(`--lg-tone: var(--${color});`);
+      if (tone === "error") expect(variant).toContain("color: var(--ink);");
+    }
+    const tint = glass.find(rule => rule.selector === `${glassRoot} .toast:is([data-tone=ok], [data-tone=error])`)?.body ?? "";
+    expect(tint).toMatch(/background: color-mix\(in srgb, var\(--lg-tone\) \d+%, var\(--lg-regular\)\);/);
+    expect(tint).toMatch(/border-color: color-mix\(in srgb, var\(--lg-tone\) \d+%, var\(--lg-border\)\);/);
+    expect(tint.replace(/\s+/g, " ")).toContain("box-shadow: var(--lg-shadow), inset 0 1px 0 var(--lg-specular),");
+  });
+
+  it("uses pill tokens for chips and board focus, with card tokens for inline surfaces", () => {
+    for (const [names, radius] of [[chips.concat(".board-focus"), "pill"], [inlines, "card"]] as const) {
+      const body = glass.find(rule => names.every(name => rule.selector.includes(name)))?.body ?? "";
+      expect(body).toContain(`border-radius: var(--lg-r-${radius});`);
+      expect(body).toContain("background: var(--lg-card-bg);");
+      expect(body).toContain("var(--lg-card-border);");
+      if (radius === "pill") expect(body).toContain("box-shadow: var(--lg-btn-shadow);");
+    }
+    const interactive = glass.filter(rule => [".meta-chip.artifact-path", "button.meta-chip", ".task-chip"].every(name => rule.selector.includes(name)));
+    expect(interactive.some(rule => rule.body.includes("transition: background-color var(--lg-tr), border-color var(--lg-tr);"))).toBe(true);
+    const highlight = interactive.find(rule => rule.selector.includes(":is(:hover, :focus-visible)"))?.body ?? "";
+    expect(highlight).toContain("background: var(--lg-card-bg-hover);");
+    expect(highlight).toContain("border-color: var(--lg-gold-ring);");
+  });
+
+  it("disables glass for OS and data preferences without restyling solid-minimal", () => {
+    const os = rules(media(`${TRANSPARENCY}, ${HIGH_CONTRAST}, ${FORCED_COLORS}`));
+    const data = rules(css).filter(rule => rule.selector.includes("[data-lg-transparency=reduced], [data-lg-contrast=high]"));
+    for (const fallback of [os, data]) {
+      const rule = fallback.find(rule => surfaces.every(surface => rule.selector.includes(surface)));
+      expect(rule?.selector).toContain(":not([data-surface=solid-minimal])");
+      for (const filter of filters) expect(rule?.body).toContain(`${filter}: none !important;`);
+      expect(rule?.body).toMatch(/background: var\(--lg-solid-fill,\s*var\(--bg-panel\)\) !important;/);
+      expect(rule?.body).toMatch(/border-color: var\(--lg-solid-line,\s*var\(--line\)\) !important;/);
+      expect(rule?.body).toContain("box-shadow: none !important;");
+    }
+    expect(media(`${HIGH_CONTRAST}, ${FORCED_COLORS}`)).toContain("--lg-solid-line: var(--ink);");
+    expect(rules(css).find(rule => rule.selector === ":root[data-lg-contrast=high]")?.body).toContain("--lg-solid-line: var(--ink);");
+    expect(css).toContain("--lg-solid-fill: Canvas;");
+    expect(css).toContain("--lg-solid-line: CanvasText;");
+  });
+
+  it("removes interactive chip transitions and the toast entrance under reduced motion", () => {
+    for (const fallback of [rules(media(REDUCED_MOTION)), rules(css).filter(rule => rule.selector.startsWith(":root[data-lg-motion=reduced] "))]) {
+      const transitions = fallback.find(rule => chips.every(chip => rule.selector.includes(chip)));
+      expect(transitions?.body).toContain("transition: none !important;");
+      expect(fallback.find(rule => rule.selector.endsWith(".toast"))?.body).toContain("animation: none !important;");
+    }
+  });
+});
+
 describe("task board host theme", () => {
   it("prefers opaque background luminance over stale host metadata, with host, system and lock fallbacks", () => {
     const fixture = browser();

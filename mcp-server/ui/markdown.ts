@@ -1,24 +1,11 @@
+import { marked, type Token, type Tokens } from "marked";
 import { setReaderCopy } from "./reading-mode.js";
 import { copyText } from "./view-utils.js";
 import { t } from "./i18n/index.js";
-/*
- * Shared safe Markdown renderer (v0.7.0 M2).
- *
- * Every byte of `source` is untrusted: model output, tool results, review
- * verdicts and task descriptions all end up here. Source text is scanned into
- * a small block tree and turned into DOM nodes with createElement /
- * createTextNode and textContent only. No HTML string is ever parsed, and no
- * link, image, script or event attribute can be produced from the payload.
- *
- *   renderMarkdown(source, { maxChars?, compact? }) -> DocumentFragment
- *   createMarkdownElement(source, options?) -> <div class="markdown">
- *
-* Nested block quotes stop at MAX_QUOTE_DEPTH (16). Deeper content degrades to
-* one plain paragraph that keeps the remaining `>` markers literally.
- * Nested lists have their own MAX_LIST_DEPTH (16) counter; deeper list items
- * degrade to one literal paragraph so pathological inputs cannot overflow the
- * parser stack. Quote and list counters advance independently.
- */
+
+/* Shared safe Markdown renderer. Marked only tokenizes untrusted source;
+ * this renderer chooses every tag and attribute. Unsupported syntax stays
+ * literal, including raw HTML, links and images. */
 
 export interface MarkdownOptions {
   /** Hide everything after this many UTF-16 code units and add a note. */
@@ -33,340 +20,10 @@ export const MAX_QUOTE_DEPTH = 16;
 /** Nested lists beyond this depth degrade to one literal paragraph. */
 export const MAX_LIST_DEPTH = 16;
 
-type HeadingLevel = 1 | 2 | 3 | 4 | 5 | 6;
-
-type Span = { kind: "text"; text: string } | { kind: "code"; text: string } | { kind: "emphasis"; style: "strong" | "em"; text: string };
-
-type Block =
-  | { type: "text"; text: string }
-  | { type: "literal"; text: string }
-  | { type: "heading"; level: HeadingLevel; text: string }
-  | { type: "code"; lang: string; text: string }
-  | { type: "list"; ordered: boolean; items: Block[][] }
-  | { type: "quote"; children: Block[] }
-  | { type: "rule" };
-
-// ── Inline spans. No HTML is ever produced; the tree below turns spans into
-// DOM nodes whose text goes through textContent.
-
-function parseInline(source: string): Span[] {
-  const spans: Span[] = [];
-  let plain = "";
-  let at = 0;
-  const flush = (): void => {
-    if (plain !== "") spans.push({ kind: "text", text: plain });
-    plain = "";
-  };
-  while (at < source.length) {
-    const rest = source.slice(at);
-    if (rest.startsWith("`")) {
-      const close = rest.indexOf("`", 1);
-      if (close > 1) {
-        flush();
-        spans.push({ kind: "code", text: rest.slice(1, close) });
-        at += close + 1;
-        continue;
-      }
-    }
-    const strong = matchEmphasis(rest, "**");
-    if (strong !== null) {
-      flush();
-      spans.push({ kind: "emphasis", style: "strong", text: strong.text });
-      at += strong.length;
-      continue;
-    }
-    const em = matchEmphasis(rest, "*");
-    if (em !== null) {
-      flush();
-      spans.push({ kind: "emphasis", style: "em", text: em.text });
-      at += em.length;
-      continue;
-    }
-    const underscore = matchUnderscoreEmphasis(rest, at > 0 ? source[at - 1] : undefined);
-    if (underscore !== null) {
-      flush();
-      spans.push({ kind: "emphasis", style: underscore.style, text: underscore.text });
-      at += underscore.length;
-      continue;
-    }
-    plain += source[at] ?? "";
-    at += 1;
-  }
-  flush();
-  return spans;
-}
-
-function matchEmphasis(source: string, marker: string): { text: string; length: number } | null {
-  if (!source.startsWith(marker)) return null;
-  if (marker === "*" && source.startsWith("**")) return null;
-  const close = source.indexOf(marker, marker.length);
-  if (close <= marker.length) return null;
-  const inner = source.slice(marker.length, close);
-  if (inner.trim() === "" || inner.includes("\n")) return null;
-  return { text: inner, length: close + marker.length };
-}
-
-function isWordChar(char: string | undefined): boolean {
-  return char !== undefined && /[0-9A-Za-z_]/.test(char);
-}
-
-/** Underscore emphasis follows word boundaries so snake_case names stay literal. */
-function matchUnderscoreEmphasis(
-  source: string,
-  before: string | undefined,
-): { text: string; length: number; style: "strong" | "em" } | null {
-  if (isWordChar(before)) return null;
-  const strong = /^__([^\n]+?)__(?!\w)/.exec(source);
-  if (strong) {
-    const inner = strong[1] ?? "";
-    if (inner !== "" && inner.trim() === inner) return { text: inner, length: strong[0].length, style: "strong" };
-  }
-  const em = /^_(?!_)([^\n]+?)_(?!\w)/.exec(source);
-  if (em) {
-    const inner = em[1] ?? "";
-    if (inner !== "" && inner.trim() === inner) return { text: inner, length: em[0].length, style: "em" };
-  }
-  return null;
-}
-
-function isBlank(line: string): boolean {
-  return line.trim() === "";
-}
-
-function dedentCode(lines: string[]): string {
-  let common = Number.POSITIVE_INFINITY;
-  for (const line of lines) {
-    if (isBlank(line)) continue;
-    const indent = line.length - line.trimStart().length;
-    if (indent < common) common = indent;
-  }
-  if (!Number.isFinite(common)) common = 0;
-  return lines.map((line) => (isBlank(line) ? "" : line.slice(common))).join("\n");
-}
-
-function isQuote(line: string): boolean {
-  return /^>\s?/.test(line.trim());
-}
-
-function unquote(line: string): string {
-  return line.trim().replace(/^>\s?/, "");
-}
-
-function isRule(line: string): boolean {
-  return /^(-{3,}|\*{3,}|_{3,})$/.test(line.trim());
-}
-
-function headingAt(line: string): { level: HeadingLevel; text: string } | null {
-  const match = /^(#{1,6})[ \t]+(.*)$/.exec(line.trim());
-  if (!match) return null;
-  const text = (match[2] ?? "").replace(/[ \t]+#+[ \t]*$/, "").trim();
-  if (text === "") return null;
-  const level = (match[1] ?? "#").length as HeadingLevel;
-  return { level, text };
-}
-
-interface ListEntry {
-  ordered: boolean;
-  text: string;
-  /** Leading whitespace before the marker, in characters. */
-  indent: number;
-  /** Column where the item's text starts, used to remove continuation indent. */
-  contentIndent: number;
-}
-
-function listItem(line: string): ListEntry | null {
-  const unordered = /^([ \t]*)([-*+])([ \t]+)(.*)$/.exec(line);
-  if (unordered) {
-    const lead = unordered[1] ?? "";
-    const marker = unordered[2] ?? "";
-    const gap = unordered[3] ?? "";
-    return {
-      ordered: false,
-      text: unordered[4] ?? "",
-      indent: lead.length,
-      contentIndent: lead.length + marker.length + gap.length,
-    };
-  }
-  const ordered = /^([ \t]*)(\d{1,6})([.)])([ \t]+)(.*)$/.exec(line);
-  if (ordered) {
-    const lead = ordered[1] ?? "";
-    const digits = ordered[2] ?? "";
-    const punct = ordered[3] ?? "";
-    const gap = ordered[4] ?? "";
-    return {
-      ordered: true,
-      text: ordered[5] ?? "",
-      indent: lead.length,
-      contentIndent: lead.length + digits.length + punct.length + gap.length,
-    };
-  }
-  return null;
-}
-
-interface FenceOpen {
-  marker: string;
-  size: number;
-  lang: string;
-}
-
-function fenceOpen(line: string): FenceOpen | null {
-  const match = /^[ \t]*(`{3,}|~{3,})[ \t]*(.*)$/.exec(line);
-  if (!match) return null;
-  const fence = match[1] ?? "";
-  const info = match[2] ?? "";
-  // CommonMark forbids backticks in the info string of a backtick fence; this
-  // also keeps inline examples such as "``` code ```" out of fence mode.
-  if (fence[0] === "`" && info.includes("`")) return null;
-  const token = info.trim().split(/[ \t]+/, 1)[0] ?? "";
-  const lang = /^[\w+#.-]+$/.test(token) ? token.slice(0, 24).toLowerCase() : "";
-  return { marker: fence[0] ?? "`", size: fence.length, lang };
-}
-
-function isFenceClose(line: string, fence: FenceOpen): boolean {
-  const trimmed = line.trim();
-  if (trimmed.length < fence.size) return false;
-  for (let at = 0; at < trimmed.length; at += 1) {
-    if (trimmed[at] !== fence.marker) return false;
-  }
-  return true;
-}
-
-function removeItemIndent(line: string, amount: number): string {
-  let cut = 0;
-  while (cut < line.length && cut < amount && (line[cut] === " " || line[cut] === "\t")) cut += 1;
-  return line.slice(cut);
-}
-
-/** Parses Markdown into a block tree; malformed input degrades to text, never throws. */
-function parseBlocks(source: string, depth = 0, listDepth = 0): Block[] {
-  const lines = source.replace(/\r\n?/g, "\n").split("\n");
-  let at = 0;
-  const blocks: Block[] = [];
-  const guard = lines.length * 4 + 64;
-  let steps = 0;
-  while (at < lines.length) {
-    steps += 1;
-    if (steps > guard) {
-      blocks.push({ type: "text", text: lines.slice(at).join("\n") });
-      break;
-    }
-    const line = lines[at] ?? "";
-    if (isBlank(line)) {
-      at += 1;
-      continue;
-    }
-    const fence = fenceOpen(line);
-    if (fence) {
-      const code: string[] = [];
-      at += 1;
-      while (at < lines.length) {
-        const next = lines[at] ?? "";
-        if (isFenceClose(next, fence)) {
-          at += 1;
-          break;
-        }
-        code.push(next);
-        at += 1;
-      }
-      blocks.push({ type: "code", lang: fence.lang, text: dedentCode(code) });
-      continue;
-    }
-    if (isRule(line)) {
-      blocks.push({ type: "rule" });
-      at += 1;
-      continue;
-    }
-    const heading = headingAt(line);
-    if (heading) {
-      blocks.push({ type: "heading", level: heading.level, text: heading.text });
-      at += 1;
-      continue;
-    }
-    if (isQuote(line)) {
-      if (depth >= MAX_QUOTE_DEPTH) {
-        blocks.push({ type: "literal", text: lines.slice(at).join("\n") });
-        break;
-      }
-      const quoted: string[] = [];
-      while (at < lines.length && isQuote(lines[at] ?? "")) {
-        quoted.push(unquote(lines[at] ?? ""));
-        at += 1;
-      }
-      blocks.push({ type: "quote", children: parseBlocks(quoted.join("\n"), depth + 1, listDepth) });
-      continue;
-    }
-    const item = listItem(line);
-    if (item) {
-      if (listDepth >= MAX_LIST_DEPTH) {
-        blocks.push({ type: "literal", text: lines.slice(at).join("\n") });
-        break;
-      }
-      const baseIndent = item.indent;
-      const ordered = item.ordered;
-      const items: Array<{ lines: string[]; contentIndent: number }> = [];
-      let pendingBlanks: string[] = [];
-      while (at < lines.length) {
-        const current = lines[at] ?? "";
-        if (isBlank(current)) {
-          pendingBlanks.push("");
-          at += 1;
-          continue;
-        }
-        const entry = listItem(current);
-        if (entry !== null && entry.indent === baseIndent) {
-          if (entry.ordered !== ordered) break;
-          items.push({ lines: [entry.text], contentIndent: entry.contentIndent });
-          pendingBlanks = [];
-          at += 1;
-          continue;
-        }
-        const lead = current.length - current.trimStart().length;
-        const indented = entry !== null ? entry.indent > baseIndent : lead > baseIndent;
-        if (!indented || items.length === 0) break;
-        const last = items[items.length - 1];
-        if (last !== undefined) {
-          if (pendingBlanks.length > 0) {
-            last.lines.push(...pendingBlanks);
-            pendingBlanks = [];
-          }
-          last.lines.push(current);
-        }
-        at += 1;
-      }
-      blocks.push({
-        type: "list",
-        ordered,
-        items: items.map((raw) => {
-          const text = raw.lines
-            .map((line, index) => (index === 0 ? line : removeItemIndent(line, raw.contentIndent)))
-            .join("\n");
-          return parseBlocks(text, depth, listDepth + 1);
-        }),
-      });
-      continue;
-    }
-    const paragraph: string[] = [];
-    while (at < lines.length) {
-      const next = lines[at] ?? "";
-      if (isBlank(next) || fenceOpen(next) || isRule(next) || headingAt(next) || isQuote(next) || listItem(next)) break;
-      paragraph.push(next.trim());
-      at += 1;
-    }
-    if (paragraph.length > 0) blocks.push({ type: "text", text: paragraph.join("\n") });
-  }
-  return blocks;
-}
-
-// ── DOM rendering: text nodes, code cards, lists and quotes, nothing else.
-
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string): HTMLElementTagNameMap[K] {
   const node = document.createElement(tag);
   if (className !== undefined && className !== "") node.className = className;
   return node;
-}
-
-function setText(node: HTMLElement, text: string): void {
-  if (node.textContent !== text) node.textContent = text;
 }
 
 function icon(pathData: string): SVGSVGElement {
@@ -421,56 +78,207 @@ function codeCard(lang: string, text: string, compact: boolean): HTMLElement {
   return card;
 }
 
-function inlineNode(span: Span): HTMLElement | Text {
-  if (span.kind === "text") return document.createTextNode(span.text);
-  if (span.kind === "code") {
-    const code = el("code", "tr-inline-code md-inline-code");
-    code.textContent = span.text;
-    return code;
+/** Keep the existing common-indent rule for fenced examples. */
+function dedentCode(text: string): string {
+  const lines = text.split("\n");
+  let common = Number.POSITIVE_INFINITY;
+  for (const line of lines) {
+    const content = line.trimStart();
+    if (content !== "") common = Math.min(common, line.length - content.length);
   }
-  const wrap = el(span.style === "strong" ? "strong" : "em");
-  wrap.textContent = span.text;
-  return wrap;
+  return lines.map((line) => (line.trim() === "" ? "" : line.slice(common))).join("\n");
 }
 
-function fillInline(host: HTMLElement, text: string): void {
-  for (const span of parseInline(text)) host.append(inlineNode(span));
+function fillInline(host: HTMLElement, tokens: readonly Token[], trimContinuation = false): void {
+  for (const token of tokens) {
+    switch (token.type) {
+      case "text": {
+        const { raw, tokens: children } = token as Tokens.Text;
+        if (children?.length) fillInline(host, children, trimContinuation);
+        else {
+          // Marked's text can encode bare ampersands and decode numeric entities.
+          host.append(document.createTextNode(trimContinuation ? raw.replace(/\n[ \t]+/g, "\n") : raw));
+        }
+        break;
+      }
+      case "strong":
+      case "em":
+      case "del": {
+        const tag = token.type as "strong" | "em" | "del";
+        const wrap = el(tag, tag === "del" ? "md-del tr-del" : undefined);
+        fillInline(wrap, (token as Tokens.Strong | Tokens.Em | Tokens.Del).tokens, trimContinuation);
+        host.append(wrap);
+        break;
+      }
+      case "codespan": {
+        const code = el("code", "tr-inline-code md-inline-code");
+        code.textContent = (token as Tokens.Codespan).text;
+        host.append(code);
+        break;
+      }
+      case "br":
+        host.append(el("br"));
+        break;
+      case "escape":
+        host.append(document.createTextNode((token as Tokens.Escape).text));
+        break;
+      default:
+        host.append(document.createTextNode(token.raw));
+    }
+  }
 }
 
 const HEADING_TAGS = ["h1", "h2", "h3", "h4", "h5", "h6"] as const;
 
-function headingNode(text: string, level: HeadingLevel, compact: boolean): HTMLElement {
-  const heading = el(HEADING_TAGS[level - 1] ?? "h6", blockClass("md-heading md-h" + level, compact));
-  fillInline(heading, text);
-  return heading;
+function paragraph(compact: boolean): HTMLParagraphElement {
+  return el("p", blockClass("tr-paragraph md-paragraph", compact));
 }
 
-function blockNode(block: Block, compact: boolean): HTMLElement {
-  if (block.type === "literal") {
-    const paragraph = el("p", blockClass("tr-paragraph md-paragraph", compact));
-    paragraph.textContent = block.text;
-    return paragraph;
+function literalParagraph(text: string, compact: boolean): HTMLParagraphElement {
+  const node = paragraph(compact);
+  node.textContent = text;
+  return node;
+}
+
+function tableNode(token: Tokens.Table, compact: boolean): HTMLElement {
+  const wrap = el("div", blockClass("md-table-wrap tr-table-wrap", compact));
+  const table = el("table", "md-table tr-table");
+  function row(cells: Tokens.TableCell[], tag: "th" | "td"): HTMLTableRowElement {
+    const tr = el("tr");
+    cells.forEach((cell, index) => {
+      const node = el(tag);
+      const align = token.align[index];
+      if (align === "left" || align === "center" || align === "right") node.dataset.align = align;
+      fillInline(node, cell.tokens);
+      tr.append(node);
+    });
+    return tr;
   }
-  if (block.type === "heading") return headingNode(block.text, block.level, compact);
-  if (block.type === "rule") return el("hr", blockClass("tr-rule md-rule", compact));
-  if (block.type === "code") return codeCard(block.lang, block.text, compact);
-  if (block.type === "quote") {
-    const quote = el("blockquote", blockClass("tr-quote md-quote", compact));
-    for (const child of block.children) quote.append(blockNode(child, compact));
-    return quote;
-  }
-  if (block.type === "list") {
-    const list = el(block.ordered ? "ol" : "ul", blockClass("tr-list-block md-list", compact));
-    for (const item of block.items) {
-      const entry = el("li");
-      for (const child of item) entry.append(blockNode(child, compact));
-      list.append(entry);
+  const head = el("thead");
+  head.append(row(token.header, "th"));
+  const body = el("tbody");
+  for (const cells of token.rows) body.append(row(cells, "td"));
+  table.append(head, body);
+  wrap.append(table);
+  return wrap;
+}
+
+function listNode(token: Tokens.List, compact: boolean, quoteDepth: number, listDepth: number): HTMLElement {
+  if (listDepth >= MAX_LIST_DEPTH) return literalParagraph(token.raw.trimEnd(), compact);
+  const list = el(token.ordered ? "ol" : "ul", blockClass("tr-list-block md-list", compact));
+  if (token.ordered && typeof token.start === "number" && token.start !== 1) list.setAttribute("start", String(token.start));
+  for (const item of token.items) {
+    const task = item.task === true;
+    const entry = el("li", task ? "md-task-item" : undefined);
+    if (task) {
+      const box = el("span", "md-task-box");
+      box.dataset.checked = String(item.checked === true);
+      box.setAttribute("aria-hidden", "true");
+      entry.append(box);
     }
-    return list;
+    appendBlocks(entry, item.tokens, compact, quoteDepth, listDepth + 1, task);
+    list.append(entry);
   }
-  const paragraph = el("p", blockClass("tr-paragraph md-paragraph", compact));
-  fillInline(paragraph, block.text);
-  return paragraph;
+  return list;
+}
+
+function appendBlocks(
+  host: HTMLElement | DocumentFragment,
+  tokens: readonly Token[],
+  compact: boolean,
+  quoteDepth = 0,
+  listDepth = 0,
+  taskItem = false,
+): void {
+  for (const token of tokens) {
+    switch (token.type) {
+      case "heading": {
+        const { depth, tokens: children } = token as Tokens.Heading;
+        const heading = el(HEADING_TAGS[depth - 1] ?? "h6", blockClass("md-heading md-h" + depth, compact));
+        fillInline(heading, children);
+        host.append(heading);
+        break;
+      }
+      case "paragraph":
+      case "text": {
+        // Marked uses block-level text for tight list items. Keep the same
+        // paragraph structure as loose items and consume its task marker once.
+        const children = (token as Tokens.Paragraph | Tokens.Text).tokens;
+        const node = paragraph(compact);
+        if (!children?.length) node.textContent = token.raw;
+        else fillInline(node, taskItem && children[0]?.type === "checkbox" ? children.slice(1) : children, listDepth > 0);
+        host.append(node);
+        break;
+      }
+      case "hr":
+        host.append(el("hr", blockClass("tr-rule md-rule", compact)));
+        break;
+      case "code": {
+        const { lang, text, codeBlockStyle } = token as Tokens.Code;
+        const label = lang?.trim().split(/[ \t]+/, 1)[0] ?? "";
+        const safeLang = /^[\w+#.-]+$/.test(label) ? label.slice(0, 24).toLowerCase() : "";
+        host.append(codeCard(safeLang, codeBlockStyle === "indented" ? text : dedentCode(text), compact));
+        break;
+      }
+      case "blockquote": {
+        if (quoteDepth >= MAX_QUOTE_DEPTH) host.append(literalParagraph(token.raw.trimEnd(), compact));
+        else {
+          const quote = el("blockquote", blockClass("tr-quote md-quote", compact));
+          appendBlocks(quote, (token as Tokens.Blockquote).tokens, compact, quoteDepth + 1, listDepth);
+          host.append(quote);
+        }
+        break;
+      }
+      case "list":
+        host.append(listNode(token as Tokens.List, compact, quoteDepth, listDepth));
+        break;
+      case "table":
+        host.append(tableNode(token as Tokens.Table, compact));
+        break;
+      case "space":
+        break;
+      case "checkbox":
+        if (!taskItem) host.append(literalParagraph(token.raw, compact));
+        break;
+      default:
+        host.append(literalParagraph(token.raw, compact));
+    }
+  }
+}
+
+/**
+ * Marked has no lexer depth option. If it exhausts its stack on a single
+ * line of containers, keep just the supported prefix and the literal tail;
+ * other lexer stack overflows degrade to the original text.
+ */
+function appendDepthFallback(fragment: DocumentFragment, body: string, compact: boolean): void {
+  const markers = /(?:>[ \t]?|[-+*][ \t]+|\d{1,9}[.)][ \t]+)/y;
+  let host: HTMLElement | DocumentFragment = fragment;
+  let end = 0;
+  let quoteDepth = 0;
+  let listDepth = 0;
+  if (!/[\r\n]/.test(body)) {
+    for (let match = markers.exec(body); match; match = markers.exec(body)) {
+      const marker = match[0];
+      if (marker.startsWith(">")) {
+        if (quoteDepth >= MAX_QUOTE_DEPTH) break;
+        quoteDepth += 1;
+        const quote = el("blockquote", blockClass("tr-quote md-quote", compact));
+        host.append(quote);
+        host = quote;
+      } else {
+        if (listDepth >= MAX_LIST_DEPTH) break;
+        listDepth += 1;
+        const list = el(/^\d/.test(marker) ? "ol" : "ul", blockClass("tr-list-block md-list", compact));
+        const entry = el("li");
+        list.append(entry);
+        host.append(list);
+        host = entry;
+      }
+      end = markers.lastIndex;
+    }
+  }
+  host.append(literalParagraph(body.slice(end), compact));
 }
 
 /** Slices without splitting a surrogate pair at the boundary. */
@@ -491,11 +299,7 @@ function truncationNote(shown: number, total: number, compact: boolean): HTMLEle
   return note;
 }
 
-/**
- * Safe Markdown: text nodes, code cards, headings, lists and quotes, nothing
- * else. Returns one DocumentFragment holding the top-level blocks; the caller
- * wraps it in a `.markdown` container (createMarkdownElement does that).
- */
+/** Returns the allowlisted Markdown blocks as a DocumentFragment. */
 export function renderMarkdown(source: string, options: MarkdownOptions = {}): DocumentFragment {
   const fragment = document.createDocumentFragment();
   const raw = typeof source === "string" ? source : String(source ?? "");
@@ -504,7 +308,14 @@ export function renderMarkdown(source: string, options: MarkdownOptions = {}): D
   const truncated = limit !== null && raw.length > limit;
   const body = truncated && limit !== null ? safeSlice(raw, limit) : raw;
   const compact = options.compact === true;
-  for (const block of parseBlocks(body, 0)) fragment.append(blockNode(block, compact));
+  let tokens: Token[] | undefined;
+  try {
+    tokens = marked.lexer(body, { gfm: true, breaks: false });
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    appendDepthFallback(fragment, body, compact);
+  }
+  if (tokens) appendBlocks(fragment, tokens, compact);
   if (truncated && limit !== null) fragment.append(truncationNote(body.length, raw.length, compact));
   return fragment;
 }

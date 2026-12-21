@@ -899,7 +899,7 @@ describe("optional manual Worktree toolbar (v0.6.2 #4)", () => {
     expect(html).toContain('<input type="checkbox" id="show-manual-worktree-merge" aria-describedby="show-manual-worktree-merge-description">');
     expect(html).toContain('id="show-manual-worktree-merge-description"');
     expect(html).toContain("显示手动 Worktree 合入控件");
-    expect(html).toContain("默认隐藏，合入需要明确确认；开启后仅在详情页显示「冲突预检」与「合入主工作区」操作栏，开关本身不执行 Git 操作。");
+    expect(html).toContain("开启后在详情页显示「冲突预检」和「合入主工作区」操作栏。");
     expect(html).not.toContain("自动验收并合入");
     // Toggling the opt-in preference only controls toolbar visibility and never invokes Git/server tools.
     const storage = memoryStorage();

@@ -267,7 +267,7 @@ describe("v0.6.3: real persisted state → wire JSON → browser reader", () => 
     expect(DRAWER_TS).toContain('t("drawer.buildPlanDetail.previewNote")');
     expect(ZH_CN["drawer.buildPlanDetail.previewNote"]).toBe("快照预览已省略部分内容，正在从服务端加载完整草案；加载完成前不能批准。");
     expect(DRAWER_TS).toContain('t("drawer.buildPlanDetail.note")');
-    expect(ZH_CN["drawer.buildPlanDetail.note"]).toBe("计划已决定，不再接受批准或驳回。批准计划仅创建待领取任务，不会自动开始执行。");
+    expect(ZH_CN["drawer.buildPlanDetail.note"]).toBe("计划已决定，不再接受批准或驳回。");
     expect(DRAWER_TS).toContain('t("drawer.buildPlanDetail.reloadDraft")');
     expect(ZH_CN["drawer.buildPlanDetail.reloadDraft"]).toBe("重新加载完整草案");
     expect(DRAWER_TS).toContain('callServerTool("team_ui_get_snapshot"');
@@ -293,8 +293,8 @@ describe("v0.6.3: real persisted state → wire JSON → browser reader", () => 
     expect(DRAWER_TS).toContain("expected_revision: revision");
     expect(REVIEW_TS).toContain('t("review.reviewEligibilityHint.copy")');
     expect(REVIEW_TS).toContain('t("review.reviewEligibilityHint.copy2")');
-    expect(ZH_CN["review.reviewEligibilityHint.copy"]).toBe("自动审阅进行中：服务端确认存在活跃的审阅实例。当前仅可读取审阅记录，不能提交人工判词。");
-    expect(ZH_CN["review.reviewEligibilityHint.copy2"]).toBe("审阅状态未知：服务端无法确认自动审阅已经结束。当前仅可读取审阅记录，不能提交人工判词；请等待或刷新。");
+    expect(ZH_CN["review.reviewEligibilityHint.copy"]).toBe("自动审阅进行中，暂不能提交人工判词。");
+    expect(ZH_CN["review.reviewEligibilityHint.copy2"]).toBe("审阅状态未知，暂不能提交人工判词；请等待或刷新。");
     expect(DRAWER_TS).toContain("reviewEligibilityHint(eligibility)");
     expect(SETTINGS_TS).toContain('t("settings.approval.floorConstraint")');
     expect(ZH_CN["settings.approval.floorConstraint"]).toContain("全局 strict 是审批下限");

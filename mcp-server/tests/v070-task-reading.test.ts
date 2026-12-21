@@ -1254,7 +1254,7 @@ describe("live task drawer", () => {
     expect(panel.one(".manual-review-approve").disabled).toBe(false);
     expect(panel.one(".manual-review-reject").disabled).toBe(false);
     expect(panel.one(".manual-review-output").getAttribute("aria-label")).toBe("人工复核说明（可选）");
-    expect(panel.text).toContain("服务端确认自动审阅已结束且该修订需要人工裁决");
+    expect(panel.text).toContain("请核对本修订的交付、验证记录和审阅历史，再提交人工判词。");
     expect(panel.one(".review-readonly-hint")).toBeUndefined();
   });
 

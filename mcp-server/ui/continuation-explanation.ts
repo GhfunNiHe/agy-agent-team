@@ -51,8 +51,7 @@ export function continuationExplanation(node: UiNode, runtimeConnected: boolean)
         ? t("runtimePolicy.continuation.continuationExplanation.check3", { outcome: fixedGrantCheck(atWindowEnd, increment, cap) })
         : t("runtimePolicy.continuation.continuationExplanation.check4");
     }
-    lines.push(t("runtimePolicy.continuation.continuationExplanation.push6", { check }));
+    lines.push(check);
   }
-  lines.push(t("runtimePolicy.continuation.continuationExplanation.push7", { source }));
   return lines;
 }

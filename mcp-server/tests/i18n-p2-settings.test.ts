@@ -21,7 +21,7 @@ interface SettingsModules {
   createSettingsView(ctx: unknown, actions: unknown): { disposeSettings(): void; refreshLocale(): void };
   onLocaleChange(listener: () => void): () => void;
   setLocale(locale: "en" | "zh-CN"): void;
-  t(key: string): string;
+  t(key: string, params?: Record<string, string | number>): string;
   settingsDescriptorText(value: unknown, fallback: string): string;
   readAvatarZip(blob: Blob): Promise<unknown>;
   AvatarZipError: new (...args: never[]) => ZipError;
@@ -304,8 +304,8 @@ it("updates an open Doctor report and fix error without refetching or replacing 
   };
   const elements = new Proxy({}, { get: (_target, key) => listNames.has(String(key)) ? [] : get(String(key)) });
   const check = { id: "sidecar", title: "旧标题", title_i18n: descriptor("backend.doctor.title.sidecar"), status: "warn", summary: "原摘要",
-    summary_i18n_parts: [descriptor("backend.doctor.wake.sidecarOffline"), descriptor("backend.doctor.summary.version", { version: "1.2.3" })],
-    details: { wake_ack_meaning: "旧说明", wake_ack_meaning_i18n: descriptor("backend.doctor.wake.ackCaveat") },
+    summary_i18n_parts: [descriptor("backend.doctor.wake.sidecarOffline"), descriptor("backend.doctor.wake.lastAck", { at: "2026-01-01T00:00:00Z" })],
+    details: { wake_ack_meaning: "旧说明", wake_ack_meaning_i18n: { key: "backend.doctor.wake.ackCaveat" } },
     fix_action: { id: "enable_sidecar", label: "旧按钮", label_i18n: descriptor("backend.doctor.label.sidecar") } };
   const errorKey = "backend.doctor.message.workspaceRequired";
   const resultKey = "backend.doctor.message.proxyEnabled";
@@ -335,7 +335,8 @@ it("updates an open Doctor report and fix error without refetching or replacing 
   expect(title.textContent).toBe(settings.t("backend.doctor.title.sidecar"));
   expect(fix.textContent).toBe(settings.t("backend.doctor.label.sidecar"));
   expect(list.textContent).toContain(settings.t("backend.doctor.wake.sidecarOffline"));
-  expect(list.textContent).toContain(settings.t("backend.doctor.wake.ackCaveat"));
+  expect(list.textContent).toContain(settings.t("backend.doctor.wake.lastAck", { at: "2026-01-01T00:00:00Z" }));
+  expect(list.textContent).not.toContain("旧说明");
   expect(list.textContent).toContain("原样标题");
   expect(callServerTool).toHaveBeenCalledTimes(1);
   fix.click();
