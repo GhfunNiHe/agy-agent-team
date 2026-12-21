@@ -20,6 +20,7 @@ class Control {
   id = "";
   children: Control[] = [];
   textContent = "";
+  title = "";
   value = "";
   className = "";
   disabled = false;
@@ -65,7 +66,7 @@ class Control {
   fire(name: string) {
     const listener = this.handlers.get(name);
     if (!listener) throw new Error(`Missing ${name} handler`);
-    listener();
+    listener({ shiftKey: false });
   }
   querySelectorAll(selector: string): Control[] {
     return this.children.flatMap(child => {
@@ -90,7 +91,9 @@ type Views = {
     renderBoardMenu(): void;
     updateHeader(): void;
   }>;
-  createDrawerView: ViewFactory<{ renderDrawer(force?: boolean): void; syncTaskWorktree(): void }>;
+  setLocale(locale: "en" | "zh-CN"): void;
+  formatArtifactCopyPath(path: string, root: string | undefined, mode: "relative" | "absolute"): { text: string; isAbsolute: boolean };
+  createDrawerView: ViewFactory<{ renderDrawer(force?: boolean): void; refreshDrawerLocale(): void; syncTaskWorktree(): void }>;
   createMemberView: ViewFactory<{
     renderMemberView(): void; syncMemberWorktree(): void; continueBlockedNode(node: UiSnapshot["nodes"][number], increment: number): Promise<void>;
   }>;
@@ -101,7 +104,7 @@ beforeAll(async () => {
   const { outputFiles } = await build({
     stdin: {
       resolveDir: resolve(import.meta.dirname, "../ui"),
-      contents: ["snapshot-reader", "runtime-policy-view", "member-view", "chrome-view", "drawer-view"]
+      contents: ["snapshot-reader", "runtime-policy-view", "member-view", "chrome-view", "drawer-view", "i18n/index"]
         .map(name => `export * from "./${name}.ts";`).join("\n"),
     },
     platform: "browser", target: "es2022", bundle: true, globalName: "Views", format: "iife", write: false,
@@ -155,6 +158,7 @@ function mount() {
     workspaceRoot: "/workspace", boards: [] as Array<{ board_id: string; workspace_root: string; task_count: number; archived?: boolean }>,
     workspaces: [] as Array<{ workspace_root: string; label: string }>, includeArchived: false,
     token: "a", statusKind: "none", standaloneMember: null, sidecarBridge: null, availableModelAliases: [],
+    artifactPathCopyMode: "relative" as "relative" | "absolute",
     showManualWorktreeMerge: false, boardId: "b",
     memberTab: "conversation", selectedNodeId: "n", surface: "member", selectedTaskId: "t", drawerOpen: true,
     drafts: { n: "" }, draftVersions: { n: 0 }, relayDrafts: { n: "" }, relayDraftVersions: { n: 0 },
@@ -679,11 +683,64 @@ describe("live snapshot projection into the board panes", () => {
     links[0]!.fire("click");
     expect(copy).toHaveBeenCalledWith(path);
     await setImmediate();
-    expect(ctx.showToast).toHaveBeenCalledWith("已复制产物路径。", "ok");
+    expect(ctx.showToast).toHaveBeenCalledWith("已复制相对产物路径。", "ok");
     state.snapshot = project([]);
     drawer.renderDrawer();
     expect(panel.text).not.toContain("关联产物");
     expect(project(Array.from({ length: 9 }, (_, i) => `${i}.md`)).tasks[0]?.artifact_paths).toHaveLength(8);
+  });
+
+  it("formats the artifact path using the workspace root separator", () => {
+    const { views: { formatArtifactCopyPath: format } } = mount();
+    expect(format("docs/report.md", "/ws", "relative")).toEqual({ text: "docs/report.md", isAbsolute: false });
+    for (const root of [undefined, "", "  "]) {
+      expect(format("docs/report.md", root, "absolute")).toEqual({ text: "docs/report.md", isAbsolute: false });
+    }
+    expect(format("docs\\report.md", "/ws///", "absolute")).toEqual({ text: "/ws/docs/report.md", isAbsolute: true });
+    expect(format("docs/report.md", "/", "absolute")).toEqual({ text: "/docs/report.md", isAbsolute: true });
+    expect(format("docs/report.md", "C:/ws/\\/", "absolute")).toEqual({ text: "C:\\ws\\docs\\report.md", isAbsolute: true });
+    expect(format("docs/report.md", "D:\\", "absolute")).toEqual({ text: "D:\\docs\\report.md", isAbsolute: true });
+    expect(format("docs/report.md", "\\\\server\\share\\", "absolute")).toEqual({ text: "\\\\server\\share\\docs\\report.md", isAbsolute: true });
+  });
+
+  it("temporarily inverts the copy preference on Shift+click and reports the actual format", async () => {
+    const { views, state, ctx, control, copy } = mount();
+    const path = "reports/status.md";
+    state.surface = "main";
+    state.snapshot = views.readSnapshot({ tasks: [{ id: "t", subject: "检查", artifact_paths: [path] }] });
+    const drawer = views.createDrawerView(ctx, {});
+    drawer.renderDrawer();
+    const button = control("drawerPanel").querySelector(".artifact-path")!;
+    const click = async (shiftKey: boolean, expectedPath: string, toast: string, tone = "ok") => {
+      copy.mockClear();
+      ctx.showToast.mockClear();
+      dispatchControl(button, "click", { shiftKey });
+      await setImmediate();
+      expect(copy).toHaveBeenCalledExactlyOnceWith(expectedPath);
+      expect(ctx.showToast).toHaveBeenCalledExactlyOnceWith(toast, tone);
+    };
+    expect(button.title).toBe(`点击复制相对路径，Shift+点击复制完整路径：${path}`);
+    expect(button.getAttribute("aria-label")).toBe(button.title);
+    await click(true, `/workspace/${path}`, "已复制完整产物路径。");
+    await click(false, path, "已复制相对产物路径。");
+    state.artifactPathCopyMode = "absolute";
+    drawer.refreshDrawerLocale();
+    expect(button.title).toBe(`点击复制完整路径，Shift+点击复制相对路径：${path}`);
+    expect(button.getAttribute("aria-label")).toBe(button.title);
+    await click(true, path, "已复制相对产物路径。");
+    await click(false, `/workspace/${path}`, "已复制完整产物路径。");
+    views.setLocale("en");
+    drawer.refreshDrawerLocale();
+    expect(button.title).toBe(`Click to copy the full path; Shift+click to copy the relative path: ${path}`);
+    expect(button.getAttribute("aria-label")).toBe(button.title);
+    await click(false, `/workspace/${path}`, "Full artifact path copied.");
+    views.setLocale("zh-CN");
+    state.workspaceRoot = "";
+    drawer.refreshDrawerLocale();
+    expect(button.title).toBe(`点击复制相对路径：${path}`);
+    await click(false, path, "已复制相对产物路径。");
+    copy.mockRejectedValueOnce(new Error("Clipboard denied"));
+    await click(true, path, "复制失败，请手动复制路径。", "error");
   });
 
   it.each(["success", "failure", "relay", "reconnected"])("does not overwrite the next composer draft after %s", async mode => {

@@ -4,6 +4,26 @@
 
 This file records notable changes to Agent Team, in the style of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## 1.1.1
+
+These are the changes in 1.1.1. See [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) for the release date and official status.
+
+### Added
+
+- **GitHub Flavored Markdown**: The shared UI renderer (`mcp-server/ui/markdown.ts`) now uses `marked` 18.4.2 only as a lexer and builds the DOM directly. It supports tables with column alignment, strikethrough (`<del>`), task-list checkboxes rendered without `<input>`, and nested inline formatting. Raw HTML, entities, links, and images stay literal; the renderer uses no `innerHTML` and creates no `<a>`, `<img>`, or executable tags. `THIRD_PARTY_NOTICES.md` lists `marked` and its MIT license.
+- **Artifact path copying**: Settings → Appearance lets you choose the copied path format. The preference is stored in `localStorage` and defaults to project-relative paths; full paths use the workspace’s Windows or POSIX separators. Hold `Shift` while clicking an artifact path to copy in the other format for that click only.
+
+### Changed
+
+- **Liquid Glass 2.0 coverage**: Extended the treatment to `.toast`, `.status-card`, `.meta-chip`, `.task-chip`, `.board-focus`, and inline confirmation and preview containers, with accessible fallbacks for reduced motion, reduced transparency, higher contrast, and forced colors. Glass styling stays out of `solid-minimal`.
+- **Shorter bilingual copy**: Removed repetitive disclaimers from the English and Simplified Chinese UI and backend messages while retaining actionable safety and data-loss guidance. `scripts/verify-i18n.mjs` verifies 1,543 locale keys.
+- **Plugin icon**: `assets/logo.png` now uses a Liquid Glass squircle on a transparent background, with a larger sculpted gold crown and cyan-blue teammate nodes.
+- **Release metadata**: Synchronized version declarations to `1.1.1`.
+
+### Fixed
+
+- **Manual review after the automated round limit**: Fixed a deadlock when rework was resubmitted after `max_review_rounds` was exhausted. Both `RuntimeReview.triggerAutomatedReviewIfConfigured` and `RuntimeRecovery.recoverReviewTasks` move exhausted submissions (`currentRounds > maxRounds`) to `blocked` through a strictly validated board hold (`appendHistory: false` in `task-board.ts`). The hold preserves author output, `review_history`, and attempt counts without duplicate Lead wake notifications. Before the hard cap, the hold is `manual_required`, so a submission held at round 9 can still receive manual approval in round 10. Once round 10 is exhausted, the Lead must use `reopen` to start a new cycle.
+
 ## 1.1.0
 
 These are the changes in 1.1.0. See [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) for the release date and official status.

@@ -86,12 +86,7 @@ export function buildRuntimePolicyPreview(scope: RuntimePolicyPreviewScope, draf
   }
   if (draft.approval === "strict") {
     notes.push(t("runtimePolicy.preview.buildRuntimePolicyPreview.push3"));
-  } else if (draft.approval === "unobservable") {
-    notes.push(t("runtimePolicy.preview.buildRuntimePolicyPreview.push4"));
   }
-  notes.push(t("runtimePolicy.preview.buildRuntimePolicyPreview.push5"));
-  notes.push(t("runtimePolicy.preview.buildRuntimePolicyPreview.push6"));
-  notes.push(t("runtimePolicy.preview.buildRuntimePolicyPreview.push7"));
   return {
     heading,
     roles: [

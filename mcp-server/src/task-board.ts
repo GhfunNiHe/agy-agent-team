@@ -1759,6 +1759,8 @@ export class TaskBoard {
     blockReason?: string;
     /** Only confirmed terminal runtime outcomes can hand off to an operator. */
     manualReviewRequired?: boolean;
+    /** An exhausted-review hold can hand off without recording another attempt or verdict round. */
+    appendHistory?: boolean;
   }): Promise<CompactTaskView | null> {
     const taskId = normalizeTaskIdValue(input.taskId, "task_id");
     const expectedRevision = normalizeExpectedRevision(input.expectedRevision);
@@ -1784,6 +1786,21 @@ export class TaskBoard {
       }
       const reopen = input.reopen === true;
       const blockReason = input.blockReason?.trim();
+      const appendHistory = input.appendHistory !== false;
+      const verdict: TaskReviewVerdict | undefined = input.reviewVerdict ?? (
+        input.reviewStatus === "passed" || input.reviewStatus === "caught_and_fixed"
+          ? "approved"
+          : input.reviewStatus === "changes_requested" ? "changes_requested" : undefined
+      );
+      if (!appendHistory) {
+        const effectiveMax = existing.maxReviewRounds === undefined ? 1 : Math.min(3, existing.maxReviewRounds);
+        if (input.manualReviewRequired !== true || blockReason !== TASK_STATUS_REASONS.reviewMaxRoundsExceeded
+          || input.reviewStatus !== "changes_requested" || verdict !== "changes_requested"
+          || effectiveMax <= 0 || existing.reviewRounds === undefined || existing.reviewRounds <= effectiveMax
+          || (input.reviewRounds !== undefined && input.reviewRounds !== existing.reviewRounds)) {
+          invalidArgument("only an exhausted manual review hold with unchanged rounds may skip review history", { field: "append_history" });
+        }
+      }
       if ((reopen && blockReason) || ((reopen || blockReason) && input.reviewStatus !== "changes_requested")) {
         invalidArgument("only changes_requested may reopen or block a task, not both", { field: "review_status" });
       }
@@ -1799,33 +1816,8 @@ export class TaskBoard {
         // where an unrelated owner is silently responsible for the rework.
         return null;
       }
-      const verdict: TaskReviewVerdict | undefined = input.reviewVerdict ?? (
-        input.reviewStatus === "passed" || input.reviewStatus === "caught_and_fixed"
-          ? "approved"
-          : input.reviewStatus === "changes_requested" ? "changes_requested" : undefined
-      );
       const timestamp = this.timestamp();
-      const nextRounds = input.reviewRounds ?? existing.reviewRounds;
-      const lastHistoryRoundWithinCycle = (() => {
-        const history = existing.reviewHistory ?? [];
-        for (let index = history.length - 1; index >= 0; index -= 1) {
-          const round = history[index]?.round ?? 0;
-          if (round > 0) return round;
-        }
-        return 0;
-      })();
-      const lastHistoryEntry = existing.reviewHistory?.[existing.reviewHistory.length - 1];
-      const continuesCurrentCycle = lastHistoryEntry !== undefined
-        && lastHistoryEntry.status === existing.reviewStatus
-        && lastHistoryEntry.verdict === existing.reviewVerdict;
-      const historyRound = input.reviewRounds !== undefined
-        ? Math.max(1, input.reviewRounds)
-        : existing.reviewRounds === 0 && !continuesCurrentCycle
-          ? 1
-          : Math.max(1, (existing.reviewRounds ?? 0) + 1, lastHistoryRoundWithinCycle + 1);
-      if (historyRound > 10) {
-        invalidArgument("review history round exceeds the supported maximum of 10", { field: "review_rounds", max: 10 });
-      }
+      const nextRounds = appendHistory ? input.reviewRounds ?? existing.reviewRounds : existing.reviewRounds;
       const atomicRework = reworkOwner !== undefined;
       const task: TeamTask = {
         ...existing,
@@ -1842,21 +1834,44 @@ export class TaskBoard {
       if (verdict !== undefined) {
         task.reviewVerdict = verdict;
         task.reviewSource = "independent_reviewer";
-        task.reviewHistory = appendReviewHistory(existing.reviewHistory, {
-          round: historyRound,
-          status: input.reviewStatus,
-          verdict,
-          source: "independent_reviewer",
-          ...(reviewOutput === undefined ? {} : { text: reviewOutput }),
-          ...(model === undefined || model.length === 0 ? {} : { model }),
-          at: timestamp,
-        });
+      }
+      if (appendHistory) {
+        const lastHistoryRoundWithinCycle = (() => {
+          const history = existing.reviewHistory ?? [];
+          for (let index = history.length - 1; index >= 0; index -= 1) {
+            const round = history[index]?.round ?? 0;
+            if (round > 0) return round;
+          }
+          return 0;
+        })();
+        const lastHistoryEntry = existing.reviewHistory?.[existing.reviewHistory.length - 1];
+        const continuesCurrentCycle = lastHistoryEntry !== undefined
+          && lastHistoryEntry.status === existing.reviewStatus
+          && lastHistoryEntry.verdict === existing.reviewVerdict;
+        const historyRound = input.reviewRounds !== undefined
+          ? Math.max(1, input.reviewRounds)
+          : existing.reviewRounds === 0 && !continuesCurrentCycle
+            ? 1
+            : Math.max(1, (existing.reviewRounds ?? 0) + 1, lastHistoryRoundWithinCycle + 1);
+        if (historyRound > 10) {
+          invalidArgument("review history round exceeds the supported maximum of 10", { field: "review_rounds", max: 10 });
+        }
+        if (verdict !== undefined) {
+          task.reviewHistory = appendReviewHistory(existing.reviewHistory, {
+            round: historyRound,
+            status: input.reviewStatus,
+            verdict,
+            source: "independent_reviewer",
+            ...(reviewOutput === undefined ? {} : { text: reviewOutput }),
+            ...(model === undefined || model.length === 0 ? {} : { model }),
+            at: timestamp,
+          });
+        }
       }
       if (input.manualReviewRequired === true) task.reviewManualRevision = task.revision;
       else delete task.reviewManualRevision;
-      // P1-03: an attempt is one recorded review outcome, not a completion.
-      // `in_review` is a reservation only, so replaying it never inflates the count.
-      if (input.reviewStatus !== "in_review") {
+      // Neither a reservation nor a hold without a new reviewer is an attempt.
+      if (appendHistory && input.reviewStatus !== "in_review") {
         task.reviewAttempts = (existing.reviewAttempts ?? 0) + 1;
       }
       if (verdict === "approved") {

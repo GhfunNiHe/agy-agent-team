@@ -1104,7 +1104,6 @@ describe("v0.5.0 M1 — Doctor reuses the wake consumer health (R18)", () => {
   const LEAD_CONVERSATION = "6f0c4d21-8b7e-4f39-a5c2-1d9e7b3a8c40";
   const OTHER_CONVERSATION = "2a7b9c14-5d6e-4a28-b3f9-0c1d8e5f7a62";
   const ACK_AT = "2026-12-01T09:59:30.000Z";
-  const ACK_CAVEAT = "不等同于用户已读";
 
   const teamDirectory = (home: string): string => join(home, ".gemini", "config", "agent-team");
 
@@ -1199,8 +1198,7 @@ describe("v0.5.0 M1 — Doctor reuses the wake consumer health (R18)", () => {
     expect(check.fix_action).toBeUndefined();
     expect(check.summary).toContain("Sidecar 已启用，MCP 控制通道在线");
     expect(check.summary).toContain("消费者在线");
-    expect(check.summary).toContain(ACK_AT);
-    expect(check.summary).toContain(ACK_CAVEAT);
+    expect(check.summary).toContain(`最近投递确认 ${ACK_AT}`);
     expect(check.details).toMatchObject({
       sidecar_enabled: true,
       runtime_connected: true,
@@ -1217,7 +1215,8 @@ describe("v0.5.0 M1 — Doctor reuses the wake consumer health (R18)", () => {
       wake_last_ack_at: ACK_AT,
       wake_last_failure: null,
     });
-    expect(String(check.details?.wake_ack_meaning)).toContain(ACK_CAVEAT);
+    expect(check.details).not.toHaveProperty("wake_ack_meaning");
+    expect(check.details).not.toHaveProperty("wake_ack_meaning_i18n");
   });
 
   it.each([
@@ -1253,7 +1252,7 @@ describe("v0.5.0 M1 — Doctor reuses the wake consumer health (R18)", () => {
     expect(check.summary).toContain("退回有界等待");
   });
 
-  it("explains a delivery failure and keeps the ack caveat", async () => {
+  it("reports the latest delivery failure and confirmation", async () => {
     const home = makeTempDir("v050-r18-failed-home-");
     const ws = makeTempDir("v050-r18-failed-ws-");
     enableSidecar(home);
@@ -1291,7 +1290,7 @@ describe("v0.5.0 M1 — Doctor reuses the wake consumer health (R18)", () => {
     });
     expect(check.summary).toContain("降级原因 delivery_failed");
     expect(check.summary).toContain(`最近投递失败 rate_limited @ ${ACK_AT}`);
-    expect(check.summary).toContain(ACK_CAVEAT);
+    expect(check.summary).toContain(`最近投递确认 ${ACK_AT}`);
   });
 
   it.each([2, 33])("deducts delivered notices from a degraded wait with %i wakes", async (count) => {

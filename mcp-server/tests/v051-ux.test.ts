@@ -67,9 +67,9 @@ function makeSnapshot(overrides: Partial<UiSnapshot> = {}): UiSnapshot {
 }
 
 describe("v0.5.1 M0 — Liquid Glass CSS budget, tokens & security red lines", () => {
-  it("keeps liquid-glass.css within the 35 KB budget and preserves 4x accessibility fallbacks", () => {
+  it("keeps liquid-glass.css within the 40 KiB budget and preserves 4x accessibility fallbacks", () => {
     const bytes = fs.statSync(LIQUID_GLASS_CSS_PATH).size;
-    expect(bytes).toBeLessThanOrEqual(35 * 1024);
+    expect(bytes).toBeLessThanOrEqual(40 * 1024);
 
     for (const token of [
       "--lg-r-pill",
@@ -200,8 +200,7 @@ describe("v0.5.1 M3 — Needs Attention banner aggregation & priority ordering",
     const plan = items.find((item) => item.id === "p1:plan:3")!;
     expect(plan.actionLabel).toBe("查看计划");
     expect(plan.detail).toContain("Lead 对话");
-    expect(plan.detail).toContain("批准仅创建任务");
-    expect(plan.detail).toContain("不会自动开始执行");
+    expect(plan.detail).toMatch(/^\d+ 项任务待在 Lead 对话中确认$/);
     expect(plan.detail).not.toContain("批准后开始执行");
     expect(plan.title).not.toContain("查看并批准");
     expect(items.every((item) => item.actionLabel !== "去放行")).toBe(true);

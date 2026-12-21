@@ -13,7 +13,7 @@ const emptySource = {
   modifiedFiles: new Set<string>(),
 } as const;
 const header = '[Forked Context Handoff from ext:source (worker) | source_workspace: worktree (isolated checkout; not auto-merged) | reference only, not a file transfer]';
-const fileSection = '\n\n## 累计修改文件清单（仅参考，不代表已传输或已合入）\n';
+const fileSection = '\n\n## 累计修改文件清单\n';
 const savedContext = (body: string): string =>
   `Saved context from your interrupted run:\n\n${body}\n\nContinue from where you stopped.`;
 
@@ -58,9 +58,9 @@ describe('OBS-06 R5 fork handoff', () => {
     expect(members.get(source.memberId)).toBe(source);
 
     const fallback = new Map([[source.memberId, { ...source, lastCompactionSummary: null, lastSummary: summary }]]);
-    // This budget allows the shortened summary and the omission footer, but no path plus footer.
+    // This budget allows the shortened summary, one redacted path, and the omission footer.
     expect(buildForkHandoff(fallback, source.memberId, redactFixture, header.length + 200)).toBe(
-      `${header}\n\n## 前序摘要\n[redacted] ${'x'.repeat(98)}…${fileSection}- … (+18 more files omitted, total 18)`,
+      `${header}\n\n## 前序摘要\n[redacted] ${'x'.repeat(98)}…${fileSection}- src/[redacted].ts\n- … (+17 more files omitted, total 18)`,
     );
   });
 

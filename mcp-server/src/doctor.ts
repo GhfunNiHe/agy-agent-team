@@ -34,12 +34,6 @@ const SKILL_HARD_LIMIT_BYTES = 24_000;
 const SKILL_TARGET_BYTES = 10_000;
 const RECENT_BOARDS_FILE = "recent-boards.json";
 
-/**
- * A persisted delivery confirmation proves only that the wake event reached the
- * delivery channel. It is never a read receipt, so every mention says so.
- */
-const WAKE_ACK_CAVEAT = "仅表示唤醒事件已送达投递通道，不等同于用户已读";
-
 /** One human label per consumer status; the raw status stays in `details`. */
 const WAKE_CONSUMER_STATUS_LABELS: Readonly<Record<WakeConsumerStatus, string>> = {
   disabled: "消费者未启用",
@@ -54,8 +48,8 @@ const WAKE_CONSUMER_STATUS_LABELS: Readonly<Record<WakeConsumerStatus, string>> 
 /**
  * Explains one wake consumer health snapshot with the exact numbers the Lead
  * wait gate uses: status, degraded reasons, backlog, unconfirmed gap, the last
- * acknowledged delivery (with the not-a-read-receipt caveat) and the last
- * delivery failure. Nothing here is inferred from a second health file.
+ * acknowledged delivery and last delivery failure. Nothing here is inferred
+ * from a second health file.
  */
 function describeWakeConsumer(health: WakeConsumerHealth): string {
   const label = WAKE_CONSUMER_STATUS_LABELS[health.status] ?? health.status;
@@ -71,7 +65,7 @@ function describeWakeConsumer(health: WakeConsumerHealth): string {
     `本板未确认唤醒 ${health.unconfirmed_total} 条；全局队列待确认 ${health.pending}、投递失败 ${health.failed}、已确认 ${health.delivered}`,
   );
   if (health.last_ack_at !== undefined) {
-    parts.push(`最近投递确认 ${health.last_ack_at}（${WAKE_ACK_CAVEAT}）`);
+    parts.push(`最近投递确认 ${health.last_ack_at}`);
   }
   if (health.last_failure !== undefined) {
     parts.push(
@@ -345,10 +339,6 @@ export async function runTeamDoctor(options: DoctorOptions): Promise<DoctorRepor
       wake_heartbeat_at: wakeHealth.heartbeat_at ?? null,
       wake_last_ack_at: wakeHealth.last_ack_at ?? null,
       wake_last_failure: wakeHealth.last_failure ?? null,
-      // Repeat the caveat in the structured payload so no consumer of this
-      // report can render an ack as a read receipt.
-      wake_ack_meaning: WAKE_ACK_CAVEAT,
-      wake_ack_meaning_i18n: uiI18n("backend.doctor.wake.ackCaveat"),
     },
     ...(!wakeEnabled && wakeSettings.sidecar_id !== null
       ? { fix_action: { id: "enable_sidecar", label: "一键启用 Sidecar", label_i18n: uiI18n("backend.doctor.label.sidecar") } }

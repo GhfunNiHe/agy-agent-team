@@ -144,18 +144,6 @@ function modelPercents(panel: Control): string[] {
   return descendants(panel).filter(node => node.className.split(" ").includes("stats-model-pct")).map(node => node.textContent);
 }
 
-// Visible USD cost note contract (short copy):
-// 费用来源：外部队友已上报活动，按配置单价估算或采用供应商回报（不能逐条区分）；非账单，含已上报缓存读写与压缩摘要，不含 Lead 与原生成员。
-// 费用未完整报告时按 Token 占比。
-const costSourceFacts = [
-  "来源", "外部队友", "非账单", "配置单价", "供应商回报", "不能逐条区分",
-  "缓存读写", "压缩摘要", "不含 Lead", "原生成员",
-];
-const partialShareNote = "费用未完整报告时按 Token 占比";
-function expectCostSourceDisclosure(panel: Control): void {
-  for (const fact of costSourceFacts) expect(panel.text).toContain(fact);
-}
-
 function openStats(ctx: unknown, control: (name: string) => Control): Control {
   views.createChromeView(ctx, {}).setStatsPopoverOpen(true);
   const panel = control("statsPopover");
@@ -235,7 +223,7 @@ describe("E2-1 explicit zero and unpriced cost chain", () => {
     const panel = openStats(ctx, control);
     expect(metric(panel, "估算费用")).toBe("$0.00");
     expect(metric(panel, "已知费用（部分）")).toBeUndefined();
-    expectCostSourceDisclosure(panel);
+    expect(panel.text).not.toContain("非账单");
     expect(panel.text).not.toContain("费用未完整");
     const aliases = modelAliases(panel);
     expect(aliases).toHaveLength(1);
@@ -277,8 +265,7 @@ describe("E2-1 explicit zero and unpriced cost chain", () => {
     expect(metric(panel, "已知费用（部分）")).toBe("—");
     expect(metric(panel, "估算费用")).toBeUndefined();
     expect(panel.text).toContain("按 Token 占比 · 1 个模型");
-    expectCostSourceDisclosure(panel);
-    expect(panel.text).toContain(partialShareNote);
+    expect(panel.text).not.toContain("非账单");
     const aliases = modelAliases(panel);
     expect(aliases).toHaveLength(1);
     expect(aliases[0]?.textContent).toBe("unknown/model · 费用未完整报告");
@@ -324,7 +311,6 @@ describe("E2-1 explicit zero and unpriced cost chain", () => {
     state.boardId = snap.board_id;
     const panel = openStats(ctx, control);
     expect(metric(panel, "已知费用（部分）")).toBe("$0.00");
-    expect(panel.text).toContain(partialShareNote);
     const aliases = modelAliases(panel);
     expect(aliases).toHaveLength(2);
     const freeAlias = aliases.find(alias => alias.textContent?.startsWith("free"));
@@ -382,7 +368,6 @@ describe("E2-1 explicit zero and unpriced cost chain", () => {
     expect(aliases[0]?.title).toContain("$0.00");
     expect(aliases[0]?.title).not.toContain("费用未知");
     expect(aliases[0]?.title).toContain("部分");
-    expect(panel.text).toContain(partialShareNote);
     // Collapsing the model list must keep the partial title from reading as a complete USD amount.
     const toggle = descendants(panel).find(node => node.className.split(" ").includes("stats-model-toggle"));
     expect(toggle).toBeDefined();
@@ -469,7 +454,6 @@ describe("E2-1 explicit zero and unpriced cost chain", () => {
     expect(metric(panel, "已知费用（部分）")).toBe("$1.00");
     expect(metric(panel, "估算费用")).toBeUndefined();
     expect(panel.text).toContain("按 Token 占比 · 2 个模型");
-    expect(panel.text).toContain(partialShareNote);
     expect(panel.text).not.toContain("按费用占比");
     expect(modelPercents(panel)).toEqual(["50%", "50%"]);
     expect(panel.text).not.toContain("100%");

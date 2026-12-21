@@ -79,7 +79,7 @@ export function buildForkHandoff(
   }
 
   if (files.length > 0) {
-    const sectionTitle = "## 累计修改文件清单（仅参考，不代表已传输或已合入）\n";
+    const sectionTitle = "## 累计修改文件清单\n";
     const sep = "\n\n";
     if (remaining > sep.length + sectionTitle.length + 16) {
       const bodyBudget = remaining - sep.length - sectionTitle.length;

@@ -15,6 +15,7 @@ export const SURFACE_STYLE_KEY = "agent-team.ui-theme-style";
 export const TOP_SIZE_KEY = "agent-team.top-size";
 export const VIEW_MODE_KEY = "agent-team.view-mode";
 export const CREW_COMPACT_KEY = "agent-team.crew-compact";
+export const ARTIFACT_PATH_COPY_MODE_KEY = "agent-team.artifact-path-copy-mode";
 export const DISMISSED_ATTENTION_KEY = "agent-team.dismissed-attention";
 const MAX_DISMISSED_ATTENTION = 200;
 
@@ -25,6 +26,7 @@ const DEFAULT_TOP_SIZE = 38;
 export type ViewMode = "split" | "topology" | "tasks";
 
 export type ThemeMode = "host" | "dark" | "light";
+export type ArtifactPathCopyMode = "relative" | "absolute";
 export type SettingsTab = "appearance" | "models" | "orchestration" | "diagnostics";
 export type ConnectionTab = "model" | "web";
 export type ConnectionScope = "workspace" | "global";
@@ -35,6 +37,10 @@ function readStored(key: string): string | null {
 
 export function store(key: string, value: string): void {
   try { localStorage.setItem(key, value); } catch { /* Optional preference. */ }
+}
+
+export function readArtifactPathCopyMode(): ArtifactPathCopyMode {
+  return readStored(ARTIFACT_PATH_COPY_MODE_KEY) === "absolute" ? "absolute" : "relative";
 }
 
 export function loadDismissedAttentionKeys(): Set<string> {
@@ -112,6 +118,7 @@ export function createViewContext() {
     themeMode: savedTheme(),
     surfaceStyle: savedSurfaceStyle(),
     // Advanced manual Worktree merge controls stay hidden unless the user opts in locally.
+    artifactPathCopyMode: readArtifactPathCopyMode(),
     showManualWorktreeMerge: readManualWorktreePreference(),
     dismissedAttentionKeys: loadDismissedAttentionKeys(),
     settingsTab: "appearance" as SettingsTab,
@@ -219,6 +226,7 @@ export function createViewContext() {
     themeDetectStatus: must(document, "#theme-detect-status"),
     crewCompactMode: must<HTMLSelectElement>(document, "#crew-compact-mode"),
     crewCompactReset: must<HTMLButtonElement>(document, "#crew-compact-reset"),
+    artifactPathCopyMode: must<HTMLSelectElement>(document, "#artifact-path-copy-mode"),
     manualWorktreeToggle: must<HTMLInputElement>(document, "#show-manual-worktree-merge"),
     viewModeGroup: must(document, "#view-mode"),
     memberTabsGroup: must(document, "#member-tabs"),

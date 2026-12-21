@@ -4,6 +4,26 @@
 
 本文件记录 Agent Team 的重要变化，风格参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## 1.1.1
+
+以下为 1.1.1 的变更。发布日期与正式状态以 [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) 为准。
+
+### 新增
+
+- **GitHub 风格 Markdown**：共享 UI 渲染器（`mcp-server/ui/markdown.ts`）仅使用 `marked` 18.4.2 对源码进行词法分析，并直接构建 DOM。支持列对齐表格、删除线（`<del>`）、不使用 `<input>` 的任务列表复选框，以及嵌套的行内格式。原始 HTML、实体、链接和图片均按字面保留；渲染器不使用 `innerHTML`，不创建 `<a>`、`<img>` 或可执行标签。`THIRD_PARTY_NOTICES.md` 已列出 `marked` 及其 MIT 许可证。
+- **复制产物路径**：可在「设置 → 外观」中选择复制格式。偏好保存在 `localStorage`，默认复制项目相对路径；完整绝对路径采用工作区对应的 Windows 或 POSIX 分隔符。按住 `Shift` 点击产物路径，可仅在本次复制时切换格式。
+
+### 改进
+
+- **Liquid Glass 2.0 样式覆盖**：扩展到 `.toast`、`.status-card`、`.meta-chip`、`.task-chip`、`.board-focus` 和内联确认及预览容器，并为减少动态效果、降低透明度、提高对比度和强制颜色模式提供无障碍回退。玻璃样式不影响 `solid-minimal`。
+- **精简双语文案**：移除简体中文和英文界面及后端消息中重复的免责声明，保留可操作的安全与数据丢失提示。`scripts/verify-i18n.mjs` 校验 1,543 个语言键。
+- **插件图标**：`assets/logo.png` 采用透明背景的 Liquid Glass 圆角方形徽标，配有更大的立体金色皇冠与青蓝色队友节点。
+- **发行元数据**：版本声明统一为 `1.1.1`。
+
+### 修复
+
+- **自动复核轮次用尽后的人工复核**：修复超过 `max_review_rounds` 后重新提交返工结果导致的死锁。`RuntimeReview.triggerAutomatedReviewIfConfigured` 和 `RuntimeRecovery.recoverReviewTasks` 均将超限的提交（`currentRounds > maxRounds`）置为 `blocked`。看板严格校验这一挂起操作（`task-board.ts` 中的 `appendHistory: false`），保留作者输出、`review_history` 和尝试次数，不会重复唤醒 Lead。未到人工复核硬上限时，任务标记为 `manual_required`，因此第 9 轮挂起后仍可在第 10 轮人工批准；第 10 轮用尽后，Lead 须通过 `reopen` 开启新一轮复核周期。
+
 ## 1.1.0
 
 以下为 1.1.0 的变更。发布日期与正式状态以 [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) 为准。

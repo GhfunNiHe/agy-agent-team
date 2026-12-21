@@ -679,6 +679,134 @@ describe("v0.7.0 M2 shared Markdown renderer", () => {
     expect(at(byTag(compactBox, "p")).classList.contains("md-compact")).toBe(true);
   });
 
+  it("renders GFM tables with aligned headers, inline formatting and escaped pipes", () => {
+    const h = harness();
+    const source = [
+      "| **Left** | Center | Right | Default |",
+      "| :--- | :---: | ---: | --- |",
+      "| `a\\|b` | c\\|d | ~~old~~ | plain |",
+      "| another | row | 42 | value |",
+    ].join("\n");
+    const root = h.api.createMarkdownElement(source, { compact: true });
+    const wrap = at(root.children);
+    expect(root.classList.contains("markdown-compact")).toBe(true);
+    expect(wrap.tag).toBe("div");
+    expect(wrap.className).toBe("md-table-wrap tr-table-wrap md-compact");
+    expect(at(h.api.renderMarkdown(source).children).classList.contains("md-compact")).toBe(false);
+    const table = at(wrap.children);
+    expect(table.tag).toBe("table");
+    expect(table.className).toBe("md-table tr-table");
+    expect(table.children.map((node) => node.tag)).toEqual(["thead", "tbody"]);
+    const head = at(at(table.children).children);
+    const rows = at(table.children, 1).children;
+    expect(head.tag).toBe("tr");
+    expect(head.children.map((cell) => cell.tag)).toEqual(["th", "th", "th", "th"]);
+    expect(head.children.map((cell) => cell.textContent)).toEqual(["Left", "Center", "Right", "Default"]);
+    expect(at(byTag(head, "strong")).textContent).toBe("Left");
+    expect(rows.map((row) => row.tag)).toEqual(["tr", "tr"]);
+    for (const row of [head, ...rows]) {
+      expect(row.children.map((cell) => cell.dataset.align)).toEqual(["left", "center", "right", undefined]);
+      expect(row.children.every((cell) => cell.getAttribute("style") === null)).toBe(true);
+    }
+    const first = at(rows);
+    expect(first.children.map((cell) => cell.tag)).toEqual(["td", "td", "td", "td"]);
+    expect(first.children.map((cell) => cell.textContent)).toEqual(["a|b", "c|d", "old", "plain"]);
+    expect(at(byClass(first, "md-inline-code")).textContent).toBe("a|b");
+    expect(at(byClass(first, "md-del")).textContent).toBe("old");
+  });
+
+  it("renders nested inline markup, double-backtick codespans and hard breaks", () => {
+    const h = harness();
+    const root = h.api.renderMarkdown("**bold `code`** and ***bold-italic***  \n~~*gone*~~ and ``use `x` & \"quotes\"``");
+    const paragraph = at(byTag(root, "p"));
+    const bold = at(byTag(paragraph, "strong"));
+    expect(at(byTag(bold, "code")).textContent).toBe("code");
+    const boldItalic = at(byTag(paragraph, "em"));
+    expect(at(byTag(boldItalic, "strong")).textContent).toBe("bold-italic");
+    expect(byTag(paragraph, "br")).toHaveLength(1);
+    const del = at(byTag(paragraph, "del"));
+    expect(del.className).toBe("md-del tr-del");
+    expect(at(byTag(del, "em")).textContent).toBe("gone");
+    expect(at(byTag(paragraph, "code"), 1).textContent).toBe('use `x` & "quotes"');
+  });
+
+  it("renders tight and loose task items with safe visual checkboxes and paragraphs", () => {
+    const h = harness();
+    const tight = h.api.renderMarkdown("- [x] **Done**\n- [ ] Open\n- Plain");
+    const loose = h.api.renderMarkdown("1. [X] **Done**\n\n2. [ ] Open\n\n3. Plain");
+    for (const root of [tight, loose]) {
+      const items = at(root.children).children;
+      expect(items.map((item) => item.textContent)).toEqual(["Done", "Open", "Plain"]);
+      expect(byTag(root, "input")).toHaveLength(0);
+      for (const [index, checked] of ["true", "false"].entries()) {
+        const item = at(items, index);
+        expect(item.className).toBe("md-task-item");
+        expect(item.children.map((child) => child.tag)).toEqual(["span", "p"]);
+        const box = at(item.children);
+        expect(box.className).toBe("md-task-box");
+        expect(box.dataset.checked).toBe(checked);
+        expect(box.getAttribute("aria-hidden")).toBe("true");
+        expect(at(item.children, 1).className).toBe("tr-paragraph md-paragraph");
+      }
+      expect(at(byTag(at(items), "strong")).textContent).toBe("Done");
+      expect(at(items, 2).classList.contains("md-task-item")).toBe(false);
+      expect(at(items, 2).children.map((child) => child.tag)).toEqual(["p"]);
+    }
+  });
+
+  it("keeps raw tags, punctuation and source entities literal without double-escaping", () => {
+    const h = harness();
+    const rawTag = `<img alt="a & b's">`;
+    const rawCode = `<script> & " ' &amp;`;
+    const definition = "[ref]: https://example.test";
+    const inline = `before ${rawTag} & " ' \\& &lt; \`${rawCode}\` [ref]`;
+    const root = h.api.renderMarkdown([inline, rawTag, definition].join("\n\n"));
+    expect(root.children.map((block) => block.textContent.trimEnd())).toEqual([
+      `before ${rawTag} & " ' & &lt; ${rawCode} [ref]`,
+      rawTag,
+      definition,
+    ]);
+    expect(at(byTag(root, "code")).textContent).toBe(rawCode);
+    expect(byTag(root, "img")).toHaveLength(0);
+    expect(byTag(root, "script")).toHaveLength(0);
+    expect(byTag(root, "a")).toHaveLength(0);
+  });
+
+  it("preserves bare ampersands and named, decimal and hex entities across Markdown blocks", () => {
+    const h = harness();
+    const literal = "A & B &amp; &lt;tag&gt; &#39; &#x27;";
+    const code = "a & b &#39;";
+    const root = h.api.renderMarkdown([
+      `# ${literal}`,
+      "",
+      `${literal} \\* \\| \`${code}\`  `,
+      "hard break",
+      "soft break",
+      "",
+      `- ${literal}`,
+      `    ${literal}`,
+      "",
+      `| ${literal} | Pipe |`,
+      "| --- | --- |",
+      `| ${literal} \\* | a\\|b \`c\\|d & e &#39;\` |`,
+      "",
+      "```",
+      code,
+      "```",
+    ].join("\n"));
+    expect(at(byTag(root, "h1")).textContent).toBe(literal);
+    const prose = at(root.children, 1);
+    expect(prose.textContent).toBe(`${literal} * | ${code}hard break\nsoft break`);
+    expect(prose.children.map((child) => child.tag)).toEqual(["code", "br"]);
+    expect(at(byTag(prose, "code")).textContent).toBe(code);
+    expect(at(byTag(root, "li")).textContent).toBe(`${literal}\n${literal}`);
+    expect(at(byTag(root, "th")).textContent).toBe(literal);
+    const cells = byTag(root, "td");
+    expect(cells.map((cell) => cell.textContent)).toEqual([`${literal} *`, "a|b c|d & e &#39;"]);
+    expect(at(byTag(at(cells, 1), "code")).textContent).toBe("c|d & e &#39;");
+    expect(at(byTag(root, "pre")).textContent).toBe(code);
+  });
+
   it("never turns untrusted HTML or link syntax into executable markup", () => {
     const h = harness();
     const source = [

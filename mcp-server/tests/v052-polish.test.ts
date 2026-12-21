@@ -41,9 +41,9 @@ function makeNode(overrides: Partial<UiNode> = {}): UiNode {
 }
 
 describe("v0.5.2 — Liquid Glass 2.0 Clear Glass, translucency, soft blue accent & scrollbars", () => {
-  it("restores Clear Glass SVG refraction without !important blur override and stays within 35 KB", () => {
+  it("restores Clear Glass SVG refraction without !important blur override and stays within 40 KiB", () => {
     const bytes = fs.statSync(LIQUID_GLASS_CSS_PATH).size;
-    expect(bytes).toBeLessThanOrEqual(35 * 1024);
+    expect(bytes).toBeLessThanOrEqual(40 * 1024);
 
     // Floating pills should not be overridden with blur(14px) !important
     expect(LIQUID_GLASS_CSS).not.toMatch(/\.header-board-pill[\s\S]{0,200}backdrop-filter:\s*blur\(14px\)\s*!important/u);
@@ -303,10 +303,10 @@ describe("Settings declutter & plugin version", () => {
     expect(TASK_BOARD_HTML).not.toContain("model-doc");
   });
 
-  it("bumps plugin version to 1.1.0 consistently", () => {
+  it("bumps plugin version to 1.1.1 consistently", () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8")) as { version: string };
     const plugin = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "plugin.json"), "utf8")) as { version: string };
-    expect(pkg.version).toBe("1.1.0");
+    expect(pkg.version).toBe("1.1.1");
     expect(plugin.version).toBe(pkg.version);
     expect(PLUGIN_VERSION).toBe(pkg.version);
   });

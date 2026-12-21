@@ -1,5 +1,5 @@
 import { formatNumber, t, tCompact } from "./i18n/index.js";
-import { type ViewContext } from "./view-context.js";
+import { type ArtifactPathCopyMode, type ViewContext } from "./view-context.js";
 import { backendMessage, canSendHostMessage, hostMessageUnavailable, resolveBackendText } from "./host-transport.js";
 import type { UiNode, UiPlanDetailPage, UiPlanDetailTask, UiSnapshot, UiTask } from "../src/ui/contract.js";
 import { renderAvatar } from "./avatar-view.js";
@@ -19,6 +19,15 @@ import { actionButton, chip, copyText, el, note, section, shortId, TASK_STATUS_L
 
 type DrawerMode = "node" | "task" | "plan";
 type PlanDecisionLock = { key: string; phase: "pending" | "recheck" | "decided" };
+
+/** Joins a validated project-relative artifact path using the workspace root's separator. */
+export function formatArtifactCopyPath(relativePath: string, workspaceRoot: string | undefined, mode: ArtifactPathCopyMode): { text: string; isAbsolute: boolean } {
+  if (mode !== "absolute" || !workspaceRoot?.trim()) return { text: relativePath, isAbsolute: false };
+  const text = /^[A-Za-z]:[\\/]|^\\\\/.test(workspaceRoot)
+    ? workspaceRoot.replaceAll("/", "\\").replace(/\\+$/, "") + "\\" + relativePath.replaceAll("/", "\\")
+    : workspaceRoot.replace(/\/+$/, "") + "/" + relativePath.replaceAll("\\", "/");
+  return { text, isAbsolute: true };
+}
 
 function markdownBlock(source: string, cls: string, compact = false): HTMLElement {
   const block = el("div", "markdown " + cls + (compact ? " markdown-compact md-compact" : ""));
@@ -444,11 +453,21 @@ export function createDrawerView(ctx: ViewContext, actions: {
       const artifacts = readerSection(() => t("drawer.renderArtifacts.artifacts"), () => t("drawer.renderArtifacts.artifacts2"));
       const paths = el("div", "task-chips");
       for (const path of unique) {
-        const button = actionButton(path, async () => {
-          if (await copyText(path)) showToast(t("drawer.renderArtifacts.button"), "ok");
-          else showToast(t("drawer.renderArtifacts.button2"), "error");
-        }, "meta-chip artifact-path");
-        setReaderCopy(button, "aria-label", () => t("drawer.renderArtifacts.setAttribute", { path }));
+        const button = el("button", "meta-chip artifact-path");
+        button.type = "button";
+        button.textContent = path;
+        button.addEventListener("click", async (event) => {
+          const mode = state.artifactPathCopyMode;
+          const alternate = mode === "absolute" ? "relative" : "absolute";
+          const { text, isAbsolute } = formatArtifactCopyPath(path, state.workspaceRoot, event.shiftKey ? alternate : mode);
+          if (await copyText(text)) {
+            showToast(t(isAbsolute ? "drawer.renderArtifacts.copiedAbsolute" : "drawer.renderArtifacts.copiedRelative"), "ok");
+          } else showToast(t("drawer.renderArtifacts.copyFailed"), "error");
+        });
+        const copyHint = () => t(!state.workspaceRoot?.trim() ? "drawer.renderArtifacts.relativeOnlyHint"
+          : state.artifactPathCopyMode === "absolute" ? "drawer.renderArtifacts.absoluteHint" : "drawer.renderArtifacts.relativeHint", { path });
+        setReaderCopy(button, "title", copyHint);
+        setReaderCopy(button, "aria-label", copyHint);
         paths.append(button);
       }
       artifacts.append(paths);

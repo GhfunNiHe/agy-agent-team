@@ -10,6 +10,7 @@ import type { AssistantMessage } from '@earendil-works/pi-ai';
 import type { StreamFn } from '@earendil-works/pi-agent-core';
 
 import { bindNativeMember, readBoardActivity } from '../src/activity.js';
+import { recordReviewWithPolicy } from '../src/approval-actions.js';
 import { createNodeJournalFs } from '../src/journal.js';
 import { TaskBoard } from '../src/task-board.js';
 import { buildUiSnapshot } from '../src/ui/snapshot.js';
@@ -334,6 +335,180 @@ describe('U001/U002 automatic settlement on complete reviewer evidence', () => {
     expect(task).toMatchObject({ status: 'in_progress', owner: 'ext:worker', review_output: longChanges, accepted: false });
     expect(task.review_history?.[0]?.text).toBe(longChanges);
   });
+});
+
+describe('P1-1 resubmission after automated review exhaustion', () => {
+  const resubmittedOutput = 'New delivery after manual changes.';
+
+  async function setup() {
+    const root = tempRoot();
+    writeModels(root);
+    const board = boardFor(root);
+    await bindNativeMember(board, { conversationId: randomUUID(), memberId: 'lead', role: 'lead' });
+    const wakes: WakeInput[] = [];
+    const runtime = runtimeFor(() => replyStream(assistantMessage(changes)), wakes);
+    return { root, board, runtime, errors: () => wakes.filter(w => w.kind === 'error') };
+  }
+
+  async function workerGate(runtime: ExternalRuntime, board: TaskBoard) {
+    await runtime.spawn(board, { name: 'worker', modelAlias: 'agent', rolePrompt: 'Author', initialMessage: 'Start.',
+      workspaceMode: 'inherit', autoClaim: false, streamFn: () => replyStream(assistantMessage('Ready.')) });
+    expect((await runtime.wait(board, { memberIds: ['ext:worker'] })).reason).toBe('ready');
+    const internal = runtime as unknown as {
+      boardState(b: TaskBoard): { members: Map<string, unknown> };
+      review: { triggerAutomatedReviewIfConfigured(worker: unknown, id: string, revision: number): Promise<string> };
+    };
+    const worker = internal.boardState(board).members.get('ext:worker');
+    return (task: { id: string; revision: number }) =>
+      internal.review.triggerAutomatedReviewIfConfigured(worker, task.id, task.revision);
+  }
+
+  function manualVerdict(board: TaskBoard, task: { id: string; revision: number }, reviewVerdict: 'approved' | 'changes_requested') {
+    return recordReviewWithPolicy(board, { taskId: task.id, expectedRevision: task.revision, reviewVerdict },
+      { source: 'ui' }, { env: {}, home: board.workspaceRoot });
+  }
+
+  async function resubmit(board: TaskBoard, held: { id: string; revision: number }, round: number) {
+    const pending = await manualVerdict(board, held, 'changes_requested');
+    expect(pending).toMatchObject({ status: 'pending', owner: null, review_rounds: round });
+    const author = { taskId: pending.id, caller: 'ext:worker', callerRole: 'member' as const };
+    const work = await board.updateTask({ ...author, expectedRevision: pending.revision, action: 'claim' });
+    const completed = await board.updateTask({ ...author, expectedRevision: work.revision, action: 'complete', output: resubmittedOutput });
+    if (!('status' in completed)) throw new Error('Expected a completed task');
+    expect(completed).toMatchObject({ status: 'completed', review_status: 'in_review', review_rounds: round, output: resubmittedOutput });
+    return completed;
+  }
+
+  async function seedResubmission(board: TaskBoard, round: number) {
+    const { id, completed } = await claimed(board, 1);
+    const held = await board.recordReviewOutcome({ taskId: id, expectedRevision: completed.revision,
+      reviewStatus: 'changes_requested', reviewRounds: round - 1, reviewOutput: changes,
+      blockReason: 'review_max_rounds_exceeded', manualReviewRequired: true });
+    return resubmit(board, held!, round);
+  }
+
+  it('lets the Lead approve the new delivery after automated exhaustion and a manual change request', async () => {
+    const { board, runtime, errors } = await setup();
+    const trigger = await workerGate(runtime, board);
+    const { id, completed } = await claimed(board, 1);
+    const rework = await board.recordReviewOutcome({ taskId: id, expectedRevision: completed.revision,
+      reviewStatus: 'changes_requested', reviewRounds: 1, reopen: true, reworkOwner: 'ext:worker', reviewOutput: changes });
+    await board.updateTask({ taskId: id, expectedRevision: rework!.revision, action: 'complete', caller: 'ext:worker', output: 'First fix.' });
+    expect((await runtime.recoverReviewTasks(board)).redispatched).toEqual([id]);
+    await expect.poll(() => errors().length).toBe(1);
+    const initial = await board.getTask({ taskId: id });
+    expect(initial).toMatchObject({ status: 'blocked', status_reason: 'review_max_rounds_exceeded',
+      review_eligibility: 'manual_required', review_rounds: 2 });
+
+    const delivered = await resubmit(board, initial, 3);
+    expect(await trigger(delivered)).toBe('deferred');
+    const held = await board.getTask({ taskId: id });
+    expect(held).toMatchObject({ status: 'blocked', status_reason: 'review_max_rounds_exceeded',
+      review_eligibility: 'manual_required', review_rounds: 3, accepted: false, output: resubmittedOutput });
+    expect(held.review_history).toEqual(delivered.review_history);
+    expect(held.review_attempts).toBe(delivered.review_attempts);
+    expect(errors().slice(1)).toMatchObject([{ summary: expect.stringContaining('review this submission manually') }]);
+    await expect(manualVerdict(board, held, 'approved')).resolves.toMatchObject({
+      status: 'completed', accepted: true, review_rounds: 4, output: resubmittedOutput });
+  });
+
+  it('recovers an exhausted in-review submission without redispatching or waking twice', async () => {
+    const { board, runtime, errors } = await setup();
+    const delivered = await seedResubmission(board, 3);
+    const taskId = delivered.id;
+    expect(await runtime.recoverReviewTasks(board, 'observe')).toEqual({ redispatched: [], pending_reviews: [taskId] });
+    expect(await board.getTask({ taskId })).toMatchObject({ revision: delivered.revision, status: 'completed', review_status: 'in_review' });
+    expect(errors()).toEqual([]);
+
+    expect(await runtime.recoverReviewTasks(board)).toEqual({ redispatched: [], pending_reviews: [taskId] });
+    const held = await board.getTask({ taskId, includeReviewText: true });
+    expect(held).toMatchObject({ revision: delivered.revision + 1, status: 'blocked',
+      status_reason: 'review_max_rounds_exceeded', review_eligibility: 'manual_required', review_rounds: 3,
+      output: resubmittedOutput, review_output: expect.stringContaining('review this submission manually') });
+    expect(held.review_history?.at(-1)?.round).toBe(3);
+    expect(held.review_attempts).toBe(delivered.review_attempts);
+    expect(await runtime.recoverReviewTasks(board)).toEqual({ redispatched: [], pending_reviews: [] });
+    expect(errors()).toMatchObject([{ summary: expect.stringContaining(held.review_output!) }]);
+  });
+
+  it.each([9, 10])('preserves the manual round cap when re-completing after round %i', async round => {
+    const { board, runtime, errors } = await setup();
+    const trigger = await workerGate(runtime, board);
+    const delivered = await seedResubmission(board, round);
+    expect(await trigger(delivered)).toBe('deferred');
+    const held = await board.getTask({ taskId: delivered.id });
+    expect(held).toMatchObject({ status: 'blocked', status_reason: 'review_max_rounds_exceeded',
+      review_eligibility: round === 9 ? 'manual_required' : 'not_required', review_rounds: round,
+      accepted: false, output: resubmittedOutput });
+    expect(held.review_history?.at(-1)?.round).toBe(round);
+    if (round === 9) {
+      expect(errors()).toMatchObject([{ summary: expect.stringContaining('review this submission manually') }]);
+      await expect(manualVerdict(board, held, 'approved')).resolves.toMatchObject({ accepted: true, review_rounds: 10 });
+    } else {
+      expect(errors()).toMatchObject([{ summary: expect.stringMatching(/10-round review limit.*action=reopen/u) }]);
+      await expect(manualVerdict(board, held, 'approved')).rejects.toMatchObject({ code: 'TEAM_TASK_BLOCKED' });
+      await expect(board.updateTask({ taskId: held.id, expectedRevision: held.revision, action: 'reopen',
+        caller: 'lead', callerRole: 'lead' })).resolves.toMatchObject({ status: 'pending', review_rounds: 0 });
+    }
+  });
+
+  it('rejects disabling history on a fresh in-review submission with rounds still available', async () => {
+    const board = boardFor(tempRoot());
+    const { id: taskId } = await claimed(board, 1);
+    const before = await board.getTask({ taskId, includeReviewText: true });
+    expect(before).toMatchObject({ status: 'completed', review_status: 'in_review', max_review_rounds: 1 });
+    expect(before.review_rounds ?? 0).toBe(0);
+    const journalPath = join(board.stateDir, board.boardId, 'journal.jsonl');
+    const journalBefore = readFileSync(journalPath, 'utf8');
+    await expect(board.recordReviewOutcome({ taskId, expectedRevision: before.revision,
+      reviewStatus: 'changes_requested', blockReason: 'review_max_rounds_exceeded', manualReviewRequired: true,
+      appendHistory: false })).rejects.toMatchObject({ code: 'TEAM_INVALID_ARGUMENT', details: { field: 'append_history' } });
+    expect(await board.getTask({ taskId, includeReviewText: true })).toEqual(before);
+    expect(readFileSync(journalPath, 'utf8')).toBe(journalBefore);
+  });
+
+  it.each([
+    { manualReviewRequired: false },
+    { blockReason: 'review_interrupted' },
+    { reviewStatus: 'passed' },
+    { reviewRounds: 10 },
+    { reviewVerdict: 'invalid' },
+    { reviewVerdict: 'approved' },
+  ] as const)('rejects an invalid history-free manual hold: %o', async override => {
+    const board = boardFor(tempRoot());
+    const { id: taskId } = await seedResubmission(board, 3);
+    const before = await board.getTask({ taskId, includeReviewText: true });
+    const journalPath = join(board.stateDir, board.boardId, 'journal.jsonl');
+    const journalBefore = readFileSync(journalPath, 'utf8');
+    await expect(board.recordReviewOutcome({ taskId, expectedRevision: before.revision,
+      reviewStatus: 'changes_requested', blockReason: 'review_max_rounds_exceeded', manualReviewRequired: true,
+      appendHistory: false, ...override })).rejects.toMatchObject({ code: 'TEAM_INVALID_ARGUMENT', details: { field: 'append_history' } });
+    expect(await board.getTask({ taskId, includeReviewText: true })).toEqual(before);
+    expect(readFileSync(journalPath, 'utf8')).toBe(journalBefore);
+  });
+
+  it.each([['submit', 'stale'], ['recover', 'stale'], ['submit', 'null'], ['recover', 'null']] as const)(
+    'does not wake the Lead when the %s hold is %s', async (path, result) => {
+      const { root, board, runtime, errors } = await setup();
+      const trigger = path === 'submit' ? await workerGate(runtime, board) : undefined;
+      const delivered = await seedResubmission(board, 3);
+      const taskId = delivered.id;
+      const save = board.recordReviewOutcome.bind(board);
+      const write = vi.spyOn(board, 'recordReviewOutcome').mockImplementationOnce(async input => {
+        if (result === 'null') return null;
+        const peer = boardFor(root);
+        await peer.updateTask({ taskId, expectedRevision: delivered.revision, action: 'reopen', caller: 'lead', callerRole: 'lead' });
+        return save(input); // Real stale-revision failure after the peer won the race.
+      });
+      if (trigger) expect(await trigger(delivered)).toBe('deferred');
+      else expect(await runtime.recoverReviewTasks(board)).toEqual({ redispatched: [], pending_reviews: result === 'null' ? [taskId] : [] });
+      expect(write).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ taskId, expectedRevision: delivered.revision,
+        reviewRounds: 3, manualReviewRequired: true, appendHistory: false }));
+      expect(await board.getTask({ taskId })).toMatchObject(result === 'stale'
+        ? { status: 'pending', revision: delivered.revision + 1 }
+        : { status: 'completed', revision: delivered.revision, review_status: 'in_review' });
+      expect(errors()).toEqual([]);
+    });
 });
 
 function anthropicSse(reason: string, text: string, tool?: { name: string; id: string; args: object }) {
@@ -969,7 +1144,10 @@ describe('1C real anthropic-messages review', () => {
       expect(claim).toBe('in_progress');
       return;
     }
-    expect(task).toMatchObject({ revision: 33, review_rounds: 10, review_attempts: 10, accepted: false, review_status: 'in_review' });
+    expect(task).toMatchObject({ review_rounds: 10, review_attempts: 10, accepted: false,
+      ...(path === 'observe' ? { revision: 33, status: 'completed', review_status: 'in_review', review_eligibility: 'unknown' }
+        : { revision: 34, status: 'blocked', status_reason: 'review_max_rounds_exceeded',
+          review_status: 'changes_requested', review_eligibility: 'not_required' }) });
     expect(task.review_history).toEqual(before.review_history);
     expect(task.review_history?.map(row => row.round)).toEqual([3, 4, 5, 6, 7, 8, 9, 10]);
     expect(check).toMatchObject({ error: 'TEAM_CONFLICT' });
@@ -977,9 +1155,8 @@ describe('1C real anthropic-messages review', () => {
     expect(claim).toBe('TEAM_TASK_BLOCKED');
     expect(wakes.some(w => w.kind === 'completed')).toBe(false);
     expect(reviews).toBe(0);
-    if (path === 'submit') {
-      expect(wakes.filter(w => w.kind === 'error')).toMatchObject([{ summary: expect.stringMatching(/10.*Lead.*reopen/i) }]);
-    } else expect(wakes).toEqual([]);
+    if (path === 'observe') expect(wakes).toEqual([]);
+    else expect(wakes.filter(w => w.kind === 'error')).toMatchObject([{ summary: expect.stringMatching(/10.*Lead.*reopen/i) }]);
   });
 });
 

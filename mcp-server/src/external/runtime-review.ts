@@ -33,6 +33,13 @@ export function reviewerName(taskId: string, round: number, revision: number): s
   return `rev-${taskId.replace(/[^a-z0-9]/giu, "")}-r${round}-v${revision}`;
 }
 
+/** Explains whether the exhausted submission can still be reviewed manually. */
+export function exhaustedReviewReason(taskId: string, revision: number, currentRounds: number): string {
+  return `Automated review rounds for ${taskId}@${revision} are exhausted. ` + (currentRounds < 10
+    ? "Lead can review this submission manually."
+    : "The 10-round review limit has been reached; Lead must use action=reopen to start a new review cycle.");
+}
+
 /** Owns the in-process submission and verdict/retirement gates for automated review. */
 export class RuntimeReview {
   private readonly finalizedReviews = new WeakSet<MemberRecord>();
@@ -248,8 +255,21 @@ export class RuntimeReview {
       // Match redispatch. Equality still allows the final review of a fix.
       const currentRounds = task.review_rounds ?? 0;
       if (currentRounds > maxRounds) {
-        await this.deps.queueWake(worker, "error",
-          `Review of ${taskId}@${completedRevision} is pending after ${currentRounds} rounds. Lead must inspect and use action=reopen to start a new cycle.`);
+        if (task.review_status !== "in_review") {
+          // Legacy submissions have no in_review reservation to settle.
+          await this.deps.queueWake(worker, "error",
+            `Review of ${taskId}@${completedRevision} is pending after ${currentRounds} rounds. Lead must inspect and use action=reopen to start a new cycle.`);
+          return "deferred";
+        }
+        const reason = exhaustedReviewReason(taskId, completedRevision, currentRounds);
+        // This hold does not consume a verdict round. Passing the current round
+        // explicitly keeps the next manual round available (up to the hard cap).
+        const held = await worker.board.recordReviewOutcome({
+          taskId, expectedRevision: completedRevision, reviewStatus: "changes_requested",
+          reviewRounds: currentRounds, reviewOutput: reason, blockReason: TASK_STATUS_REASONS.reviewMaxRoundsExceeded,
+          manualReviewRequired: true, appendHistory: false,
+        });
+        if (held) await this.deps.queueWake(worker, "error", reason);
         return "deferred";
       }
       const name = reviewerName(taskId, currentRounds + 1, task.revision);

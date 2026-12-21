@@ -22,7 +22,7 @@ import type {
 import { errorCodeOf, runtimeError } from "./runtime-errors.js";
 import type { RuntimeMembers } from "./runtime-members.js";
 import { executionSnapshotOf, publicWorkspacePath, statusOf, statusToExecution } from "./runtime-projection.js";
-import { reviewerName, type RuntimeReview } from "./runtime-review.js";
+import { exhaustedReviewReason, reviewerName, type RuntimeReview } from "./runtime-review.js";
 import {
   MEMBER_ID_PREFIX, MEMBER_KILLED_REASON, ORPHAN_REVIEW_WORKER_PREFIX,
   collectTaskRefs, ensureDirectory, nowIso, samePath, userMessage,
@@ -244,7 +244,24 @@ export class RuntimeRecovery {
           continue;
         }
         const maxRounds = Math.min(3, task.max_review_rounds ?? policy?.maxReviewRounds ?? 0);
-        if (unknown || !policy || maxRounds <= 0 || currentRounds > maxRounds) {
+        if (unknown || !policy || maxRounds <= 0) {
+          pending_reviews.push(task.id);
+          continue;
+        }
+        if (currentRounds > maxRounds) {
+          // The scan only admits in_review submissions. Preserve the current round:
+          // this hold does not consume another manual verdict round.
+          const reason = exhaustedReviewReason(task.id, task.revision, currentRounds);
+          try {
+            const held = await board.recordReviewOutcome({
+              taskId: task.id, expectedRevision: task.revision, reviewStatus: "changes_requested",
+              reviewRounds: currentRounds, reviewOutput: reason, blockReason: TASK_STATUS_REASONS.reviewMaxRoundsExceeded,
+              manualReviewRequired: true, appendHistory: false,
+            });
+            if (held) await this.deps.queueWake({ state, memberId, redact: state.redact }, "error", reason);
+          } catch (error) {
+            if (error instanceof TeamError && error.code === "TEAM_TASK_STALE_REVISION") continue;
+          }
           pending_reviews.push(task.id);
           continue;
         }

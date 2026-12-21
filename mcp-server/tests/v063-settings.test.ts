@@ -273,8 +273,8 @@ function policyFixture() {
   return { policy, state, control, turns, increment, scope, applySurfaceStyle, callServerTool };
 }
 
-function appearanceFixture() {
-  const base = mount();
+function appearanceFixture(storage?: Map<string, string>) {
+  const base = mount(storage);
   base.doc.body = new Control("body", base.doc);
   const themeModeButtons = [new Control("button", base.doc), new Control("button", base.doc), new Control("button", base.doc)];
   themeModeButtons.forEach((button, index) => { button.dataset.themeChoice = ["host", "light", "dark"][index]!; });
@@ -287,6 +287,40 @@ function appearanceFixture() {
   const view = base.views.createAppearanceView(ctx);
   return { ...base, view, appearanceButtons, themeModeButtons };
 }
+
+it("persists the local artifact copy format and mirrors storage changes", () => {
+  const storage = new Map<string, string>();
+  const f = appearanceFixture(storage);
+  const key = f.views.ARTIFACT_PATH_COPY_MODE_KEY;
+  const select = f.control("artifactPathCopyMode");
+  expect(select.value).toBe("relative");
+  select.value = "absolute";
+  select.fire("change");
+  expect(f.state.artifactPathCopyMode).toBe("absolute");
+  expect(storage.get(key)).toBe("absolute");
+  expect(f.callServerTool).not.toHaveBeenCalled();
+  const reopened = appearanceFixture(storage);
+  expect(reopened.control("artifactPathCopyMode").value).toBe("absolute");
+  reopened.view.disposeAppearance();
+
+  const storageEvent = (key: string | null, newValue: string | null) => {
+    for (const listener of f.storageEvents) listener({ key, newValue });
+  };
+  storage.set(key, "relative");
+  storageEvent(key, "relative");
+  expect(select.value).toBe("relative");
+  storage.set(key, "absolute");
+  storageEvent(key, "absolute");
+  expect(select.value).toBe("absolute");
+  storage.clear();
+  storageEvent(null, null);
+  expect(select.value).toBe("relative");
+  expect(f.state.artifactPathCopyMode).toBe("relative");
+  storage.set(key, "invalid");
+  expect(f.views.readArtifactPathCopyMode()).toBe("relative");
+  f.view.disposeAppearance();
+  expect(f.storageEvents.size).toBe(0);
+});
 
 describe("appearance view reconciles the first-frame surface style with the backend", () => {
   it("adopts the effective global style once per board and keeps an explicit local choice", async () => {
@@ -611,10 +645,14 @@ type SettingsViews = {
   createMemberView: (ctx: unknown, actions: unknown) => { renderMemberView(force?: boolean): void; syncComposerDraft(): void };
   createAvatarSettingsPanel: (options: unknown) => { setContext(context: unknown): void; dispose(): void; isBusy(): boolean };
   createAppearanceView: (ctx: unknown) => { calibrateSurfaceStyle(): Promise<void>; disposeAppearance(): void };
+  ARTIFACT_PATH_COPY_MODE_KEY: string;
+  readArtifactPathCopyMode(): "relative" | "absolute";
 };
 
-function mount() {
+function mount(storage?: Map<string, string>) {
   const doc = createFakeDocument();
+  type StorageListener = (event: { key: string | null; newValue: string | null }) => void;
+  const storageEvents = new Set<StorageListener>();
   const copy = vi.fn(async (_path: string) => {});
   const setWindowTimeout = vi.fn(() => 0);
   const context = {
@@ -623,9 +661,15 @@ function mount() {
     Element: Control,
     HTMLDialogElement: Control,
     window: {
-      setTimeout: setWindowTimeout, clearTimeout() {}, addEventListener() {}, removeEventListener() {},
-      localStorage: undefined,
+      setTimeout: setWindowTimeout, clearTimeout() {},
+      addEventListener(name: string, listener: StorageListener) {
+        if (name === "storage") storageEvents.add(listener);
+      },
+      removeEventListener(name: string, listener: StorageListener) {
+        if (name === "storage") storageEvents.delete(listener);
+      },
     },
+    localStorage: storage ? { getItem: (key: string) => storage.get(key) ?? null, setItem: (key: string, value: string) => storage.set(key, value) } : undefined,
     navigator: { clipboard: { writeText: copy } },
     matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
     MutationObserver: class { observe() {} disconnect() {} takeRecords() { return []; } },
@@ -658,6 +702,7 @@ function mount() {
   const callServerTool = vi.fn<(...args: unknown[]) => Promise<unknown>>();
   const state: Record<string, unknown> = {
     token: "a", statusKind: "none", standaloneMember: null, sidecarBridge: null, availableModelAliases: [],
+    artifactPathCopyMode: views.readArtifactPathCopyMode(),
     showManualWorktreeMerge: false, boardId: "b", workspaceRoot: "/w",
     memberTab: "conversation", selectedNodeId: "n", surface: "member", selectedTaskId: "t", drawerOpen: true,
     drafts: {}, draftVersions: {}, relayDrafts: {}, relayDraftVersions: {},
@@ -671,7 +716,7 @@ function mount() {
     findTask: (id: string) => (state.snapshot as { tasks: Array<Record<string, unknown>> }).tasks.find(task => task.id === id) ?? null,
     app: { sendMessage: callServerTool, getHostCapabilities: () => ({ message: { text: {} } }) },
   };
-  return { ctx, state, views, control, doc, copy, callServerTool, setWindowTimeout };
+  return { ctx, state, views, control, doc, copy, callServerTool, setWindowTimeout, storageEvents };
 }
 
 describe("E2-7 settings action lifetime", () => {
@@ -993,8 +1038,7 @@ describe("member actions follow the live can_continue capability and keep the co
     });
     expect(actions.text).toContain("继续执行（+45 轮）");
     expect(actions.text).toContain("compaction_failed");
-    expect(actions.text).toContain("需要 Lead 明确追加 Token 额度");
-    expect(actions.text).toContain("本页不会自动增加预算");
+    expect(actions.text).toContain("Token 预算已耗尽，请由 Lead 追加额度。");
     const continueButton = actionControls("continue")[0]!;
     continueButton.fire("click");
     await flush();
@@ -1003,15 +1047,17 @@ describe("member actions follow the live can_continue capability and keep the co
     });
   });
 
-  it("explains an exhausted cost budget without offering an automatic grant", () => {
-    const { actions, actionControls } = memberFixture({
+  it("distinguishes confirmed cost exhaustion from an unknown cost block without offering a grant", () => {
+    const node = {
       id: "ext:alice", kind: "external", label: "Alice", state: "blocked",
       block_reason: "budget_limit_reached", can_message: true, budget_exhausted: ["cost"],
-    });
-    expect(actions.text).toContain("费用预算已耗尽");
-    expect(actions.text).toContain("需要 Lead 明确追加美元额度");
-    expect(actions.text).toContain("无法计价时先核实费用来源");
-    expect(actionControls("continue")).toHaveLength(0);
+    };
+    const exhausted = memberFixture({ ...node, budget_cost_reason: "exhausted" });
+    expect(exhausted.actions.text).toContain("费用预算已耗尽，请由 Lead 追加额度。");
+    expect(exhausted.actionControls("continue")).toHaveLength(0);
+    const unknown = memberFixture(node);
+    expect(unknown.actions.text).toContain("无法计价时先核实费用来源");
+    expect(unknown.actionControls("continue")).toHaveLength(0);
   });
 
   it("keeps the focused composer draft and disables stale actions when capabilities are revoked", () => {
@@ -2778,7 +2824,7 @@ describe("OBS-03a previews unsaved runtime-policy drafts per role", () => {
       expectRoleEstimate(f.preview, "编程", { initial: values.defaultMaxTurns, maxContinues: values.maxAutoContinues, increment: values.continueTurnIncrement, cap: values.autoContinueMaxTotalTurns, ...example.programming });
       expectRoleEstimate(f.preview, "只读", { initial: values.readOnlyMaxTurns, maxContinues: values.maxAutoContinues, increment: values.continueTurnIncrement, cap: values.autoContinueMaxTotalTurns, ...example.readOnly });
       const text = previewText(f.preview);
-      expect(text).toContain("含未保存草稿");
+      expect(text).toContain("当前预览：全局作用域基础策略");
       expect(text).not.toContain("有未保存的改动");
       expect(f.callServerTool).toHaveBeenCalledTimes(1);
     });
@@ -2917,17 +2963,17 @@ describe("OBS-03a previews unsaved runtime-policy drafts per role", () => {
     expectRoleEstimate(f.preview, "编程", { initial: 60, maxContinues: 2, increment: 30, cap: 120, expected: 2 });
   });
 
-  it("marks the draft as only a turn-count estimate while approval is unobservable", async () => {
+  it("shows the turn estimate without approval commentary when approval is unavailable", async () => {
     const f = estimatePolicyFixture();
     await f.policy.loadRuntimePolicy();
     const text = previewText(f.preview);
-    expect(text).toContain("审批状态不可观测");
-    expect(text).toContain("仅按轮数估算");
+    expect(text).not.toContain("审批状态不可观测");
+    expect(text).toContain("用满首窗后预计可追加");
     expect(text).not.toContain("严格审批");
     expectRoleEstimate(f.preview, "编程", { initial: 60, maxContinues: 2, increment: 30, cap: 120, expected: 2 });
     delete f.state.approval;
     await f.policy.loadRuntimePolicy();
-    expect(previewText(f.preview)).toContain("仅按轮数估算");
+    expect(previewText(f.preview)).toContain("用满首窗后预计可追加");
     expect(previewText(f.preview)).not.toContain("严格审批");
   });
 
@@ -2939,7 +2985,7 @@ describe("OBS-03a previews unsaved runtime-policy drafts per role", () => {
     expect(text).toContain("严格审批");
     expect(text).toContain("Leader 自动续跑会被拒绝");
     expect(text).not.toContain("审批状态不可观测");
-    expect(text).toContain("仅按轮数估算");
+    expect(text).toContain("用满首窗后预计可追加");
   });
 
   it("previews only the selected scope base policy and never claims a model final quota", async () => {
@@ -2956,10 +3002,7 @@ describe("OBS-03a previews unsaved runtime-policy drafts per role", () => {
     expectRoleEstimate(f.preview, "只读", { initial: 120, maxContinues: 2, increment: 30, cap: 120, expected: 0, minCap: 180 });
     expect(text).toContain("全局作用域");
     expect(text).toContain("作用域基础策略");
-    expect(text).toContain("含未保存草稿");
-    expect(text).toContain("仅按轮数估算");
-    expect(text).toContain("不代表某个模型或成员的最终额度");
-    expect(text).toContain("累计上限不会截短初始额度");
+    expect(text).toContain("当前预览：全局作用域基础策略");
     expect(text).not.toContain("1000");
     f.scope.value = "workspace";
     f.scope.fire("change");
@@ -3099,7 +3142,7 @@ describe("OBS-03a preview refreshes when approval state arrives or changes", () 
   const strictApprovalResponse = { structuredContent: { mode: "strict", workspace_mode: "strict", global_mode: "strict", source: "default", sidecar_enabled: false } };
   const followHostApprovalResponse = { structuredContent: { mode: "follow-host", workspace_mode: "follow-host", global_mode: "follow-host", source: "default", sidecar_enabled: false } };
 
-  it("replaces the unobservable note with the strict warning when approval arrives after the policy", async () => {
+  it("adds the strict warning when approval arrives after the policy", async () => {
     const f = orchestrationPolicyFixture();
     const policyGate = deferred();
     const approvalGate = deferred();
@@ -3114,7 +3157,7 @@ describe("OBS-03a preview refreshes when approval state arrives or changes", () 
     await loadingPolicy;
     await flush();
     let text = previewText(f.preview);
-    expect(text).toContain("审批状态不可观测");
+    expect(text).not.toContain("审批状态不可观测");
     expect(text).not.toContain("严格审批");
     approvalGate.resolve(strictApprovalResponse);
     await loadingApproval;
@@ -3164,7 +3207,7 @@ describe("OBS-03a preview refreshes when approval state arrives or changes", () 
     const text = previewText(f.preview);
     expect(text).not.toContain("严格审批");
     expect(text).not.toContain("审批状态不可观测");
-    expect(text).toContain("仅按轮数估算");
+    expect(text).toContain("用满首窗后预计可追加");
     expect(f.callServerTool.mock.calls.filter(call => call[0] === "team_ui_runtime_policy_get")).toHaveLength(policyReads);
   });
 });
@@ -3329,8 +3372,8 @@ describe("OBS-03a preserves the latest authoritative approval preview", () => {
 
   function expectOnlyTurnEstimate(preview: Control) {
     const text = previewText(preview);
-    expect.soft(text).toContain("仅按轮数估算");
-    expect.soft(text).toContain("审批状态不可观测");
+    expect.soft(text).toContain("用满首窗后预计可追加");
+    expect.soft(text).not.toContain("审批状态不可观测");
     expect.soft(text).not.toContain("严格审批");
   }
 
@@ -3416,7 +3459,7 @@ describe("OBS-03a preserves the latest authoritative approval preview", () => {
     const text = previewText(f.preview);
     expect(text).not.toContain("严格审批");
     expect(text).not.toContain("审批状态不可观测");
-    expect(text).toContain("仅按轮数估算");
+    expect(text).toContain("用满首窗后预计可追加");
   });
 });
 
@@ -3567,7 +3610,6 @@ describe("OBS-03a settings reentry and shared approval writes", () => {
   const oldToken = "a".repeat(43);
   const newToken = "b".repeat(43);
   const strictWarning = "Leader 自动续跑会被拒绝";
-  const unknownApproval = "审批状态不可观测";
   type ReadOrder = "read-first" | "write-first" | "stale-in-flight";
 
   function boardCoordinator(f: ReturnType<typeof lifecycleFixture>) {
@@ -3654,7 +3696,7 @@ describe("OBS-03a settings reentry and shared approval writes", () => {
     const startSave = async (scope: Scope = "global", exposedRoot = "/w") => {
       installBoard("A", oldToken, exposedRoot);
       await f.visit("orchestration");
-      expect(previewText(f.preview)).not.toContain(unknownApproval);
+      expect(block.text).toContain("当前生效：");
       if (scope === "workspace") {
         expect(workspaceButton()?.disabled).toBe(false);
         workspaceButton()!.click();
@@ -3703,13 +3745,13 @@ describe("OBS-03a settings reentry and shared approval writes", () => {
     f.followUpRead.resolve(undefined);
     await flush();
     const text = previewText(f.preview);
-    expect(text).toContain("仅按轮数估算");
+    expect(text).toContain("用满首窗后预计可追加");
     if (order === "write-first") expect.soft(text).toContain(strictWarning);
-    if (failRefresh) expect.soft(text).toContain(unknownApproval);
-    if (text.includes(unknownApproval)) {
+    const hasEffectiveMode = !f.block.hidden && f.block.text.includes("当前生效：");
+    if (failRefresh) expect.soft(hasEffectiveMode).toBe(false);
+    if (!hasEffectiveMode) {
       expect(text).not.toContain(strictWarning);
-      const saysUnconfirmed = /未确认|不可观测|未知|无法读取|读取中|正在读取|刷新中|同步中/u.test(f.note.text);
-      expect(f.block.hidden || !f.block.text.includes("当前生效：") || saysUnconfirmed).toBe(true);
+      expect(f.strictButton()?.getAttribute("aria-pressed")).not.toBe("true");
     } else {
       expect.soft(f.confirmedByNewRead(), "a known approval preview requires a fresh read using B's token").toBe(true);
       expect.soft(f.strictButton()?.getAttribute("aria-pressed")).toBe("true");
@@ -3764,14 +3806,13 @@ describe("OBS-03a settings reentry and shared approval writes", () => {
     expect.soft(calls("team_ui_approval_save")).toEqual(writes);
     expect.soft(f.note.textContent).toBe("正在保存…");
     expect.soft(followHost()?.disabled).toBe(true);
-    expect.soft(previewText(f.preview)).toContain(unknownApproval);
     expect.soft(previewText(f.preview)).not.toContain(strictWarning);
 
     f.newBoardWrite.resolve(outcome);
     await flush();
     // Both settlements must drain the queued read. Hold its reply to rule out either SAVE reply as proof.
     expect.soft(calls("team_ui_approval_get")).toEqual([...initialReads, readB]);
-    expect.soft(previewText(f.preview)).toContain(unknownApproval);
+    expect.soft(previewText(f.preview)).not.toContain(strictWarning);
     f.followUpRead.resolve(undefined);
     await flush();
 
@@ -3781,7 +3822,6 @@ describe("OBS-03a settings reentry and shared approval writes", () => {
     expect.soft(workspace()?.getAttribute("aria-pressed")).toBe("true");
     expect.soft(followHost()?.getAttribute("aria-pressed")).toBe(String(savedOverride));
     expect.soft(f.block.text).toContain(savedOverride ? "当前生效：跟随宿主（工作区）" : "当前生效：严格（全局）");
-    expect.soft(text).not.toContain(unknownApproval);
     expect.soft(text.includes(strictWarning)).toBe(!savedOverride);
     expect(calls("team_ui_approval_save")).toEqual(writes);
   });
@@ -3827,8 +3867,7 @@ describe("OBS-03a settings reentry and shared approval writes", () => {
     expect.soft(f.confirmedByNewRead("workspace")).toBe(sameWorkspace);
     expect.soft(f.block.text).toContain(sameWorkspace ? "当前生效：严格（工作区）" : "当前生效：跟随宿主（全局）");
     const text = previewText(f.preview);
-    expect.soft(text).toContain("仅按轮数估算");
-    expect.soft(text).not.toContain(unknownApproval);
+    expect.soft(text).toContain("用满首窗后预计可追加");
     expect.soft(text.includes(strictWarning)).toBe(sameWorkspace);
     expect(f.callServerTool.mock.calls.filter(call => call[0] === "team_ui_approval_save")).toEqual([
       ["team_ui_approval_save", { view_token: oldToken, scope: "workspace", mode: "strict" }],

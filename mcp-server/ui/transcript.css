@@ -565,6 +565,60 @@
   font-family: var(--tr-mono);
   font-size: 11.5px;
 }
+.md-table-wrap {
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+}
+.md-table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: start;
+}
+.md-table :is(th, td) {
+  padding: 5px 9px;
+  border: 1px solid var(--tr-line);
+  text-align: inherit;
+  vertical-align: top;
+}
+.md-table th { background: var(--tr-raised); }
+.md-table [data-align="left"] { text-align: left; }
+.md-table [data-align="center"] { text-align: center; }
+.md-table [data-align="right"] { text-align: right; }
+.md-table-wrap.md-compact :is(th, td) { padding: 3px 6px; }
+.md-del {
+  text-decoration: line-through;
+  opacity: 0.78;
+}
+.md-task-item {
+  position: relative;
+  list-style: none;
+}
+.md-task-box {
+  position: absolute;
+  inset-inline-start: -15px;
+  top: 0.35em;
+  display: grid;
+  place-items: center;
+  box-sizing: border-box;
+  width: 11px;
+  height: 11px;
+  border: 1px solid var(--tr-muted);
+  border-radius: 3px;
+}
+.md-task-box[data-checked="true"] {
+  border-color: var(--tr-green);
+  color: var(--tr-green);
+  background: color-mix(in srgb, var(--tr-green) 15%, transparent);
+}
+.md-task-box[data-checked="true"]::after {
+  content: "";
+  width: 3px;
+  height: 5px;
+  border: solid currentColor;
+  border-width: 0 1px 1px 0;
+  transform: translateY(-1px) rotate(45deg);
+}
 
 /* ── Latest-activity preview: compact cards used by member overviews and any
    panel that previews a transcript before opening the full conversation. */

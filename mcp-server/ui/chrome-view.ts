@@ -97,11 +97,6 @@ export function createChromeView(ctx: ViewContext, actions: {
     if (cacheWrite > 0) addMetric(t("chrome.stats.cacheWrite"), compactTokens(cacheWrite) + " tok");
     frag.append(grid);
 
-    const costNote = el("div", "empty-note");
-    costNote.textContent = t("chrome.stats.costNote")
-      + (snapshot?.totals?.cost_partial ? " " + t("chrome.stats.partialCostNote") : "");
-    frag.append(costNote);
-
     let toggle: HTMLButtonElement | undefined;
     if (byModel.length > 0) {
       const basis = snapshot?.totals?.share_basis ?? (totalCost === null ? "tokens" : "cost");

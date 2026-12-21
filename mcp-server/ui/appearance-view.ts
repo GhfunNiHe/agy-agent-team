@@ -1,6 +1,7 @@
 import { t } from "./i18n/index.js";
 import { applyDocumentTheme, applyHostStyleVariables, type McpUiHostContext } from "@modelcontextprotocol/ext-apps";
-import { type ViewContext, type ThemeMode, store, SURFACE_STYLE_KEY, THEME_KEY } from "./view-context.js";
+import { type ViewContext, type ThemeMode, type ArtifactPathCopyMode, readArtifactPathCopyMode, store, ARTIFACT_PATH_COPY_MODE_KEY, SURFACE_STYLE_KEY, THEME_KEY } from "./view-context.js";
+import { refreshReaderCopy } from "./reading-mode.js";
 import { LiquidGlassEngine, type UiSurfaceStyle } from "./liquid-glass.js";
 import { setText } from "./view-utils.js";
 import { boardDraftKey } from "./draft-stash.js";
@@ -21,7 +22,7 @@ export function createAppearanceView(ctx: ViewContext) {
   let hostContext: McpUiHostContext | undefined;
   let appliedVariables = new Set<string>();
   let themeMutationObserver: MutationObserver | null = null;
-  const manualWorktreeToggle = elements.manualWorktreeToggle;
+  const { manualWorktreeToggle, artifactPathCopyMode } = elements;
   let stopManualWorktreeWatch: (() => void) | null = null;
 
   /** Resolve CSS colors with the browser; compute WCAG relative luminance from one pixel. */
@@ -168,6 +169,25 @@ export function createAppearanceView(ctx: ViewContext) {
     state.liquidGlass?.syncPill(elements.themeModeSwitch);
   }
 
+  function applyArtifactPathCopyMode(mode: ArtifactPathCopyMode): void {
+    state.artifactPathCopyMode = mode;
+    artifactPathCopyMode.value = mode;
+    elements.drawerPanel.querySelectorAll<HTMLElement>(".artifact-path").forEach(refreshReaderCopy);
+  }
+
+  function onArtifactPathCopyChange(): void {
+    const mode = artifactPathCopyMode.value;
+    if (mode !== "relative" && mode !== "absolute") return;
+    applyArtifactPathCopyMode(mode);
+    store(ARTIFACT_PATH_COPY_MODE_KEY, mode);
+  }
+
+  function onArtifactPathCopyStorage(event: StorageEvent): void {
+    if (event.key === null || event.key === ARTIFACT_PATH_COPY_MODE_KEY) {
+      applyArtifactPathCopyMode(readArtifactPathCopyMode());
+    }
+  }
+
   function syncManualWorktreeUi(): void {
     manualWorktreeToggle.checked = state.showManualWorktreeMerge === true;
   }
@@ -305,6 +325,9 @@ export function createAppearanceView(ctx: ViewContext) {
   manualWorktreeToggle.addEventListener("change", () => {
     applyManualWorktreePreference(manualWorktreeToggle.checked === true, true);
   });
+  artifactPathCopyMode.value = state.artifactPathCopyMode;
+  artifactPathCopyMode.addEventListener("change", onArtifactPathCopyChange);
+  window.addEventListener("storage", onArtifactPathCopyStorage);
   stopManualWorktreeWatch = watchManualWorktreePreference((enabled) => {
     if (state.destroyed) return;
     applyManualWorktreePreference(enabled, false);
@@ -375,6 +398,8 @@ export function createAppearanceView(ctx: ViewContext) {
     disposeGlass();
     stopManualWorktreeWatch?.();
     stopManualWorktreeWatch = null;
+    artifactPathCopyMode.removeEventListener("change", onArtifactPathCopyChange);
+    window.removeEventListener("storage", onArtifactPathCopyStorage);
     systemScheme.removeEventListener("change", applyTheme);
     themeMutationObserver?.disconnect();
     themeMutationObserver = null;

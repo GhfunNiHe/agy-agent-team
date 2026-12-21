@@ -422,9 +422,7 @@ describe("member reading modes", () => {
     expect(text).toContain("Leader");
     expect(text).toMatch(/(?:固定|默认)[^。；0-9]{0,24}[+＋]?3[ ]*轮/u);
     expect(text).toMatch(/超出|超过|不能|不可/u);
-    expect(text).toContain("手动");
-    expect(text).toContain("严格审批");
-    expect(text).toMatch(/来源[^。；]{0,12}(?:未知|未提供|未上报|无证据)/u);
+    expect(text).toContain("25 + 3 = 28，超过累计上限 26 轮");
 
     const grant = actions.querySelectorAll("[data-member-action]").find(c => c.dataset.memberAction === "continue");
     expect(grant?.disabled).toBe(false);
@@ -497,7 +495,7 @@ describe("member reading modes", () => {
     expect(head.textContent).toContain("当前窗口 200 / 200 轮");
     expect(head.textContent).toContain("累计已用 250 轮");
     expect(body.textContent).toMatch(/250 [+] 30 = 280，超过累计上限 260/u);
-    expect(body.textContent).toContain("当前审批模式未上报");
+    expect(body.textContent).not.toContain("当前审批模式未上报");
     const grant = actions.querySelectorAll("[data-member-action]").find(c => c.dataset.memberAction === "continue");
     expect(grant?.disabled).toBe(false);
     grant!.fire("click");
@@ -825,7 +823,7 @@ describe("member reading modes", () => {
       expect.soft(unpricedText).toMatch(/(?:提额|(?:提高|增加|追加)[^。；]{0,8}(?:额度|上限))[^。；]{0,12}(?:不能|不会|无法)[^。；]{0,8}(?:解除|恢复|继续|续跑)/u);
       expect.soft(unpricedText).not.toContain("费用预算已耗尽");
       expect.soft(paidText).toContain("费用预算已耗尽");
-      expect.soft(paidText).toContain("需要 Lead 明确追加美元额度");
+      expect.soft(paidText).toContain("请由 Lead 追加额度");
       expect.soft(paidText).not.toBe(unpricedText);
       expect(render(project(resumed))).not.toContain("费用预算已耗尽");
 
