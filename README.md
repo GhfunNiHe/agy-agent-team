@@ -237,7 +237,7 @@ These scripts do not replace real host loading, real model calls, or long-durati
 
 </details>
 
-For contribution guidelines, branches and worktrees, CI, packaging, and release workflows, see `CONTRIBUTING.md` (English) or `i18n/zh-CN/CONTRIBUTING.md` (Simplified Chinese) in the source repository; the 1.1.1 release notes are in `RELEASE-NOTES-v1.1.1.md`, with previous notes in `RELEASE-NOTES-v1.1.0.md`, `RELEASE-NOTES-v1.0.2.md`, `RELEASE-NOTES-v1.0.1.md`, and `RELEASE-NOTES-v1.0.0.md` (these files are not distributed in the prebuilt ZIP or tar.gz); formal releases require separate authorization.
+For contribution guidelines, branches and worktrees, CI, packaging, and release workflows, see `CONTRIBUTING.md` (English) or `i18n/zh-CN/CONTRIBUTING.md` (Simplified Chinese) in the source repository (not distributed in the prebuilt ZIP or tar.gz). Version history and release notes live in [CHANGELOG.md](CHANGELOG.md) and [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases); formal releases require separate authorization.
 
 ## Documentation and license
 
