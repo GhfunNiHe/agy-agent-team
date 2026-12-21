@@ -237,7 +237,7 @@ node scripts/smoke-reading.mjs             # 速览、全屏、Diff、排版和�
 
 </details>
 
-贡献指南、分支与工作树规范、CI、打包与发布流程见源码仓库中的 `CONTRIBUTING.md`（英文）与 `i18n/zh-CN/CONTRIBUTING.md`（中文）；1.1.1 发行说明见 `RELEASE-NOTES-v1.1.1.md`，旧版发行说明见 `RELEASE-NOTES-v1.1.0.md`、`RELEASE-NOTES-v1.0.2.md`、`RELEASE-NOTES-v1.0.1.md` 和 `RELEASE-NOTES-v1.0.0.md`（这些文件仅保存在源码仓库，不随预构建 ZIP 或 tar.gz 分发）；正式发布需单独授权。
+贡献指南、分支与工作树规范、CI、打包与发布流程见源码仓库中的 `CONTRIBUTING.md`（英文）与 `i18n/zh-CN/CONTRIBUTING.md`（中文，不随预构建 ZIP 或 tar.gz 分发）。版本历史与各版发行说明见 [更新日志](CHANGELOG.md) 与 [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases)；正式发布需单独授权。
 
 ## 文档与许可
 

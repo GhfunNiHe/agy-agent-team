@@ -144,7 +144,7 @@ python -B scripts/verify_release.py --assets artifacts/release
 - 两个归档分别解包到 `.tmp/package-*/plugin` 校验清单、条目类型与内容，并各自调用独立 MCP 握手（共两次）；全部通过后统一写入四件。发布前拒绝覆盖任一已存在的同名输出；写入失败或冲突时只回滚本次已创建的文件，不触碰已有文件。`--output` 默认是 `artifacts/release`，必须选用独立、专用的产物目录，不要用项目 `.tmp` 暂存根或任何暂存目录本身（打包与握手分别在 `.tmp` 下创建 `package-*`、`mcp-*` 暂存目录）。复用含其他文件的目录时，脚本只拒绝覆盖同名输出，不会清除原有文件，且 `verify_release.py --assets` 会因目录不是恰好四件而拒绝；CI 与发布应各自使用独立、专用的新目录。
 - 握手入口为 `node scripts/verify-mcp.mjs <插件根绝对路径>`，由 Python 打包脚本调用；它自行创建隔离环境，校验包内版本和配置，不依赖开发 checkout 的依赖、真实凭据或线上服务。
 - `python -B scripts/verify_release.py --assets <产物目录>` 另行只读核对：目录恰好四件普通文件、两份 `.sha256` 的精确校验行、gzip 与 ZIP 校验、两个归档解包后的路径集合与逐文件字节一致。缺省标签取当前检出 `package.json` 的 `v<version>`；传入 `--github-output FILE` 时追加 `zip_sha256` 与 `tar_sha256`。CI 的 `verify` job 与 Release 的 `validate` job 都在打包后立即执行它。
-- 插件 ZIP 与 tar.gz 按同一白名单只收必需的分发文件，不含 `CONTRIBUTING.md`、`i18n/zh-CN/CONTRIBUTING.md`、`RELEASE-NOTES-v1.0.0.md`、测试、`.git/`、嵌套 checkout、依赖、缓存或验证残留。两种语言的贡献指南与发行说明仅随源码分发。
+- 插件 ZIP 与 tar.gz 按同一白名单只收必需的分发文件，不含 `CONTRIBUTING.md`、`i18n/zh-CN/CONTRIBUTING.md`、测试、`.git/`、嵌套 checkout、依赖、缓存或验证残留。两种语言的贡献指南仅随源码分发；各版本发行说明随 GitHub Releases 与 `CHANGELOG.md` 维护。
 
 ### 发布与手动演练（信任前置条件）
 
