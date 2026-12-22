@@ -1,4 +1,24 @@
-import { getBuiltinModels, type BuiltinProvider } from "@earendil-works/pi-ai/providers/all";
+import type { Api, Model } from "@earendil-works/pi-ai";
+import { ANTHROPIC_MODELS } from "@earendil-works/pi-ai/providers/anthropic.models";
+import { CEREBRAS_MODELS } from "@earendil-works/pi-ai/providers/cerebras.models";
+import { CLOUDFLARE_AI_GATEWAY_MODELS } from "@earendil-works/pi-ai/providers/cloudflare-ai-gateway.models";
+import { DEEPSEEK_MODELS } from "@earendil-works/pi-ai/providers/deepseek.models";
+import { FIREWORKS_MODELS } from "@earendil-works/pi-ai/providers/fireworks.models";
+import { GOOGLE_MODELS } from "@earendil-works/pi-ai/providers/google.models";
+import { GROQ_MODELS } from "@earendil-works/pi-ai/providers/groq.models";
+import { HUGGINGFACE_MODELS } from "@earendil-works/pi-ai/providers/huggingface.models";
+import { KIMI_CODING_MODELS } from "@earendil-works/pi-ai/providers/kimi-coding.models";
+import { MINIMAX_CN_MODELS } from "@earendil-works/pi-ai/providers/minimax-cn.models";
+import { MINIMAX_MODELS } from "@earendil-works/pi-ai/providers/minimax.models";
+import { MISTRAL_MODELS } from "@earendil-works/pi-ai/providers/mistral.models";
+import { MOONSHOTAI_CN_MODELS } from "@earendil-works/pi-ai/providers/moonshotai-cn.models";
+import { NVIDIA_MODELS } from "@earendil-works/pi-ai/providers/nvidia.models";
+import { OPENAI_MODELS } from "@earendil-works/pi-ai/providers/openai.models";
+import { OPENROUTER_MODELS } from "@earendil-works/pi-ai/providers/openrouter.models";
+import { TOGETHER_MODELS } from "@earendil-works/pi-ai/providers/together.models";
+import { VERCEL_AI_GATEWAY_MODELS } from "@earendil-works/pi-ai/providers/vercel-ai-gateway.models";
+import { XAI_MODELS } from "@earendil-works/pi-ai/providers/xai.models";
+import { ZAI_MODELS } from "@earendil-works/pi-ai/providers/zai.models";
 import type { ReasoningEffort } from "./config.js";
 
 import { uiI18n, type UiI18nDescriptor } from "../ui/display-helpers.js";
@@ -40,6 +60,31 @@ const GATEWAY = "聚合网关";
 const LOCAL = "本地推理";
 const COMPLETIONS = "openai-completions";
 
+type PiChatModel = Pick<Model<Api>, "id" | "name" | "contextWindow" | "maxTokens" | "reasoning">;
+const PI_CHAT_MODELS = {
+  anthropic: ANTHROPIC_MODELS,
+  cerebras: CEREBRAS_MODELS,
+  "cloudflare-ai-gateway": CLOUDFLARE_AI_GATEWAY_MODELS,
+  deepseek: DEEPSEEK_MODELS,
+  fireworks: FIREWORKS_MODELS,
+  google: GOOGLE_MODELS,
+  groq: GROQ_MODELS,
+  huggingface: HUGGINGFACE_MODELS,
+  "kimi-coding": KIMI_CODING_MODELS,
+  minimax: MINIMAX_MODELS,
+  "minimax-cn": MINIMAX_CN_MODELS,
+  mistral: MISTRAL_MODELS,
+  "moonshotai-cn": MOONSHOTAI_CN_MODELS,
+  nvidia: NVIDIA_MODELS,
+  openai: OPENAI_MODELS,
+  openrouter: OPENROUTER_MODELS,
+  together: TOGETHER_MODELS,
+  "vercel-ai-gateway": VERCEL_AI_GATEWAY_MODELS,
+  xai: XAI_MODELS,
+  zai: ZAI_MODELS,
+};
+type PiProvider = keyof typeof PI_CHAT_MODELS;
+
 // Pi names need not match the user-facing preset (or come with the same URL).
 // Only use its static chat model IDs, labels, and capabilities; never import its auth.
 const DEFINITIONS = [
@@ -75,15 +120,16 @@ const DEFINITIONS = [
   ["ollama", "Ollama (本地)", LOCAL, COMPLETIONS, "http://127.0.0.1:11434/v1"],
   ["lmstudio", "LM Studio (本地)", LOCAL, COMPLETIONS, "http://127.0.0.1:1234/v1"],
   ["vllm", "vLLM (本地)", LOCAL, COMPLETIONS, "http://127.0.0.1:8000/v1"],
-] as const satisfies readonly (readonly [string, string, string, ProviderProtocol, string, string?, BuiltinProvider?])[];
+] as const satisfies readonly (readonly [string, string, string, ProviderProtocol, string, string?, PiProvider?])[];
 
 export function boundedInteger(value: unknown, max: number): number | undefined {
   return typeof value === "number" && Number.isInteger(value) && value > 0 && value <= max ? value : undefined;
 }
 
-function piModels(provider: BuiltinProvider | undefined): ProviderCatalogModel[] {
+function piModels(provider: PiProvider | undefined): ProviderCatalogModel[] {
   if (provider === undefined) return [];
-  return getBuiltinModels(provider)
+  const catalog: Readonly<Record<string, PiChatModel>> = PI_CHAT_MODELS[provider];
+  return Object.values(catalog)
     .filter(({ id }) => id.length > 0 && id.length <= MAX_MODEL_ID_LENGTH && !CONTROL_CHARACTER.test(id))
     .slice(0, MAX_ENABLED_MODELS)
     .map((model): ProviderCatalogModel => {
@@ -124,12 +170,13 @@ const DISPLAY_NAME_KEYS: Readonly<Partial<Record<string, string>>> = {
   "vllm": "backend.providerPreset.displayName.vllm",
 };
 
-const PRESETS: ProviderPreset[] = DEFINITIONS.map(([id, displayName, category, protocol, baseUrl, apiKeyEnv, piProvider]) => ({
-  id, displayName, category, protocol, baseUrl, apiKeyEnv, models: piModels(piProvider),
-}));
+let cachedPresets: ProviderPreset[] | undefined;
 
 export function getProviderPresets(): ProviderPreset[] {
-  return PRESETS.map((preset) => {
+  cachedPresets ??= DEFINITIONS.map(([id, displayName, category, protocol, baseUrl, apiKeyEnv, piProvider]) => ({
+    id, displayName, category, protocol, baseUrl, apiKeyEnv, models: piModels(piProvider),
+  }));
+  return cachedPresets.map((preset) => {
     const displayNameKey = DISPLAY_NAME_KEYS[preset.id];
     return {
       ...preset,

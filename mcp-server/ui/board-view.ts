@@ -47,6 +47,7 @@ interface BoardState {
    * capped subset, and the board says so instead of silently showing a short list.
    */
   taskCount?: number;
+  avatarRevision?: number;
 }
 
 function resolveOwner(task: UiTask, nodes: readonly UiNode[], linked: readonly UiNode[]): UiNode | undefined {
@@ -210,6 +211,8 @@ export function createTaskBoardView(options: BoardOptions) {
   let state: BoardState = { tasks: [], nodes: [], focusedMemberId: null, focusedTaskId: null };
   let filter: Filter = "all";
   let preferKanban = true;
+  let lastPaint = "";
+  let lastAssets: (AvatarAsset | undefined)[] = [];
   let disposed = false;
   const controls = new AbortController();
   const onClick = (target: HTMLButtonElement, callback: () => void) => {
@@ -242,13 +245,13 @@ export function createTaskBoardView(options: BoardOptions) {
   onClick(layoutToggle, () => {
     if (layoutToggle.hidden) return;
     preferKanban = !preferKanban;
-    flipLayout(board, ".task-card", resize);
+    flipLayout(board, ".task-card", () => resize(true));
   });
   onClick(clearFocus, () => options.onClearFocus());
 
   function updateRow(
     row: ReturnType<typeof createRow>, task: UiTask, member: UiNode | undefined, focus: UiNode | undefined,
-    taskStatus: ReadonlyMap<string, TaskStatus>,
+    taskStatus: ReadonlyMap<string, TaskStatus>, asset: AvatarAsset | undefined,
   ): void {
     row.task = task;
     row.member = member;
@@ -274,8 +277,7 @@ export function createTaskBoardView(options: BoardOptions) {
       if (ownerControl) meta.prepend(ownerControl);
     }
     if (member) {
-      const asset = options.avatarFor(member);
-      const avatarKey = JSON.stringify([member.id, member.label, member.state, member.accent]);
+      const avatarKey = JSON.stringify([getLocale(), state.avatarRevision, member.id, member.label, member.state, member.accent]);
       if (row.avatarKey !== avatarKey || row.avatarAsset !== asset) {
         row.avatarKey = avatarKey;
         row.avatarAsset = asset;
@@ -350,7 +352,37 @@ export function createTaskBoardView(options: BoardOptions) {
       .filter(Boolean).join(" · "));
   }
 
-  function paint(animate = false): void {
+  function paint(animate = false, force = animate): void {
+    const compact = board.closest("[data-compact=true]") !== null;
+    // Project the fields the board actually paints. Polls reconstruct the DTOs,
+    // and runtime-only changes (for example log timestamps) need not touch rows.
+    const signature = JSON.stringify([
+      state.focusedMemberId, state.focusedTaskId, state.taskCount,
+      filter, board.dataset.layout, compact, getLocale(), state.avatarRevision,
+      state.tasks.map(task => [
+        task.id, task.subject, task.status, task.owner, task.ready, task.blocked_by, task.write_scopes.length,
+        task.status_reason, task.has_overlap, task.has_scope_conflict, task.review_status,
+        task.review_model, task.review_rounds, task.max_review_rounds,
+      ]),
+      state.nodes.map(node => [node.id, node.label, node.kind, node.state, node.accent, node.task_ids, extractTurnBadge(node)]),
+    ]);
+    const assets = state.nodes.map(node => options.avatarFor(node));
+    if (!force && signature === lastPaint && assets.every((asset, index) => asset === lastAssets[index])) {
+      // Event handlers still receive the latest snapshot objects, including data
+      // that is not visible in the board (for example diff write scopes).
+      const nodesById = new Map(state.nodes.map(node => [node.id, node]));
+      for (const task of state.tasks) {
+        const row = rows.get(task.id);
+        if (row) {
+          row.task = task;
+          row.member = row.memberId === null ? undefined : nodesById.get(row.memberId);
+        }
+      }
+      return;
+    }
+    lastPaint = signature;
+    lastAssets = assets;
+    const avatars = new Map(state.nodes.map((node, index) => [node, assets[index]]));
     const active = document.activeElement;
     const boardHadFocus = active instanceof HTMLElement &&
       (board.contains(active) || layoutToggle === active || clearFocus === active);
@@ -374,7 +406,7 @@ export function createTaskBoardView(options: BoardOptions) {
       const member = resolveOwner(task, state.nodes, ownersByTask.get(task.id) ?? []);
       let row = rows.get(task.id);
       if (!row) { row = createRow(task); rows.set(task.id, row); }
-      updateRow(row, task, member, focus, taskStatus);
+      updateRow(row, task, member, focus, taskStatus, member && avatars.get(member));
       entries.push({ task, item: row.item, rank: priority(task) + (focus && member?.id !== focus.id ? 4 : 0) });
     }
     entries.sort((left, right) => left.rank - right.rank);
@@ -387,7 +419,6 @@ export function createTaskBoardView(options: BoardOptions) {
     for (const [status, view] of filterViews) {
       view.control.setAttribute("aria-pressed", String(filter === status));
       const key = FILTER_KEYS[status];
-      const compact = board.closest("[data-compact=true]") !== null;
       setText(view.label, compact ? tCompact(key) : t(key));
       view.control.title = compact ? t(key) : "";
       setText(view.count, "(" + counts[status] + ")");
@@ -423,41 +454,41 @@ export function createTaskBoardView(options: BoardOptions) {
     }
   }
 
-  function resize(): void {
+  function resize(force = false): void {
     if (disposed) return;
     // Read the same fractional content-box breakpoint CSS uses. The stage reserves
     // its scrollbar gutter so this decision never changes its own input width.
     const wide = getComputedStyle(board).getPropertyValue("--kanban-ready").trim() === "1";
     const layout = wide && preferKanban ? "kanban" : "list";
     const focusedToggle = layoutToggle === document.activeElement && !wide;
-    layoutToggle.hidden = !wide;
+    if (layoutToggle.hidden !== !wide) layoutToggle.hidden = !wide;
     const isKanban = layout === "kanban";
-    layoutToggle.setAttribute("aria-pressed", String(isKanban));
-    layoutToggle.textContent = isKanban ? t("board.layout.kanban") : t("board.layout.list");
+    const pressed = String(isKanban);
+    if (layoutToggle.getAttribute("aria-pressed") !== pressed) layoutToggle.setAttribute("aria-pressed", pressed);
+    setText(layoutToggle, isKanban ? t("board.layout.kanban") : t("board.layout.list"));
     const toggleHint = isKanban ? t("board.layout.switchToList") : t("board.layout.switchToKanban");
-    layoutToggle.setAttribute("aria-label", toggleHint);
-    layoutToggle.title = toggleHint;
-    if (board.dataset.layout !== layout) {
-      board.dataset.layout = layout;
-      paint();
-    }
+    if (layoutToggle.getAttribute("aria-label") !== toggleHint) layoutToggle.setAttribute("aria-label", toggleHint);
+    if (layoutToggle.title !== toggleHint) layoutToggle.title = toggleHint;
+    const layoutChanged = board.dataset.layout !== layout;
+    if (layoutChanged) board.dataset.layout = layout;
+    if (layoutChanged || force) paint(false, true);
     if (focusedToggle) filterViews.get(filter)?.control.focus({ preventScroll: true });
-    alignPill();
+    if (!layoutChanged && !force) alignPill();
   }
 
-  const observer = typeof ResizeObserver === "function" ? new ResizeObserver(resize) : undefined;
+  const observer = typeof ResizeObserver === "function" ? new ResizeObserver(() => resize()) : undefined;
   observer?.observe(board, { box: "border-box" });
   observer?.observe(filters);
   resize();
 
   return {
-    refreshLocale() { resize(); paint(); },
+    refreshLocale() { resize(true); },
     render(next: BoardState): void {
       if (disposed) return;
       state = next;
       paint();
     },
-    resize,
+    resize() { resize(true); },
     reveal(id: string): void {
       if (disposed) return;
       const task = state.tasks.find((task) => task.id === id);

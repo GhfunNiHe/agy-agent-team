@@ -36,6 +36,7 @@ interface TopologyState {
   selectedNodeId: string | null;
   ownerNodeId: string | null;
   compact: boolean;
+  avatarRevision?: number;
 }
 
 interface NodeView {
@@ -44,7 +45,9 @@ interface NodeView {
   name: HTMLElement;
   task: HTMLElement;
   elapsed: HTMLElement;
+  elapsedAt: number;
   stripTurn: HTMLElement;
+  signature?: string;
   avatarSig: string;
   asset?: AvatarAsset;
   order: number;
@@ -98,8 +101,7 @@ function isRecent(at: string | undefined, now: number): boolean {
   return age >= -1000 && age <= RECENT_MS;
 }
 
-function elapsed(updated: string | undefined, now: number): string {
-  const at = time(updated);
+function elapsed(at: number, now: number): string {
   if (!Number.isFinite(at)) return "";
   const seconds = Math.max(0, Math.round((now - at) / 1000));
   const minutes = Math.floor(seconds / 60);
@@ -165,57 +167,82 @@ function makeNode(
   title.append(name);
   main.append(title, task, elapsedLabel);
   card.append(crown, avatarHost, stripDot, main, stripTurn);
-  return { card, avatar, name, task, elapsed: elapsedLabel, stripTurn, avatarSig: "", order };
+  return { card, avatar, name, task, elapsed: elapsedLabel, elapsedAt: Infinity, stripTurn, avatarSig: "", order };
 }
 
 function updateNode(
   view: NodeView, node: UiNode, task: UiTask | undefined, asset: AvatarAsset | undefined,
-  selected: boolean, ownerId: string | null, compact: boolean, now: number,
-): void {
+  selected: boolean, ownerId: string | null, compact: boolean, now: number, avatarRevision: number | undefined,
+): boolean {
   const { card } = view;
   const focused = ownerId === node.id;
+  const dimmed = ownerId !== null && !focused;
   const model = node.model_alias || node.model_name || "";
-  const source = node.kind === "lead" ? TOPOLOGY_SOURCE_LABEL.lead : KIND_LABEL[node.kind];
-  const signature = JSON.stringify([getLocale(), node.label, node.state, node.accent]);
-  if (view.avatarSig !== signature || view.asset !== asset) {
-    view.avatarSig = signature;
-    view.asset = asset;
-    renderAvatar(view.avatar, { label: node.label, state: node.state, accent: node.accent, asset });
+  const subtitle = topologySubtitle(node, task);
+  const turn = compact ? extractTurnBadge(node) : "";
+  const avatarSig = JSON.stringify([getLocale(), avatarRevision, node.label, node.state, node.accent]);
+  const signature = JSON.stringify([
+    avatarSig, node.kind, node.model_alias, node.model_name, subtitle, task?.subject,
+    selected, focused, dimmed, compact, turn,
+  ]);
+  const avatarChanged = view.avatarSig !== avatarSig || view.asset !== asset;
+  const dirty = view.signature !== signature || avatarChanged;
+  if (dirty) {
+    view.signature = signature;
+    if (avatarChanged) {
+      view.avatarSig = avatarSig;
+      view.asset = asset;
+      renderAvatar(view.avatar, { label: node.label, state: node.state, accent: node.accent, asset });
+    }
+    card.dataset.kind = node.kind;
+    card.dataset.state = node.state;
+    card.dataset.display = view.avatar.dataset.display ?? "portrait";
+    card.dataset.density = compact ? "strip" : "regular";
+    card.style.setProperty("--state-color", STATE_COLOR[node.state]);
+    card.classList.toggle("is-selected", selected);
+    card.classList.toggle("is-owner-focus", focused);
+    card.classList.toggle("is-dimmed", dimmed);
+    card.setAttribute("aria-pressed", String(selected));
+    const source = node.kind === "lead" ? TOPOLOGY_SOURCE_LABEL.lead : KIND_LABEL[node.kind];
+    const description = [node.label, source, model, STATE_LABEL[node.state], task?.subject, focused && t("topology.taskOwner")].filter(Boolean).join(" · ");
+    card.setAttribute("aria-label", description);
+    // The full identity stays reachable on hover even when the line is a short name.
+    card.title = description;
+    setText(view.name, topologyDisplayName(node));
+    view.name.title = description;
+    setText(view.task, subtitle);
+    setText(view.stripTurn, turn);
   }
-  card.dataset.kind = node.kind;
-  card.dataset.state = node.state;
-  card.dataset.display = view.avatar.dataset.display ?? "portrait";
-  card.dataset.density = compact ? "strip" : "regular";
-  card.style.setProperty("--state-color", STATE_COLOR[node.state]);
-  card.classList.toggle("is-selected", selected);
-  card.classList.toggle("is-owner-focus", focused);
-  card.classList.toggle("is-dimmed", ownerId !== null && !focused);
-  card.setAttribute("aria-pressed", String(selected));
-  const description = [node.label, source, model, STATE_LABEL[node.state], task?.subject, focused && t("topology.taskOwner")].filter(Boolean).join(" · ");
-  card.setAttribute("aria-label", description);
-  // The full identity stays reachable on hover even when the line is a short name.
-  card.title = description;
-
-  setText(view.name, topologyDisplayName(node));
-  view.name.title = description;
-  setText(view.task, topologySubtitle(node, task));
-  setText(view.elapsed, !compact && card.dataset.display !== "sprite" && active(node) ? elapsed(node.updated_at, now) : "");
-  setText(view.stripTurn, compact ? extractTurnBadge(node) : "");
+  view.elapsedAt = !compact && card.dataset.display !== "sprite" && active(node) ? time(node.updated_at) : Infinity;
+  setText(view.elapsed, elapsed(view.elapsedAt, now));
+  return dirty;
 }
 
-function arrange(tier: HTMLElement, group: UiNode[], views: Map<string, NodeView>): void {
+function arrange(tier: HTMLElement, group: UiNode[], views: Map<string, NodeView>): boolean {
+  let changed = false;
   const wanted = new Set(group.map(node => node.id));
   for (const child of Array.from(tier.children)) {
-    if (!(child instanceof HTMLElement) || !wanted.has(child.dataset.nodeId ?? "")) child.remove();
+    if (!(child instanceof HTMLElement) || !wanted.has(child.dataset.nodeId ?? "")) {
+      child.remove();
+      changed = true;
+    }
   }
   let cursor = tier.firstElementChild;
   for (const node of group) {
     const card = views.get(node.id)?.card;
     if (!card) continue;
     if (card === cursor) cursor = cursor.nextElementSibling;
-    else tier.insertBefore(card, cursor);
+    else {
+      tier.insertBefore(card, cursor);
+      changed = true;
+    }
   }
-  tier.hidden = group.length === 0;
+  const hidden = group.length === 0;
+  if (tier.hidden !== hidden) {
+    tier.hidden = hidden;
+    changed = true;
+  }
+  return changed;
 }
 
 // Both consumers use CSS-pixel coordinates within the same scrolling canvas.
@@ -263,6 +290,7 @@ export function createTopology(options: TopologyOptions) {
   const pendingPackets = new Map<string, number>();
   const packets = new Map<string, { element: HTMLElement; timer: number }>();
   const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+  let relationshipSignature = "";
   let relationships: Relationship[] = [];
   let priorOwners: Map<string, string> | null = null;
   let leadId: string | null = null;
@@ -270,6 +298,33 @@ export function createTopology(options: TopologyOptions) {
   let order = 0;
   let frame: number | null = null;
   let disposed = false;
+  const elapsedViews = new Set<NodeView>();
+  let elapsedTimer: number | null = null;
+
+  function stopElapsed(): void {
+    if (elapsedTimer !== null) window.clearTimeout(elapsedTimer);
+    elapsedTimer = null;
+  }
+
+  // The label clock should still tick once a second when SSE slows snapshots
+  // to one every six seconds. Only touch labels, never schedule an edge frame.
+  function scheduleElapsed(): void {
+    if (disposed || !elapsedViews.size || document.hidden || shell.closest("[hidden]")) {
+      stopElapsed();
+    } else if (elapsedTimer === null) {
+      elapsedTimer = window.setTimeout(tickElapsed, 1_000);
+    }
+  }
+
+  function tickElapsed(): void {
+    stopElapsed();
+    scheduleElapsed();
+    if (elapsedTimer === null) return;
+    const now = Date.now();
+    for (const view of elapsedViews) setText(view.elapsed, elapsed(view.elapsedAt, now));
+  }
+
+  document.addEventListener("visibilitychange", tickElapsed);
 
   function dropPacket(id: string): void {
     const packet = packets.get(id);
@@ -349,10 +404,10 @@ export function createTopology(options: TopologyOptions) {
         relation.recent && "is-recent", relation.focused && "is-owner-focus", relation.dimmed && "is-dimmed",
       ].filter(Boolean).join(" ");
       if (view.path.getAttribute("class") !== className) view.path.setAttribute("class", className);
-      view.path.dataset.from = edge.from;
-      view.path.dataset.to = edge.to;
-      view.path.dataset.kind = edge.kind;
-      view.path.style.setProperty("--edge-color", relation.color);
+      if (view.path.dataset.from !== edge.from) view.path.dataset.from = edge.from;
+      if (view.path.dataset.to !== edge.to) view.path.dataset.to = edge.to;
+      if (view.path.dataset.kind !== edge.kind) view.path.dataset.kind = edge.kind;
+      if (view.path.style.getPropertyValue("--edge-color") !== relation.color) view.path.style.setProperty("--edge-color", relation.color);
       if (view.geometry !== geometry) {
         view.geometry = geometry;
         view.path.setAttribute("d", geometry);
@@ -393,9 +448,12 @@ export function createTopology(options: TopologyOptions) {
 
   function render(state: TopologyState): void {
     if (disposed) return;
+    let dirty = compact !== state.compact;
     compact = state.compact;
-    shell.dataset.compact = canvas.dataset.compact = String(compact);
-    if (compact) clearPackets();
+    const density = String(compact);
+    if (shell.dataset.compact !== density) { shell.dataset.compact = density; dirty = true; }
+    if (canvas.dataset.compact !== density) { canvas.dataset.compact = density; dirty = true; }
+    if (compact && dirty) clearPackets();
     const now = Date.now();
     const lead = state.nodes.find(node => node.kind === "lead");
     const teammates = state.nodes.filter(node => node.kind !== "lead");
@@ -425,7 +483,9 @@ export function createTopology(options: TopologyOptions) {
       resize?.unobserve(view.card);
       view.card.remove();
       views.delete(id);
+      dirty = true;
     }
+    elapsedViews.clear();
     for (const node of nodes.values()) {
       let view = views.get(node.id);
       if (!view) {
@@ -433,8 +493,11 @@ export function createTopology(options: TopologyOptions) {
         views.set(node.id, view);
         resize?.observe(view.card);
       }
-      updateNode(view, node, currentTask.get(node.id), avatarFor(node), state.selectedNodeId === node.id, ownerId, compact, now);
+      if (updateNode(view, node, currentTask.get(node.id), avatarFor(node), state.selectedNodeId === node.id,
+        ownerId, compact, now, state.avatarRevision)) dirty = true;
+      if (Number.isFinite(view.elapsedAt)) elapsedViews.add(view);
     }
+    scheduleElapsed();
     const created = new Map(teammates.map(node => [node.id, time(node.created_at)]));
     teammates.sort((a, b) => {
       const activityOrder = Number(active(b)) - Number(active(a));
@@ -444,9 +507,10 @@ export function createTopology(options: TopologyOptions) {
       if (aTime !== bTime) return aTime < bTime ? -1 : 1;
       return (views.get(a.id)?.order ?? 0) - (views.get(b.id)?.order ?? 0);
     });
-    arrange(leadTier, lead ? [lead] : [], views);
-    arrange(teammateTier, teammates, views);
-    empty.hidden = teammates.length > 0;
+    if (arrange(leadTier, lead ? [lead] : [], views)) dirty = true;
+    if (arrange(teammateTier, teammates, views)) dirty = true;
+    const hideEmpty = teammates.length > 0;
+    if (empty.hidden !== hideEmpty) { empty.hidden = hideEmpty; dirty = true; }
     if (focusedElement instanceof HTMLButtonElement && canvas.contains(focusedElement)
       && document.activeElement !== focusedElement) focusedElement.focus({ preventScroll: true });
 
@@ -470,7 +534,7 @@ export function createTopology(options: TopologyOptions) {
     for (const [key, expires] of recentEvents) {
       if (expires < now || !nodes.size) recentEvents.delete(key);
     }
-    relationships = [];
+    const nextRelationships: Relationship[] = [];
     for (const edge of new Map([...teamByMember.values(), ...signals].map(edge => [edge.id, edge])).values()) {
       const peer = edge.from !== leadId && edge.to !== leadId;
       const recent = isRecent(edge.at, now);
@@ -478,7 +542,7 @@ export function createTopology(options: TopologyOptions) {
       const member = nodes.get(edge.to);
       if (!member) continue;
       const isActive = active(member);
-      relationships.push({
+      nextRelationships.push({
         edge, peer, recent, focused, active: isActive, dimmed: ownerId !== null && !focused,
         color: edge.kind === "message" ? "var(--gold)"
           : edge.kind === "conflict" ? "var(--red)"
@@ -494,8 +558,17 @@ export function createTopology(options: TopologyOptions) {
         }
       }
     }
-    canvas.dataset.hasPeer = String(!compact && relationships.some(relation => relation.peer));
-    redraw();
+    const hasPeer = String(!compact && nextRelationships.some(relation => relation.peer));
+    if (canvas.dataset.hasPeer !== hasPeer) {
+      canvas.dataset.hasPeer = hasPeer;
+      dirty = true;
+    }
+    const nextSignature = JSON.stringify(nextRelationships.map(({ edge, peer, active, recent, focused, dimmed, color }) =>
+      [edge.id, edge.from, edge.to, edge.kind, edge.at, peer, active, recent, focused, dimmed, color]));
+    const edgesChanged = relationshipSignature !== nextSignature;
+    relationshipSignature = nextSignature;
+    relationships = nextRelationships;
+    if (dirty || edgesChanged || pendingPackets.size > 0) redraw();
   }
 
   function reveal(id: string): void {
@@ -504,6 +577,9 @@ export function createTopology(options: TopologyOptions) {
 
   function dispose(): void {
     disposed = true;
+    stopElapsed();
+    elapsedViews.clear();
+    document.removeEventListener("visibilitychange", tickElapsed);
     if (frame !== null) window.cancelAnimationFrame(frame);
     frame = null;
     resize?.disconnect();
