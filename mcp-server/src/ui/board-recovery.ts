@@ -1,4 +1,4 @@
-import { constants } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, realpathSync, rmdirSync, utimesSync } from "node:fs";
 import type { BigIntStats, Stats } from "node:fs";
 import { lstat, open, opendir, realpath, rename, unlink } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
@@ -6,6 +6,7 @@ import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import { StringDecoder } from "node:string_decoder";
 import { ACTIVITY_FILE_NAME, isActivityState, MAX_ACTIVITY_BYTES } from "../activity.js";
+import { acquireTaskJournalLock, TASK_JOURNAL_FILE_NAME } from "../journal.js";
 import { TaskProjection } from "../projection.js";
 import { probeRuntimeCapabilities, sameStateDir } from "../runtime-control.js";
 import { isTaskAccepted } from "../task-completion.js";
@@ -53,9 +54,9 @@ export interface BoardArchiveReceipt {
 }
 
 export interface BoardCleanupResult {
-  /** Boards that were archived by this call. */
+  /** Boards whose archive marker rename committed in this call. */
   archived: string[];
-  /** Boards that were considered but left active. */
+  /** Boards skipped without committing a marker in this call. */
   skipped: string[];
 }
 
@@ -368,7 +369,7 @@ class BoardSummaryCache<T extends object> {
   }
 }
 
-const taskSummaryCache = new BoardSummaryCache<BoardTaskCounts>("journal.jsonl", MAX_JOURNAL_BYTES);
+const taskSummaryCache = new BoardSummaryCache<BoardTaskCounts>(TASK_JOURNAL_FILE_NAME, MAX_JOURNAL_BYTES);
 const activitySummaryCache = new BoardSummaryCache<BoardActivitySummary>(ACTIVITY_FILE_NAME, MAX_ACTIVITY_SUMMARY_BYTES);
 
 function invalidateSummaryDirectory(directory: string): void {
@@ -696,7 +697,16 @@ export async function isBoardArchived(
     : { archived: true, archivedAt: marker.archivedAt };
 }
 
-async function writeArchiveMarker(directory: CheckedDirectory, archivedAt: string): Promise<void> {
+type ArchiveMarkerCommit = "committed" | "committed-unverified";
+
+function reportArchiveDiagnostic(message: string): void {
+  // Diagnostics are best-effort and must not change an archive receipt.
+  try { process.stderr.write(`${message}\n`); } catch { /* Do not write to protocol stdout. */ }
+}
+
+async function writeArchiveMarker(
+  directory: CheckedDirectory, archivedAt: string, assertCanCommit?: () => void,
+): Promise<ArchiveMarkerCommit> {
   const target = join(directory.canonical, BOARD_ARCHIVE_FILE);
   await requireSameDirectory(directory);
   let existing: Stats | null;
@@ -716,6 +726,7 @@ async function writeArchiveMarker(directory: CheckedDirectory, archivedAt: strin
   let created = false;
   try {
     await requireSameDirectory(directory);
+    assertCanCommit?.();
     handle = await open(temporary, "wx", 0o600);
     created = true;
     await requireSameDirectory(directory);
@@ -724,15 +735,24 @@ async function writeArchiveMarker(directory: CheckedDirectory, archivedAt: strin
     await handle.close();
     handle = null;
     await requireSameDirectory(directory);
+    assertCanCommit?.();
     await rename(temporary, target);
-    created = false;
-    await requireSameDirectory(directory);
   } catch (error) {
     if (handle !== null) await handle.close().catch(() => undefined);
     // Do not attempt cleanup via a path whose parent has changed.
     if (created && await directoryStillMatches(directory)) await unlink(temporary).catch(() => undefined);
     if (error instanceof TeamError) throw error;
     throw persistenceFailure("replace", target, error);
+  }
+
+  // Rename is the commit point. Recheck for directory/cache invalidation,
+  // but a failed check cannot turn a committed write into a pre-commit error.
+  return await directoryStillMatches(directory).catch(() => false) ? "committed" : "committed-unverified";
+}
+
+function reportArchiveMarkerCommit(boardId: string, commit: ArchiveMarkerCommit): void {
+  if (commit === "committed-unverified") {
+    reportArchiveDiagnostic(`Could not verify the board directory for ${boardId} after its archive marker was committed.`);
   }
 }
 
@@ -764,7 +784,8 @@ async function removeArchiveMarker(directory: CheckedDirectory): Promise<void> {
 /**
  * Marks one board archived or active. An archived board keeps its journal and
  * activity intact; only a small private `archive.json` marker is written, so the
- * decision is reversible and never destroys task history.
+ * decision is reversible and never destroys task history. An archive receipt
+ * confirms the rename, even if the directory cannot be rechecked afterwards.
  */
 export async function archiveBoard(
   workspaceRoot: string,
@@ -785,7 +806,7 @@ export async function archiveBoard(
     return { board_id: board, archived: false };
   }
   const archivedAt = new Date().toISOString();
-  await writeArchiveMarker(directory, archivedAt);
+  reportArchiveMarkerCommit(board, await writeArchiveMarker(directory, archivedAt));
   return { board_id: board, archived: true, archived_at: archivedAt };
 }
 
@@ -865,12 +886,183 @@ export async function shouldSkipBoardCleanup(options: {
   return live.board?.members.some(member => member.status === "running" || member.status === "idle" || member.status === "blocked") === true;
 }
 
+type LockFsCallback<T = void> = (error: NodeJS.ErrnoException | null, value?: T) => void;
+
+function lockFsCall<T>(operation: () => T, callback: LockFsCallback<T>): void {
+  queueMicrotask(() => {
+    let result: T;
+    try {
+      result = operation();
+    } catch (error) {
+      // AbortSignal reasons can be null or another non-Error value; never
+      // let a thrown value look like a successful filesystem callback.
+      callback(error instanceof Error ? error : new Error("journal lock filesystem operation failed"));
+      return;
+    }
+    callback(null, result);
+  });
+}
+
+function guardCleanupLock(directory: CheckedDirectory, journalPath: string, signal?: AbortSignal) {
+  let owned: BigIntStats | undefined;
+  let compromised: Error | undefined;
+  const lockPath = `${journalPath}.lock`;
+  const assertSameDirectory = () => {
+    // proper-lockfile can retry, heartbeat or release long after its original
+    // call. Check the original chain on each use, without yielding between
+    // that check and the filesystem operation. Never follow a replaced path.
+    for (const before of directory.chain) {
+      const current = lstatSync(before.path, { bigint: true });
+      if (current.isSymbolicLink() || !current.isDirectory() || current.dev !== before.dev || current.ino !== before.ino
+        || relative(before.path, realpathSync(before.path)) !== "") {
+        throw invalidArgument("the board directory changed after validation", { path: before.path });
+      }
+    }
+  };
+  const lockStat = (target: string): BigIntStats => {
+    assertSameDirectory();
+    const current = lstatSync(target, { bigint: true });
+    if (current.isSymbolicLink() || !current.isDirectory() || current.ino <= 0n
+      || (owned !== undefined && (current.dev !== owned.dev || current.ino !== owned.ino))) {
+      throw invalidArgument("the journal lock is not the expected directory", { path: target });
+    }
+    return current;
+  };
+  const requireOwnership = () => {
+    if (compromised !== undefined) throw compromised;
+    if (owned === undefined) throw new Error("the journal lock is not owned by board cleanup");
+  };
+  const removeLock = (target: string): void => {
+    // Leave stale recovery to task writers. In particular, a stale observation
+    // does not authorize removing a writer lock installed after that probe.
+    requireOwnership();
+    lockStat(target);
+    rmdirSync(target);
+    owned = undefined;
+  };
+  const recordCreatedLock = (target: string): void => {
+    // Capture the new directory via a descriptor before doing the fallible
+    // path revalidation. Never infer what we owned from a stat after failure.
+    const fd = openSync(target, FILE_FLAGS | (constants.O_DIRECTORY ?? 0));
+    const record = () => {
+      const identity = fstatSync(fd, { bigint: true });
+      if (!identity.isDirectory() || identity.dev < 0n || identity.ino <= 0n) {
+        throw invalidArgument("the created journal lock has no directory identity", { path: target });
+      }
+      owned = identity;
+    };
+    try {
+      try {
+        record();
+      } catch (error) {
+        // A transient stat failure may still allow rollback: the open
+        // descriptor pins the same object even if its name is replaced.
+        try { record(); } catch { /* Unknown identity: do not remove by name. */ }
+        throw error;
+      }
+    } finally {
+      closeSync(fd);
+    }
+  };
+  return {
+    fs: {
+      mkdir(target: string, callback: LockFsCallback) {
+        lockFsCall(() => {
+          try {
+            signal?.throwIfAborted();
+            assertSameDirectory();
+            if (!isPrivateBoundedFile(lstatSync(journalPath, { bigint: true }), MAX_JOURNAL_BYTES)) {
+              throw invalidArgument("the journal is not a private bounded file", { path: journalPath });
+            }
+          } catch (error) {
+            // Only a real mkdir collision may enter the EEXIST path, not an
+            // arbitrary error from validation or AbortSignal.
+            throw new Error("the journal lock path could not be validated", { cause: error });
+          }
+          mkdirSync(target);
+          owned = undefined;
+          try {
+            recordCreatedLock(target);
+            lockStat(target);
+          } catch (error) {
+            // proper-lockfile does not roll back a failed mkdir callback.
+            // Remove only our confirmed directory at its original name.
+            if (owned !== undefined) {
+              try { removeLock(target); } catch { /* Leave a changed or inaccessible path untouched. */ }
+            }
+            throw new Error("journal lock creation could not be verified", { cause: error });
+          }
+        }, callback);
+      },
+      stat(target: string, callback: LockFsCallback<BigIntStats>) {
+        lockFsCall(() => lockStat(target), callback);
+      },
+      utimes(target: string, atime: Date, mtime: Date, callback: LockFsCallback) {
+        lockFsCall(() => {
+          requireOwnership();
+          lockStat(target);
+          utimesSync(target, atime, mtime);
+        }, callback);
+      },
+      rmdir(target: string, callback: LockFsCallback) {
+        lockFsCall(() => removeLock(target), callback);
+      },
+      rmdirSync: removeLock,
+    },
+    onCompromised(error: Error) { compromised = error; },
+    assertCanCommit() {
+      signal?.throwIfAborted();
+      requireOwnership();
+      lockStat(lockPath);
+    },
+    retryRelease() { removeLock(lockPath); },
+  };
+}
+
+function allTasksAccepted(counts: BoardTaskCounts | null): boolean {
+  return counts !== null && counts.total > 0 && counts.completed === counts.total;
+}
+
+async function tryArchiveCompletedBoard(
+  board: CheckedDirectory, boardId: string, signal: AbortSignal,
+): Promise<"archived" | "already-archived" | "skipped"> {
+  await requireSameDirectory(board);
+  signal?.throwIfAborted();
+  const journalPath = join(board.canonical, TASK_JOURNAL_FILE_NAME);
+  const { fs, onCompromised, assertCanCommit, retryRelease } = guardCleanupLock(board, journalPath, signal);
+  // A busy candidate can be left active. Do not wait on, or reap, writer locks.
+  const release = await acquireTaskJournalLock(journalPath, { fs, onCompromised, retries: 0 });
+  try {
+    signal?.throwIfAborted();
+    if (await readArchiveMarker(board) !== null) return "already-archived";
+    // This is the authoritative replay, not the preliminary snapshot taken
+    // before liveness probing. Use the bounded reader: TaskJournal.read could
+    // reacquire this same lock. Keep writers locked out through the rename.
+    if (!allTasksAccepted(await readBoardTaskCounts(board, boardId, false, signal))) return "skipped";
+    reportArchiveMarkerCommit(boardId, await writeArchiveMarker(board, new Date().toISOString(), assertCanCommit));
+    return "archived";
+  } finally {
+    try {
+      await release();
+    } catch {
+      // The library drops its release handle even when rmdir fails. Retry
+      // once through the same ownership checks, never against a foreign lock.
+      try {
+        retryRelease();
+      } catch {
+        reportArchiveDiagnostic(`Could not safely release the cleanup journal lock for board ${boardId}.`);
+      }
+    }
+  }
+}
+
 /**
  * Archives every non-archived board whose tasks are all accepted. A board that
  * still has an interactive member (`activeBoardIds`) is never archived, and a
  * board with zero tasks is never archived either: an empty board is not "done".
  *
- * A failure for one board only skips it; the scan keeps going.
+ * A pre-commit failure skips that board unless canceled. After a successful
+ * rename, report it as archived even if rechecking or releasing the lock fails.
  */
 export async function cleanupCompletedBoards(
   workspaceRoot: string,
@@ -907,9 +1099,9 @@ export async function cleanupCompletedBoards(
       }
       const marker = await readArchiveMarker(board);
       if (marker !== null) continue;
-      const counts = await readBoardTaskCounts(board, boardId, false).catch(() => null);
-      const finished = counts !== null && counts.total > 0 && counts.completed === counts.total;
-      if (!finished || active.has(boardId.toLowerCase())) {
+      const counts = await readBoardTaskCounts(board, boardId, false, signal).catch(() => null);
+      if (signal?.aborted) break;
+      if (!allTasksAccepted(counts) || active.has(boardId.toLowerCase())) {
         result.skipped.push(boardId);
         continue;
       }
@@ -919,11 +1111,12 @@ export async function cleanupCompletedBoards(
           continue;
         }
         if (signal?.aborted) break;
-        // Use the snapshot that was replayed; resolving again could archive a
-        // different board installed at this name during the liveness check.
-        await writeArchiveMarker(board, new Date().toISOString());
-        result.archived.push(boardId);
+        const decision = await tryArchiveCompletedBoard(board, boardId, signal);
+        if (decision === "archived") result.archived.push(boardId);
+        else if (signal?.aborted) break;
+        else if (decision === "skipped") result.skipped.push(boardId);
       } catch {
+        if (signal?.aborted) break;
         result.skipped.push(boardId);
       }
     }

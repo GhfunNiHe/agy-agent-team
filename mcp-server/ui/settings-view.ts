@@ -95,7 +95,7 @@ export function createSettingsView(ctx: ViewContext, actions: {
       const diagnostic = readConnectionDiagnosticError(payloadOf(result));
       if (diagnostic) throw diagnostic;
     }
-    const payload = readRecord(result.structuredContent);
+    const payload = payloadOf(result);
     if (result.isError === true || !payload) throw new Error(t("settings.error.operationIncomplete"));
     return payload;
   }

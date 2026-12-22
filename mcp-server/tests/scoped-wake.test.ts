@@ -128,7 +128,9 @@ describe("install-specific wake Sidecar settings", () => {
           const spoof = await call("team_ui_sidecar_enable", { sidecar_id: foreignId });
           expect(spoof.isError).toBe(true);
           expect(await readConfig()).toEqual(baseline);
-          expect((await call("team_ui_sidecar_enable")).structuredContent).toMatchObject({ sidecar_id: id, enabled: true, created: false });
+          const enabledReply = await call("team_ui_sidecar_enable");
+          expect(enabledReply.structuredContent).toMatchObject({ sidecar_id: id, enabled: true, created: false, path: fixture.config });
+          expect(enabledReply.content).toEqual([{ type: "text", text: JSON.stringify({ enabled: true }) }]);
           expect(await readConfig()).toEqual(enabled);
           await writeConfig(fixture, baseline);
           const fixed = await call("team_ui_doctor_fix", { action: "enable_sidecar" });
@@ -199,6 +201,13 @@ describe("install-specific wake Sidecar settings", () => {
         expect(report.structuredContent).toMatchObject({ checks: expect.arrayContaining([expect.objectContaining({
           id: "sidecar_readiness", details: expect.objectContaining({ sidecar_id: id, wake_consumer_status: "ready", wake_ready: true }),
         })]) });
+        const [text] = Array.isArray(report.content) ? report.content : [];
+        if (text?.type !== "text" || typeof text.text !== "string") throw new Error("Missing MCP Doctor text fallback.");
+        const fallback = JSON.parse(text.text);
+        expect(fallback).toMatchObject({ runtime_connected: true, checks: expect.any(Array) });
+        const sidecar = (fallback.checks as Record<string, unknown>[]).find(check => check.id === "sidecar_readiness");
+        expect(sidecar).toMatchObject({ status: "ok", summary: expect.any(String), summary_i18n_parts: expect.any(Array) });
+        expect(sidecar).not.toHaveProperty("details");
 
         const wait = async (board_id: string) => {
           const res = await client.callTool({ name: "team_external_wait", arguments: { ...scope, board_id, timeout_seconds: 1 } });

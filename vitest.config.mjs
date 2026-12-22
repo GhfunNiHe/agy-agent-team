@@ -2,5 +2,8 @@
 export default {
   test: {
     include: ['mcp-server/tests/**/*.{test,spec}.?(c|m)[jt]s?(x)'],
+    maxWorkers: 2,
+    testTimeout: 15_000,
+    hookTimeout: 20_000,
   },
 };

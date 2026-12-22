@@ -4,6 +4,24 @@
 
 This file records notable changes to Agent Team, in the style of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## 1.1.2
+
+These are the changes in 1.1.2. See [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) for the release date and official status.
+
+### Changed
+
+- **Board refresh**: Snapshots read tasks, activity, and native conversation data in parallel. Refreshes reuse unchanged task rows, activity entries, and team topology nodes.
+- **Task history and member transcripts**: Repeat reads reuse verified data and parse newly appended entries incrementally, falling back to a full read when needed.
+- **Startup and packaging**: MCP, the board CLI, and the Team Wake Sidecar load heavier components on demand. Sidecar clients watching the same events share polling, and builds include compact model catalogs and optimized bundled avatar images.
+
+### Fixed
+
+- **Chibi Doll portraits**: Removed patches of white background trapped in hair gaps and along the portrait outlines.
+- **Snapshot redaction**: Model fields are redacted before being shortened for display.
+- **Board cleanup race**: Cleanup shares the task writers’ journal lock and skips busy boards. It replays the journal under the lock before committing the archive marker, so a task created or reopened during the activity check keeps the board active.
+- **Archive failure handling**: Cleanup leaves a lock it cannot identify untouched. Once the archive marker is committed, later directory checks or lock-release failures do not change the archive receipt.
+- **MCP App text fallback**: In hosts that preserve `_meta` but omit `structuredContent`, the App can read board data, paginated results, runtime policies, and cleanup results from the JSON text response.
+
 ## 1.1.1
 
 These are the changes in 1.1.1. See [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) for the release date and official status.

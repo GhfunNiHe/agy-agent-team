@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { startRuntimeControlServer } from "../src/runtime-control.js";
@@ -30,6 +31,14 @@ const tool = "team_ui_task_diff";
 const file = "src/读 [1].txt";
 const signal = new AbortController().signal;
 const invalid = { code: "TEAM_INVALID_ARGUMENT" };
+
+function appTextBody(reply: CallToolResult): Record<string, unknown> {
+  const block = reply.content[0];
+  if (block?.type !== "text") throw new Error("Missing MCP text fallback.");
+  const payload = JSON.parse(block.text) as Record<string, unknown>;
+  expect(payload).toEqual(reply.structuredContent);
+  return payload;
+}
 
 describe("v0.7.0 single-file task diff", () => {
   let home: string;
@@ -90,28 +99,23 @@ describe("v0.7.0 single-file task diff", () => {
   }
 
   async function summaryFor(writeScopes: string[]) {
-    const created = await board.createTask({ subject: "Summary", description: "Not in text", writeScopes });
+    const description = "Scoped diff fixture";
+    const created = await board.createTask({ subject: "Summary", description, writeScopes });
     const reply = await dispatch.dispatchUiTool(tool, { ...await open(), task_id: created.id }, signal);
-    const content = reply.content[0];
-    if (content?.type !== "text") throw new Error("missing summary text");
-    const text = JSON.parse(content.text);
-    expect(text).toMatchObject({ task_id: created.id, scoped: true });
-    expect(content.text).not.toMatch(/Not in text|other[.]txt|diff --git|fallback-only/u);
-    return { body: reply.structuredContent!, text };
+    const payload = appTextBody(reply);
+    expect(payload).toMatchObject({ task_id: created.id, scoped: true, description });
+    return payload;
   }
 
   it.each([32, 33])("reports coverage when the only change is in scope %i", async count => {
-    const { body, text } = await summaryFor([...Array.from({ length: count - 1 }, (_, i) => `dir-${i}`), "other.txt"]);
+    const body = await summaryFor([...Array.from({ length: count - 1 }, (_, i) => `dir-${i}`), "other.txt"]);
     expect(body).toMatchObject({ scoped: true, available: true, truncated: false });
     expect(body.partial).toBeUndefined();
     if (count === 32) {
       expect(body.files).toEqual([{ path: "other.txt", status: "M" }]);
       expect(body.scopes_omitted).toBeUndefined();
-      expect(text.files).toBe(1);
-      expect(text.files_exact).not.toBe(false);
     } else {
       expect(body).toMatchObject({ files: [], patch: "", stat: "", scopes_omitted: true });
-      expect(text).toMatchObject({ files: 0, files_exact: false, scopes_omitted: true });
     }
   });
 
@@ -119,52 +123,44 @@ describe("v0.7.0 single-file task diff", () => {
     const spaced = " alias";
     writeFileSync(join(board.workspaceRoot, spaced), "only change");
     const last = await summaryFor(["alias", ...Array.from({ length: 31 }, (_, i) => `dir-${i}`), spaced]);
-    expect(last.body).toMatchObject({ available: true, files: [], scopes_omitted: true });
-    expect(last.text).toMatchObject({ files: 0, files_exact: false, scopes_omitted: true });
+    expect(last).toMatchObject({ available: true, files: [], scopes_omitted: true });
     const other = await summaryFor(["absent", " other.txt"]);
-    expect(other.body).toMatchObject({ files: [], patch: "", scopes_omitted: true });
+    expect(other).toMatchObject({ files: [], patch: "", scopes_omitted: true });
   });
 
   it.each([256, 257])("distinguishes %i-character scopes mixed with a visible short scope", async length => {
     const scope = "a".repeat(128) + "/" + "b".repeat(length - 129);
-    const { body, text } = await summaryFor([scope, "other.txt"]);
+    const body = await summaryFor([scope, "other.txt"]);
     expect(body.files).toEqual([{ path: "other.txt", status: "M" }]);
     expect(body.partial).toBeUndefined();
     expect(body.scopes_omitted === true).toBe(length > 256);
-    expect(text.files_exact === false).toBe(length > 256);
-    expect(text.files).toBe(1);
   });
 
   const statusScopes = ["cases", "extra-1", "extra-2"];
   it.each([199, 200, 201])("bounds %i status rows independently of the empty patch", async count => {
-    const { body, text } = await summaryFor(statusScopes.slice(0, count - 198));
+    const body = await summaryFor(statusScopes.slice(0, count - 198));
     expect(body).toMatchObject({ available: true, patch: "", truncated: false });
     expect(body.files).toHaveLength(Math.min(200, count));
     expect(body.files_omitted === true).toBe(count > 200);
     expect(body.directories_collapsed).toBeUndefined();
     expect(body.partial).toBeUndefined();
-    expect(text.files).toBe(Math.min(200, count));
-    expect(text.files_omitted === true).toBe(count > 200);
-    expect(text.files_exact === false).toBe(count > 200);
   });
 
   it("does not count a folded untracked directory as an exact file or a status overflow", async () => {
-    const { body, text } = await summaryFor(["fresh"]);
+    const body = await summaryFor(["fresh"]);
     expect(body).toMatchObject({ files: [{ path: "fresh/", status: "??" }], directories_collapsed: true, patch: "" });
     expect(body.files_omitted).toBeUndefined();
-    expect(text).toMatchObject({ files: 1, directories_collapsed: true, files_exact: false });
   });
 
   it("keeps untracked status rows distinct from a truncated HEAD patch", async () => {
-    const { body, text } = await summaryFor(["src", "fresh", "extra-1"]);
+    const body = await summaryFor(["src", "fresh", "extra-1"]);
     expect(body).toMatchObject({ available: true, directories_collapsed: true, truncated: true });
     expect(body.files).toContainEqual({ path: "fresh/", status: "??" });
     expect(body.files).toContainEqual({ path: "extra-1", status: "??" });
     expect(body.files).toContainEqual({ path: "src/gone/child", status: "D" });
     expect(body.patch).not.toMatch(/fresh|extra-1/u);
     expect(body).not.toHaveProperty("split_patch");
-    expect(text).toMatchObject({ files_exact: false, directories_collapsed: true, truncated: true });
-    await expect(getScopedTaskDiff(board, { taskId: text.task_id, file_path: "fresh/" })).rejects.toMatchObject(invalid);
+    await expect(getScopedTaskDiff(board, { taskId: String(body.task_id), file_path: "fresh/" })).rejects.toMatchObject(invalid);
   });
 
   it("returns a successful empty patch for a regular untracked file", async () => {
@@ -230,22 +226,21 @@ describe("v0.7.0 single-file task diff", () => {
   });
 
   it("keeps the omission flag for 202 status rows with a complete short patch", async () => {
-    const { body, text } = await summaryFor([...statusScopes, "other.txt"]);
+    const body = await summaryFor([...statusScopes, "other.txt"]);
     expect(body.files).toHaveLength(200);
     expect(body.files).toContainEqual({ path: "other.txt", status: "M" });
     expect(body.files).not.toContainEqual({ path: "extra-2", status: "??" });
     expect(body.patch).toContain("+fallback-only");
     expect(body).toMatchObject({ files_omitted: true, truncated: false });
-    expect(text).toMatchObject({ files: 200, files_exact: false, files_omitted: true, truncated: false });
   });
 
   it("keeps both limits separate from a transient patch failure", async () => {
     gitFault.flag = "--patch";
     try {
-      const { body, text } = await summaryFor([...statusScopes, ...Array.from({ length: 30 }, (_, i) => `dir-${i}`)]);
+      const body = await summaryFor([...statusScopes, ...Array.from({ length: 30 }, (_, i) => `dir-${i}`)]);
       const flags = { scopes_omitted: true, files_omitted: true, partial: true, truncated: false, available: true };
       expect(body).toMatchObject(flags);
-      expect(text).toMatchObject({ ...flags, files: 200, files_exact: false });
+      expect(body.files).toHaveLength(200);
     } finally {
       gitFault.flag = "";
     }
@@ -280,7 +275,7 @@ describe("v0.7.0 single-file task diff", () => {
     expect(Buffer.byteLength(patch)).toBeGreaterThan(65532);
     expect(Buffer.byteLength(patch)).toBeLessThanOrEqual(65536);
     expect(JSON.stringify(result)).not.toMatch(/sibling|读 1|private-value|protected-value|fallback-only/u);
-    expect(JSON.stringify(result.content)).not.toContain("diff --git");
+    expect(appTextBody(result).patch).toBe(patch);
   });
 
   it("rejects unsafe file arguments even with fallback and checks segment boundaries", async () => {
@@ -355,7 +350,7 @@ describe("v0.7.0 single-file task diff", () => {
       review_history: [{ text: "fix [redacted]" }, { text: "approved [redacted]" }],
     } });
     expect(JSON.stringify(result)).not.toMatch(/private-value|combined/u);
-    expect(JSON.stringify(result.content)).not.toContain("approved");
+    appTextBody(result);
     expect(await getScopedTaskDiff(board, { taskId: created.id })).not.toHaveProperty("evidence");
     const failure = await getScopedTaskDiff(board, { taskId: created.id, includeDescription: true,
       worktreePath: join(home, "private-value"),
@@ -413,7 +408,7 @@ describe("v0.7.0 single-file task diff", () => {
     }
   });
 
-  it("returns complete contiguous draft pages only to a bound view and keeps their text out of tool content", async () => {
+  it("returns complete contiguous draft pages only to a bound view in both result formats", async () => {
     const name = "team_ui_get_snapshot";
     const { workspaceRoot } = board;
     const draft = new TaskBoard({ workspaceRoot, boardId: "draft", stateDir: ".agent-team" });
@@ -442,7 +437,7 @@ describe("v0.7.0 single-file task diff", () => {
         key: "one", subject: "First", description: "full body", blocked_by: [], write_scopes: [],
         verify_cmd: null, verify_timeout_seconds: null, review_model: null, max_review_rounds: null, task_id: null,
       });
-      expect(JSON.stringify(page.content)).not.toContain("full body");
+      appTextBody(page);
       await expect(tools.dispatchUiTool(name, { plan_detail }, signal)).rejects.toMatchObject(invalid);
       const args = { workspace_root: workspaceRoot, board_id: draft.boardId, plan_detail };
       expect(await bridge.handleTool(name, args)).toEqual(page.structuredContent);
@@ -456,7 +451,7 @@ describe("v0.7.0 single-file task diff", () => {
         verify_cmd: "npm test -- some-test", verify_timeout_seconds: 103, review_model: "auditor", max_review_rounds: 0, task_id: null,
       });
       expect(await bridge.handleTool(name, { ...args, plan_detail: lastRequest })).toEqual(last.structuredContent);
-      expect(JSON.stringify(last.content)).not.toContain("Final task");
+      appTextBody(last);
       await expect(bridge.handleTool(name, { ...args, plan_detail: { ...plan_detail, offset: 34 } })).rejects.toMatchObject(invalid);
       await expect(tools.dispatchUiTool(name, { ...bound, plan_detail: { ...plan_detail, revision: 99 } }, signal))
         .rejects.toMatchObject({ code: "TEAM_PLAN_STALE_REVISION" });

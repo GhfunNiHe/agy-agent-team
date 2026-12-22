@@ -407,7 +407,9 @@ async function exerciseLifecycle() {
   const linked = avatar.body.bindings[`model:${workerNode.model_alias}`];
   assert.equal(linked, avatarKey);
   assert.match(avatar.body.avatars[linked]?.src, /^data:image\/png;base64,/u);
-  assert(!JSON.stringify(avatar.content).includes("data:image"), "PNG assets should stay in the app-only result");
+  const textAvatar = JSON.parse(avatar.content[0].text);
+  assert.equal(textAvatar.avatars[linked].src, avatar.body.avatars[linked].src);
+  assert.match(textAvatar.avatars[linked].src, /^data:image\/png;base64,/u);
   const completed = (await tool("team_task_get", { ...board, task_id: task.id })).body;
   assert.equal(completed.status, "completed");
   assert.equal(completed.accepted, true);
@@ -425,7 +427,8 @@ async function exerciseLifecycle() {
     assert(blocks.some(({ kind, tool }) => kind === "tool_call" && tool === name), `Transcript is missing ${name} call`);
     assert(blocks.some(({ kind, tool }) => kind === "tool_result" && tool === name), `Transcript is missing ${name} result`);
   }
-  assert(!JSON.stringify(transcript.content).includes(finalText), "Transcript text should stay in the app-only result");
+  const textTranscript = JSON.parse(transcript.content[0].text);
+  assert.deepEqual(textTranscript.entries, transcript.body.entries);
   // Keep the independent stdio observer connected while the Sidecar reads the same board.
   // Its empty runtime must not hide the active owner or receive any control action.
   const { createSidecarWebBridge } = createRequire(import.meta.url)(join(project, "dist/sidecar/web-bridge.cjs"));

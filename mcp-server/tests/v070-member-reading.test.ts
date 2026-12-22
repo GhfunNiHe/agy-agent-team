@@ -376,9 +376,13 @@ describe("member reading modes", () => {
     expect(actions.get("textarea").value).toBe(failed ? "" : "unsent");
   });
 
-  it("shows one active task, a bounded Markdown preview and measured turn budget before opening the log", async () => {
+  it.each(["structured", "text-only"])("shows one active task, bounded Markdown preview and paged log (%s)", async format => {
     const { node, view, callServerTool, body, head } = mount();
-    callServerTool.mockResolvedValueOnce(preview("**完成**"));
+    const response = (text: string) => {
+      const reply = preview(text);
+      return format === "structured" ? reply : { content: [{ type: "text", text: JSON.stringify(reply.structuredContent) }] };
+    };
+    callServerTool.mockResolvedValueOnce(response("**完成**")).mockResolvedValueOnce(response("Expanded transcript fixture"));
     view.renderMemberView();
     await setImmediate();
     expect(callServerTool.mock.calls[0]?.slice(0, 2)).toEqual(["team_ui_member_transcript", {
@@ -397,6 +401,8 @@ describe("member reading modes", () => {
     expect(body.querySelectorAll(".task-chip")).toHaveLength(2);
     expect(body.get(".member-preview").hidden).toBe(true);
     expect(Number(callServerTool.mock.calls.at(-1)?.[1].limit)).toBeGreaterThan(6);
+    await setImmediate();
+    expect(body.get(".tr").textContent).toContain("Expanded transcript fixture");
     toggle.fire("click");
     expect(body.querySelector(".tr")).toBeNull();
     expect(body.get(".member-preview").hidden).toBe(false);

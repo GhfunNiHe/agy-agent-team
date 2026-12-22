@@ -5,6 +5,7 @@ import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import * as activity from "../src/activity.js";
 import { ACTIVITY_FILE_NAME, NATIVE_BINDINGS_FILE_NAME } from "../src/activity.js";
 import * as modelConfig from "../src/external/config.js";
+import { conservativeRedact as sharedConservativeRedact } from "../src/external/redaction-shapes.js";
 import * as webConfig from "../src/external/web-config.js";
 import { TaskBoard } from "../src/task-board.js";
 import { TeamError, type TaskBoardSnapshot } from "../src/types.js";
@@ -150,6 +151,10 @@ const fields = [
   ["aiza" + "A".repeat(20), "aiza" + "A".repeat(20)],
   ["api_key=,", "api_key=,"],
 ] as const;
+
+it("re-exports the shared conservative credential redactor from the snapshot module", () => {
+  expect(conservativeRedact).toBe(sharedConservativeRedact);
+});
 
 it.each(fields)("keeps ordered conservative rules unchanged (fixture %#)", (input, output) => {
   expect(conservativeRedact(input)).toBe(output);

@@ -6,6 +6,7 @@ import type { AddressInfo } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { Script } from 'node:vm';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
@@ -87,11 +88,18 @@ interface CliRunOptions {
 let scratch: string;
 let plugin: string;
 let entry: string;
+let appPayloadOf: (result: unknown) => Record<string, unknown> | null;
 
 const transports: StdioClientTransport[] = [];
 const sessions: string[] = [];
 
 beforeAll(async () => {
+  // Use the actual App parser; the server-side test tsconfig has no DOM types.
+  const reader = await build({
+    entryPoints: [resolve('mcp-server/ui/snapshot-reader.ts')], bundle: true, write: false,
+    platform: 'browser', target: 'es2022', format: 'iife', globalName: 'Reader',
+  });
+  appPayloadOf = new Script(reader.outputFiles[0]!.text + '\nReader.payloadOf;').runInNewContext();
   scratch = await mkdtemp(join(tmpdir(), 'agent-team-mcp-'));
   const installed = process.env.AGENT_TEAM_TEST_ENTRY;
   if (installed) {
@@ -168,6 +176,15 @@ async function call(client: Client, name: ToolName | 'team_approval_set_mode', a
   const body: unknown = JSON.parse(block.text);
   expect(block.text).toBe(JSON.stringify(body));
   return { body, error: response.isError === true };
+}
+
+function expectAppTextOnly(result: Record<string, unknown>) {
+  const { structuredContent, ...textOnly } = result;
+  expect(result.isError).not.toBe(true);
+  expect(structuredContent).toBeDefined();
+  const payload = appPayloadOf(textOnly);
+  expect(payload).toEqual(structuredContent);
+  return payload;
 }
 
 /** Environment for a spawned --board entry, without the variables that would redirect it. */
@@ -278,7 +295,7 @@ describe('Antigravity stdio MCP task board', () => {
   it('exposes all board, management and view tools and returns compact JSON', async () => {
     const { workspace } = await newSession();
     const client = await connect();
-    expect(client.getServerVersion()).toMatchObject({ name: 'agent-team-task-board', version: '1.1.1' });
+    expect(client.getServerVersion()).toMatchObject({ name: 'agent-team-task-board', version: '1.1.2' });
     const { tools } = await client.listTools();
     const config = JSON.parse(await readFile(new URL('../../mcp_config.json', import.meta.url), 'utf8'));
     expect(tools.map(({ name }) => name).sort()).toEqual(Object.keys(config.mcpServers['task-board'].tools).sort());
@@ -882,7 +899,7 @@ describe('Antigravity stdio MCP task board', () => {
     30_000,
   );
 
-  it('returns complete task list pages in structured content and only page metadata in text', async () => {
+  it('preserves task list page items and cursors for a text-only App host', async () => {
     const { workspace, session } = await newSession();
     const board = { workspace_root: workspace, board_id: 'paged-task' };
     const client = await connect({ home: session, roots: [workspace], uiHost: true });
@@ -901,21 +918,44 @@ describe('Antigravity stdio MCP task board', () => {
       const page = { task_id: request.id, revision: request.revision, field: request.field, offset, total: scopes.length };
       expect(result.isError).not.toBe(true);
       expect(result.structuredContent).toEqual({ ...page, items });
-      expect(result.content).toEqual([{ type: 'text', text: JSON.stringify({ ...page, item_count: items.length }) }]);
+      expectAppTextOnly(result);
     }
     expect(await call(client, 'team_ui_get_snapshot', { view_token, task_list: { ...request, offset: 32, revision: 2 } }))
       .toMatchObject({ error: true, body: { error: { code: 'TEAM_TASK_STALE_REVISION' } } });
   });
 
-  it('keeps scoped runtime policy settings in structured content and summarizes get and save in text', async () => {
+  it('provides full draft task details for a text-only App host', async () => {
     const { workspace, session } = await newSession();
+    const board = { workspace_root: workspace, board_id: 'paged-plan' };
+    const client = await connect({ home: session, roots: [workspace], uiHost: true });
+    const entry = { key: 'work', ...task, description: 'Full draft detail for the reader.', write_scopes: ['src'] };
+    expect(await call(client, 'team_plan_propose', { ...board, tasks: [entry] }))
+      .toMatchObject({ error: false, body: { status: 'draft', revision: 1 } });
+    const opened = await client.callTool({ name: 'team_ui_open', arguments: board });
+    const result = await client.callTool({
+      name: 'team_ui_get_snapshot', arguments: { view_token: opened._meta?.view_token, plan_detail: { revision: 1, offset: 0 } },
+    });
+    expect(expectAppTextOnly(result)).toMatchObject({
+      revision: 1, offset: 0, total: 1, next_offset: null, draft_tasks: [entry],
+    });
+  });
+
+ it('loads full scoped runtime policy for a text-only App host while keeping the save acknowledgement compact', async () => {
+    const { workspace, session } = await newSession();
+    const privateGlobalKey = 'sk-fixtureGlobalPolicy45';
+    const privateWorkspaceKey = 'sk-fixtureWorkspacePolicy92';
+    const globalPatch = { allowLeaderAutoContinue: false };
+    const globalModels = { [privateGlobalKey]: { defaultMaxTurns: 49 } };
+    const globalDir = join(session, '.gemini', 'config', 'agent-team');
+    await mkdir(globalDir, { recursive: true });
+    await writeFile(join(globalDir, 'runtime-policy.json'), JSON.stringify({ ...globalPatch, modelPolicies: globalModels }));
     const client = await connect({ home: session, roots: [workspace], uiHost: true });
     const opened = await client.callTool({ name: 'team_ui_open', arguments: { workspace_root: workspace, board_id: 'policy' } });
     const view_token = opened._meta?.view_token;
     expect(view_token).toEqual(expect.any(String));
     const scoped = { view_token, scope: 'workspace' };
     const patch = { continueTurnIncrement: 41 };
-    const modelPolicies = { 'fixture/worker': { defaultMaxTurns: 42 } };
+    const modelPolicies = { [privateWorkspaceKey]: { defaultMaxTurns: 42 } };
     const saved = await client.callTool({ name: 'team_ui_runtime_policy_save', arguments: { ...scoped, patch, modelPolicies } });
     const loaded = await client.callTool({ name: 'team_ui_runtime_policy_get', arguments: scoped });
     for (const result of [saved, loaded]) {
@@ -923,14 +963,22 @@ describe('Antigravity stdio MCP task board', () => {
       expect(result.structuredContent).toEqual({
         scope: 'workspace',
         defaults: expect.objectContaining({ continueTurnIncrement: 30 }),
-        effective: expect.objectContaining(patch),
-        globalPatch: {},
+        effective: expect.objectContaining({ ...globalPatch, ...patch }),
+        globalPatch: { ...globalPatch, modelPolicies: globalModels },
         workspacePatch: { ...patch, modelPolicies },
-        modelPolicies,
+        modelPolicies: { ...globalModels, ...modelPolicies },
       });
-      expect(result.content).toEqual([{ type: 'text', text: '{"scope":"workspace","model_policy_count":1}' }]);
     }
     expect(loaded.structuredContent).toEqual(saved.structuredContent);
+    const { structuredContent: _loadedBody, ...textOnlyLoad } = loaded;
+    expect(appPayloadOf(textOnlyLoad)).toEqual({
+      scope: 'workspace', defaults: expect.objectContaining({ continueTurnIncrement: 30 }),
+      effective: expect.objectContaining({ ...globalPatch, ...patch }), globalPatch, workspacePatch: patch,
+    });
+    expect(JSON.stringify(loaded.content)).not.toContain(privateGlobalKey);
+    expect(JSON.stringify(loaded.content)).not.toContain(privateWorkspaceKey);
+    const { structuredContent: _savedBody, ...textOnlySave } = saved;
+    expect(appPayloadOf(textOnlySave)).toEqual({ scope: 'workspace', model_policy_count: 2 });
   });
 
   it('delivers built-in pixel avatars and scoped bindings only to the app view', async () => {
@@ -953,14 +1001,16 @@ describe('Antigravity stdio MCP task board', () => {
       nodes: [expect.objectContaining({ id: 'lead', avatar_key: expect.any(String) })],
     });
     expect(snapshot.structuredContent).not.toHaveProperty("avatars");
+    expect(JSON.stringify(snapshot.content)).not.toContain("data:image");
     const art = await client.callTool({ name: 'team_ui_get_avatars', arguments: args });
     expect(art.isError).not.toBe(true);
     expect(art.structuredContent).toMatchObject({ avatars: {
       default: { mode: 'single', size: 64, src: expect.stringMatching(/^data:image\/png;base64,/) },
     } });
     expect(art.structuredContent).toHaveProperty("bindings", { lead: "claude" });
-    expect(JSON.stringify(art.content)).not.toContain("claude");
-    expect(JSON.stringify(art.content)).not.toContain("data:image");
+    expectAppTextOnly(art);
+    expect(Buffer.byteLength(JSON.stringify(art.structuredContent))).toBeLessThanOrEqual(800 * 1024);
+    expect(JSON.stringify(art.content)).not.toContain(token);
     expect(JSON.stringify(art.structuredContent)).not.toContain(token);
   });
 
@@ -987,7 +1037,7 @@ describe('Antigravity stdio MCP task board', () => {
       ],
     });
     expect(JSON.stringify(settings)).not.toContain(secret);
-    expect(settings.content).toEqual([{ type: 'text', text: '{"ok":true}' }]);
+    expectAppTextOnly(settings);
     for (const result of [
       await bare.callTool({ name: 'team_ui_avatar_settings_get', arguments: { view_token } }),
       await appCall('team_ui_avatar_bindings_save', { view_token: 'a'.repeat(43), scope: 'workspace', active_pack_id: 'chibi-doll', bindings: {} }),
@@ -1012,7 +1062,8 @@ describe('Antigravity stdio MCP task board', () => {
     const avatarKeys = ['claude', 'deepseek', 'gemini', 'grok', 'kimi', 'llama', 'minimax', 'openai', 'qwen', 'zai'];
     expect(preview.structuredContent).toHaveProperty('avatars', Object.fromEntries(avatarKeys.map(key => [key, expect.any(Object)])));
     expect(preview.structuredContent).not.toHaveProperty('nextCursor');
-    expect(preview.content).toEqual([{ type: 'text', text: '{"avatars":10}' }]);
+    expectAppTextOnly(preview);
+    expect(Buffer.byteLength(JSON.stringify(preview.structuredContent))).toBeLessThanOrEqual(800 * 1024);
     const selected = await appCall('team_ui_avatar_bindings_save', {
       scope: 'workspace', active_pack_id: 'chibi-doll', bindings: { 'model:fixture/echo': 'kimi' },
     });
@@ -1021,7 +1072,8 @@ describe('Antigravity stdio MCP task board', () => {
       activePackId: 'chibi-doll', bindings: { 'model:fixture/echo': 'kimi' },
       packBindings: { roles: { lead: 'gemini', native: 'gemini', default: 'deepseek' } },
     });
-    expect((await appCall('team_ui_avatar_portrait_get', { pack_id: 'chibi-doll', avatar_key: 'kimi' })).structuredContent).toEqual({ src: null });
+    const portrait = await appCall('team_ui_avatar_portrait_get', { pack_id: 'chibi-doll', avatar_key: 'kimi' });
+    expect(expectAppTextOnly(portrait)).toEqual({ src: null });
 
     const upload = {
       scope: 'workspace', pack_id: 'test-pack', pack_name: 'Local fixture', avatar_key: 'test',
@@ -1032,7 +1084,7 @@ describe('Antigravity stdio MCP task board', () => {
     const png = (await readFile(resolve('mcp-server/src/assets/avatar-packs/chibi-doll/kimi.png'))).toString('base64');
     const saved = await appCall('team_ui_avatar_upload', { ...upload, png });
     expect(saved.structuredContent).toMatchObject({ packs: expect.arrayContaining([{ id: 'test-pack', scope: 'workspace', name: 'Local fixture' }]) });
-    expect(saved.content).toEqual([{ type: 'text', text: '{"ok":true}' }]);
+    expectAppTextOnly(saved);
     expect((await appCall('team_ui_avatar_pack_get', { pack_id: 'test-pack', pack_scope: 'workspace' })).structuredContent).toMatchObject({
       avatars: { test: { label: 'Local sprite', displayMode: 'sprite', src: 'data:image/png;base64,' + png } },
     });
@@ -1085,8 +1137,8 @@ describe('Antigravity stdio MCP task board', () => {
 
     const opened = await hosted.callTool({ name: begin, arguments: beginArgs });
     expect(opened.structuredContent).toEqual({ import_id: expect.any(String), pack_id: 'rpc-art', expected_files: ['test.png'] });
-    expect(opened.content).toEqual([{ type: 'text', text: '{"ok":true}' }]);
-    const started = opened.structuredContent;
+    const started = expectAppTextOnly(opened);
+    expect(JSON.stringify(opened.content)).not.toContain(view_token);
     if (typeof started !== 'object' || started === null || !('import_id' in started) || typeof started.import_id !== 'string') {
       throw new Error('Missing import handle');
     }
@@ -1156,6 +1208,7 @@ describe('Antigravity stdio MCP task board', () => {
           { workspace_root: separateWorkspace, label: 'other workspace' },
         ] } : {}),
       });
+      expectAppTextOnly(menu);
       expect(menu._meta).toBeUndefined();
       expect(await readdir(workspace)).toEqual([]);
       expect(await readdir(separateWorkspace)).toEqual([]);
@@ -1165,6 +1218,18 @@ describe('Antigravity stdio MCP task board', () => {
       }
     },
   );
+
+  it('reports an explicit switch to an empty workspace to a text-only App host', async () => {
+    const { workspace, separateWorkspace, session } = await newSession();
+    const client = await connect({ home: session, roots: [workspace, separateWorkspace], uiHost: true });
+    const result = await client.callTool({
+      name: 'team_ui_bootstrap', arguments: { switch_workspace_root: separateWorkspace },
+    });
+    expect(expectAppTextOnly(result)).toMatchObject({
+      needs_selection: true, active_workspace_root: separateWorkspace, workspace_changed: true, boards: [],
+    });
+    expect(result._meta).toBeUndefined();
+  });
 
   it('preserves explicit hosted defaults and the legacy no-host open snapshot', async () => {
     const { workspace, separateWorkspace, session } = await newSession();
@@ -1217,7 +1282,8 @@ describe('Antigravity stdio MCP task board', () => {
         { ...second, task_count: 1, updated_at: expect.any(String) }]),
     });
     expect(bootstrap.structuredContent).toHaveProperty("boards.length", 2);
-    expect(JSON.stringify(bootstrap.content)).not.toContain(workspace);
+    expectAppTextOnly(bootstrap);
+    expect(JSON.stringify(bootstrap.content)).not.toContain(String(token));
     expect(bootstrap._meta?.view_token).toBe(token);
     // Restoring and binding do not rewrite the recent/active project or a default journal.
     expect(await Promise.all(preferences.map(file => readFile(file)))).toEqual(before);
@@ -1229,11 +1295,16 @@ describe('Antigravity stdio MCP task board', () => {
     const selected = await reopened.callTool({ name: 'team_ui_select_board', arguments: { ...second, view_token: token } });
     expect(selected.isError).not.toBe(true);
     expect(selected.structuredContent).toMatchObject(second);
+    expect(expectAppTextOnly(selected)).toHaveProperty('boards.length', 2);
     const selectedToken = selected._meta?.view_token;
     expect(selectedToken).toEqual(expect.any(String));
     expect(selectedToken).not.toBe(token);
+    expect(JSON.stringify(selected.content)).not.toContain(String(selectedToken));
     const stillFirst = await reopened.callTool({ name: 'team_ui_get_snapshot', arguments: { view_token: otherToken } });
     expect(stillFirst.structuredContent).toMatchObject({ board_id: 'first' });
+    expect(expectAppTextOnly(stillFirst)).toMatchObject({
+      nodes: [expect.objectContaining({ id: 'lead' })], tasks: [expect.objectContaining({ subject: task.subject })],
+    });
     const settings = await reopened.callTool({ name: 'team_ui_approval_save', arguments: { view_token: selectedToken, scope: 'workspace', mode: 'auto' } });
     expect(settings.structuredContent).toMatchObject({ mode: 'auto', source: 'workspace', workspace_mode: 'auto', global_mode: null });
     const cli = await connect({ home: session });
@@ -1274,7 +1345,7 @@ describe('Antigravity stdio MCP task board', () => {
     expect(await snapshot()).toMatchObject({ board_id: 'first', archived: false });
   });
 
-  it('returns board cleanup IDs in structured content and only counts in text', async () => {
+  it('returns board cleanup ID arrays to a text-only App host', async () => {
     const { workspace, session } = await newSession();
     const client = await connect({ home: session, roots: [workspace], uiHost: true });
     const current = { workspace_root: workspace, board_id: 'current' };
@@ -1292,7 +1363,7 @@ describe('Antigravity stdio MCP task board', () => {
     const result = await client.callTool({ name: 'team_ui_boards_cleanup', arguments: { view_token } });
     expect(result.isError).not.toBe(true);
     expect(result.structuredContent).toEqual({ archived: ['finished'], skipped: ['current'] });
-    expect(result.content).toEqual([{ type: 'text', text: '{"archived_count":1,"skipped_count":1}' }]);
+    expectAppTextOnly(result);
   });
 
   it('restores an explicitly opened empty board without creating one on bootstrap', async () => {
@@ -1315,6 +1386,7 @@ describe('Antigravity stdio MCP task board', () => {
     expect(restored.structuredContent).toMatchObject({
       ...board, boards: [{ ...board, task_count: 0, updated_at: expect.any(String) }],
     });
+    expectAppTextOnly(restored);
     expect(restored._meta?.view_token).toEqual(expect.any(String));
     expect(restored._meta?.view_token).not.toBe(manual._meta?.view_token);
 
@@ -1514,7 +1586,7 @@ describe('Phase 4 app-only connection settings', () => {
       const appCall = (name: ToolName, args: Record<string, unknown> = {}) => hosted.callTool({ name, arguments: { view_token, scope, ...args } });
       const initial = await appCall('team_ui_models_list');
       expect(initial.structuredContent).toMatchObject({ providers: [], presets: expect.arrayContaining([expect.objectContaining({ id: 'openai-compatible' })]) });
-      expect(initial.content).toEqual([{ type: 'text', text: '{"ok":true}' }]);
+      expectAppTextOnly(initial);
       for (const denied of [
         await bare.callTool({ name: 'team_ui_models_list', arguments: { view_token, scope } }),
         await appCall('team_ui_models_list', { view_token: 'x'.repeat(43) }),
@@ -1532,14 +1604,21 @@ describe('Phase 4 app-only connection settings', () => {
       const remote = await appCall('team_ui_models_save', { scope: 'global', draft: { ...draft, id: 'mock-remote', baseUrl: 'https://models.example.com/v1', apiKey: secret, models: [{ id: 'mock-id' }] } });
       expect(remote.structuredContent).toMatchObject({ providers: [{ id: 'mock-remote', credential: { configured: true, keyPreview: '••••••••' } }] });
       expect(JSON.stringify(remote)).not.toContain(secret);
-      expect(JSON.stringify(remote.content)).not.toContain('mock-remote');
+      expectAppTextOnly(remote);
       const descriptors = await call(hosted, 'team_external_list_models', board);
       expect(JSON.stringify(descriptors)).toContain('local-fixture/model-fixture');
       expect(JSON.stringify(descriptors)).not.toContain(secret);
       const search = { kind: 'search', id: 'local-search', displayName: 'Local search fixture', endpoint: base + '/search', method: 'GET', authType: 'none', enabled: true, requestTemplate: '{"q":"{{query}}"}', resultsPath: 'items', titleField: 'name', urlField: 'link', snippetField: 'description' };
-      expect((await appCall('team_ui_web_config_save', { change: { provider: search, routes: { search: 'local-search' } } })).structuredContent)
+      const savedWeb = await appCall('team_ui_web_config_save', { change: { provider: search, routes: { search: 'local-search' } } });
+      expect(expectAppTextOnly(savedWeb))
         .toMatchObject({ routes: { search: 'local-search', fetch: 'http', fallback: false } });
-      expect((await appCall('team_ui_web_config_test', { draft: search })).structuredContent).toEqual({ ok: true, count: 1 });
+      const webConfig = await appCall('team_ui_web_config_get');
+      expect(expectAppTextOnly(webConfig)).toMatchObject({
+        routes: { search: 'local-search', fetch: 'http', fallback: false },
+        search: expect.arrayContaining([expect.objectContaining({ id: search.id, requestTemplate: search.requestTemplate })]),
+      });
+      expect(JSON.stringify(webConfig.content)).not.toContain(secret);
+      expect(expectAppTextOnly(await appCall('team_ui_web_config_test', { draft: search }))).toEqual({ ok: true, count: 1 });
       expect(requests).toEqual([{ url: '/v1/models', auth: undefined, query: undefined }, { url: '/search', auth: undefined, query: 'Example Domain' }]);
       for (const [reply, details, message] of [
         [await appCall('team_ui_models_test', { draft: { ...draft, baseUrl: base + '/denied/v1' } }),
@@ -1718,10 +1797,10 @@ describe('Phase 1.5 external teammate MCP', () => {
       if (typeof view_token !== 'string') throw new Error('View token missing');
       const firstPage = await client.callTool({ name: 'team_ui_member_transcript', arguments: { view_token, member_id: member.member_id, limit: 2 } });
       expect(firstPage.structuredContent).toMatchObject({ entries: [{ role: 'user' }, { role: 'assistant' }], has_more: true, next_index: 1 });
-      expect(JSON.stringify(firstPage.content)).not.toContain('Claim and complete');
+      expect(JSON.stringify(expectAppTextOnly(firstPage))).toContain('Claim and complete');
       const nextPage = await client.callTool({ name: 'team_ui_member_transcript', arguments: { view_token, member_id: member.member_id, after_index: 1, limit: 50 } });
-      expect(JSON.stringify(nextPage.structuredContent)).toContain('External work done.');
-      expect(JSON.stringify(nextPage.structuredContent)).not.toContain(secret);
+      expect(JSON.stringify(expectAppTextOnly(nextPage))).toContain('External work done.');
+      expect(JSON.stringify(nextPage)).not.toContain(secret);
       const invalidView = await client.callTool({ name: 'team_ui_member_transcript', arguments: { view_token: 'a'.repeat(43), member_id: member.member_id } });
       expect(invalidView.isError).toBe(true);
       expect(invalidView.structuredContent).toBeUndefined();
@@ -2151,7 +2230,8 @@ describe('UI workspace root query recovery', () => {
     const [open, bootstrap] = await Promise.all([run('team_ui_open'), run('team_ui_bootstrap')]);
     expect.soft(open, 'empty open must not issue a history token').toEqual({ content: retryText, structuredContent: retry });
     expect.soft(bootstrap, 'unbound bootstrap must not surface history').toEqual({
-      content: retryText, structuredContent: { ...retry, boards: [] },
+      content: [{ type: 'text', text: JSON.stringify(bootstrap.structuredContent) }],
+      structuredContent: { ...retry, boards: [] },
     });
     // An explicit workspace is still an intentional open, not a discovery grant.
     view(await run('team_ui_open', b), b.board_id);
@@ -2186,7 +2266,7 @@ describe('UI workspace root query recovery', () => {
       else advertise(a.workspace_root);
       const rebound = await run('team_ui_bootstrap', { view_token: old });
       expect.soft(rebound, stage).toEqual({
-        content: retryText,
+        content: [{ type: 'text', text: JSON.stringify(rebound.structuredContent) }],
         structuredContent: { ...retry, boards: stage === 'query failure' ? [] : [expect.objectContaining(a)] },
       });
       const navigation = await Promise.allSettled([
@@ -2218,8 +2298,10 @@ describe('UI workspace root query recovery', () => {
         : pathToFileURL(join(a.workspace_root, 'absent')).href;
       listRoots.mockResolvedValue({ roots: [{ uri }] });
       expect(await run('team_ui_open')).toEqual({ content: retryText, structuredContent: retry });
-      expect(await run('team_ui_bootstrap', { view_token })).toEqual({
-        content: retryText, structuredContent: { ...retry, boards: [] },
+      const bootstrap = await run('team_ui_bootstrap', { view_token });
+      expect(bootstrap).toEqual({
+        content: [{ type: 'text', text: JSON.stringify(bootstrap.structuredContent) }],
+        structuredContent: { ...retry, boards: [] },
       });
     },
   );

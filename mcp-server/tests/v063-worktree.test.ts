@@ -111,18 +111,26 @@ function makeUiContext(
   board: TaskBoard,
   worktreeFor: (memberId: string) => string | undefined,
   generationFor: (memberId: string) => number = () => 1_000,
+  redactForTest = redact,
 ): ToolContext {
   const runtime = {
     getWorktreePath: (_board: TaskBoard, memberId: string): string | null => worktreeFor(memberId) ?? null,
     status: async (_board: TaskBoard, memberId: string) => ({ member_id: memberId, created_at: generationFor(memberId) }),
+    activeWorktreePaths: () => [],
   };
   return {
     assertActive: (_signal: AbortSignal): void => undefined,
     boardFor: async (_args: { workspace_root?: string; board_id?: string }, _signal: AbortSignal) => board,
     externalRuntime: async () => runtime,
-    verifyRedactorFor: async (_root: string) => redact,
+    verifyRedactorFor: async (_root: string) => redactForTest,
     currentRuntime: Promise.resolve(runtime),
   } as unknown as ToolContext;
+}
+
+function worktreeText(reply: Awaited<ReturnType<ReturnType<typeof registerUiControls>["dispatchUiControl"]>>) {
+  const [text] = reply.content;
+  if (text?.type !== "text") throw new Error("Missing worktree text fallback.");
+  return JSON.parse(text.text) as Record<string, unknown>;
 }
 
 describe("task merge confirmations bind the preflight (P1-06/P2-16)", () => {
@@ -973,12 +981,28 @@ describe("ui worktree controls enforce acceptance and live ownership", () => {
       expect(git(workspaceRoot, "rev-parse", "HEAD")).toBe(advanced);
       expect(git(workspaceRoot, "status", "--porcelain")).toBe("");
 
-      const third = await call("team_ui_worktree_check", { task_id: task.id, member_id: "ext:a", strategy: "squash" });
-      expect(third).toMatchObject({ ok: true, can_merge: true });
-      const merged = await call("team_ui_worktree_merge", {
+      const appCall = (name: string, args: Record<string, unknown>) =>
+        controls.dispatchUiControl(name, { view_token: "a".repeat(43), ...args }, never);
+      const pathOnly = await appCall("team_ui_worktree_check", { member_id: "ext:a", path_only: true });
+      expect(worktreeText(pathOnly)).toEqual({ worktree_path: worktreePath });
+      const checked = await appCall("team_ui_worktree_check", { task_id: task.id, member_id: "ext:a", strategy: "squash" });
+      const third = worktreeText(checked);
+      expect(third).toMatchObject({ ok: true, can_merge: true, worktree_head: expect.any(String),
+        changed_files: ["src.txt"], conflict_files: [], out_of_scope_files: [] });
+      expect(checked.structuredContent).toMatchObject({ main_head: advanced, historical_changed_files: ["src.txt"], committed_changed_files: ["src.txt"],
+        confirmation_id: third.confirmation_id, confirmation_expires_at: third.confirmation_expires_at });
+      expect(third).not.toHaveProperty("historical_changed_files");
+      expect(third).not.toHaveProperty("committed_changed_files");
+      expect(third.confirmation_expires_at).toEqual(expect.any(String));
+      expect(third.confirmation_id).toMatch(/^wtc_[0-9a-f]{32}$/u);
+      const mergeReply = await appCall("team_ui_worktree_merge", {
         task_id: task.id, member_id: "ext:a", strategy: "squash", confirmed: true, confirmation_id: third.confirmation_id,
       });
-      expect(merged).toMatchObject({ merged: true, strategy: "squash" });
+      expect(mergeReply.structuredContent).toMatchObject({ strategy: "squash", changed_files: ["src.txt"], worktree_path: worktreePath });
+      const merged = worktreeText(mergeReply);
+      expect(merged).toMatchObject({ merged: true, outcome: "staged", message: expect.any(String) });
+      expect(merged).not.toHaveProperty("worktree_path");
+      expect(merged).not.toHaveProperty("changed_files");
       expect(readText(join(workspaceRoot, "src.txt"))).toBe("changed\n");
 
       await expect(call("team_ui_worktree_merge", {
@@ -1000,6 +1024,64 @@ describe("ui worktree controls enforce acceptance and live ownership", () => {
       await board.close();
     }
   }, 30_000);
+
+  it.each([
+    { path: "sk-fixturePrivatePath22.txt", checkout: "worktree", display: "[redacted]" },
+    { path: "ghp_" + "g".repeat(20) + ".txt", checkout: "worktree", display: "[redacted]" },
+    { path: "AIza" + "a".repeat(20) + ".txt", checkout: "worktree", display: "[redacted]" },
+    { path: "workspace-private-filename.txt", checkout: "worktree", display: "[redacted]" },
+    { path: "src.txt", checkout: "sk-fixturePrivateCheckout22", display: "src.txt" },
+  ])("refuses text-only confirmation for $path in $checkout when a path is withheld", async ({ path: changedPath, checkout, display }) => {
+    const workspaceRoot = repository();
+    const worktreePath = join(fixture(), checkout);
+    git(workspaceRoot, "worktree", "add", "--detach", worktreePath, "HEAD");
+    const mainHead = git(workspaceRoot, "rev-parse", "HEAD");
+    writeFileSync(join(worktreePath, changedPath), "fixture\n");
+    git(worktreePath, "add", "--", changedPath);
+    git(worktreePath, "commit", "-m", "change");
+    const board = new TaskBoard({ workspaceRoot, boardId: "text-worktree" });
+    try {
+      const task = await board.createTask({ subject: "Scoped merge", description: "Fixture", writeScopes: [changedPath] });
+      const claimed = await board.updateTask({ taskId: task.id, expectedRevision: task.revision, action: "claim", caller: "ext:a", callerRole: "member" });
+      const completed = await board.updateTask({ taskId: task.id, expectedRevision: claimed.revision, action: "complete", caller: "ext:a", callerRole: "member" });
+      expect(completed).toMatchObject({ status: "completed" });
+      const context = makeUiContext(board, id => id === "ext:a" ? worktreePath : undefined, undefined,
+        text => text.replaceAll("workspace-private-filename", "[redacted]"));
+      const controls = registerUiControls(context, () => board);
+      const reply = await controls.dispatchUiControl("team_ui_worktree_check", {
+        view_token: "a".repeat(43), task_id: task.id, member_id: "ext:a", strategy: "squash",
+      }, never);
+      expect(reply.structuredContent).toMatchObject({ ok: true, can_merge: true, changed_files: [changedPath],
+        confirmation_id: expect.stringMatching(/^wtc_[0-9a-f]{32}$/u), confirmation_expires_at: expect.any(String) });
+      const fallback = worktreeText(reply);
+      expect(fallback).toMatchObject({ ok: true, can_merge: false, changed_files: [display], message: expect.stringContaining("withheld") });
+      expect(fallback).not.toHaveProperty("message_i18n");
+      expect(fallback).not.toHaveProperty("confirmation_id");
+      expect(fallback).not.toHaveProperty("confirmation_expires_at");
+      expect(JSON.stringify(fallback)).not.toContain(display === "[redacted]" ? changedPath : checkout);
+      expect(git(workspaceRoot, "rev-parse", "HEAD")).toBe(mainHead);
+    } finally { await board.close(); }
+  }, 30_000);
+
+  it("omits unsafe path-only replies and GC checkout paths from text", async () => {
+    const workspaceRoot = repository();
+    const worktreePath = join(fixture(), "agent-team-sk-fixtureOldCheckout32", "worktree");
+    git(workspaceRoot, "worktree", "add", "--detach", worktreePath, "HEAD");
+    const board = new TaskBoard({ workspaceRoot, boardId: "check-gc" });
+    try {
+      const controls = registerUiControls(makeUiContext(board, () => worktreePath), () => board);
+      const view_token = "a".repeat(43);
+      const pathOnly = await controls.dispatchUiControl("team_ui_worktree_check", { view_token, member_id: "ext:a", path_only: true }, never);
+      expect(pathOnly.structuredContent).toEqual({ worktree_path: worktreePath });
+      expect(worktreeText(pathOnly)).toEqual({ worktree_path: null });
+      const gc = await controls.dispatchUiControl("team_ui_worktree_gc", { view_token, dry_run: true }, never);
+      expect(gc.structuredContent).toMatchObject({ pruned: false, skipped_paths: expect.arrayContaining([worktreePath]) });
+      expect(worktreeText(gc)).toMatchObject({ pruned: false, message: expect.any(String) });
+      expect(worktreeText(gc)).not.toHaveProperty("skipped_paths");
+      expect(worktreeText(gc)).not.toHaveProperty("removed_paths");
+      expect(JSON.stringify(gc.content)).not.toContain("fixtureOldCheckout32");
+    } finally { await board.close(); }
+  });
 });
 
 describe("sidecar bridge keeps task merges behind the runtime (P1-06)", () => {

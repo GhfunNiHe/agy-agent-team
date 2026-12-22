@@ -16,6 +16,7 @@ import {
   type ActivityMember as StoredActivityMember,
 } from "../activity.js";
 import { MAX_MODEL_ALIAS_LENGTH, loadModelRegistry } from "../external/config.js";
+import { conservativeRedact, type Redactor } from "../external/redaction-shapes.js";
 import { activeReviewTaskIds } from "../review-execution.js";
 import { createWebRedactor } from "../external/web-config.js";
 import { accentForKey } from "./avatars.js";
@@ -38,7 +39,8 @@ import {
   type UiUsage,
 } from "./contract.js";
 
-type Redactor = (text: string) => string;
+export { conservativeRedact };
+
 type PlanStatus = "draft" | "approved" | "rejected";
 
 const MAX_TASKS = 256;
@@ -296,31 +298,6 @@ function markdownText(value: string, redact: Redactor): string {
 
 function markdownPreview(value: string, redact: Redactor): string {
   return clipBySize(markdownText(value, redact), MAX_OUTPUT_CHARS, MAX_OUTPUT_BYTES);
-}
-
-const CONSERVATIVE_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
-  [/sk-ant-[A-Za-z0-9_-]{8,}/gu, "[redacted]"],
-  [/sk-[A-Za-z0-9_-]{8,}/gu, "[redacted]"],
-  [/AIza[0-9A-Za-z_-]{20,}/gu, "[redacted]"],
-  [/gh[pousr]_[A-Za-z0-9]{20,}/gu, "[redacted]"],
-  [/(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/giu, "$1[redacted]"],
-  [/((?:api[-_ ]?key|access[-_ ]?token|secret|password|token)\s*[:=]\s*)[^\s,;]+/giu, "$1[redacted]"],
-];
-
-// Every conservative rule requires one of these literals (the assignment
-// alternatives all end in key, token, secret or password). Keep /iu here:
-// Unicode case folding also applies to the original Bearer/assignment rules.
-const CONSERVATIVE_CANDIDATE = /sk-|AIza|gh[pousr]_|bearer\s|(?:key|token|secret|password)\s*[:=]/iu;
-
-export function conservativeRedact(text: string): string {
-  // The shortest possible match is "token=x". Most display strings need no
-  // replacement, so avoid six scans without skipping configured literal keys.
-  if (text.length < 7 || !CONSERVATIVE_CANDIDATE.test(text)) return text;
-  let output = text;
-  for (const [pattern, replacement] of CONSERVATIVE_PATTERNS) {
-    output = output.replace(pattern, replacement);
-  }
-  return output;
 }
 
 /**

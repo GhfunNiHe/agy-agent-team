@@ -7,9 +7,10 @@ import { z } from 'zod/v4';
 import { realpathSync } from 'node:fs';
 import * as path from 'node:path';
 import { MAX_MODEL_ALIAS_LENGTH, WORKSPACE_TOOL_NAMES } from '../external/config.js';
-import type { WorktreeTaskBinding } from '../worktree-merge.js';
+import { REDACTED, type Redactor } from '../external/redaction-shapes.js';
+import type { WorktreeCheckResult, WorktreeMergeResult, WorktreeTaskBinding } from '../worktree-merge.js';
 import { deferTool, externalMemberId, validateExternal } from './shared.js';
-import { uiBoundArgs, uiTaskId, uiResult } from './ui-common.js';
+import { uiBoundArgs, uiTaskId, uiResult, uiTextDescriptor, uiTextRedactor } from './ui-common.js';
 
 const uiMemberActionArgs = z.strictObject({
   member_id: externalMemberId,
@@ -67,9 +68,55 @@ export const controlTools = [
   deferTool('team_ui_worktree_gc', 'Remove only merged, clean, inactive plugin worktrees.', uiBoundArgs.extend(uiWorktreeGcArgs.shape)),
 ];
 
-interface ControlResult {
+interface ControlResponse {
   body: Record<string, unknown>;
-  text?: Record<string, unknown>;
+  textFallback?: Record<string, unknown>;
+}
+
+function privatePath(value: string, redact: Redactor): boolean {
+  return value.includes(REDACTED) || /[\x00-\x1f\x7f]/u.test(value) || redact(value) !== value;
+}
+
+function worktreeMessage(result: Pick<WorktreeCheckResult, "message" | "message_i18n">, redact: Redactor, unavailable: string) {
+  // Git diagnostics without a known display descriptor may embed arbitrary repository paths.
+  return result.message_i18n === undefined ? { message: unavailable }
+    : { message: redact(result.message), message_i18n: uiTextDescriptor(result.message_i18n, redact) };
+}
+
+function worktreeCheckText(result: WorktreeCheckResult, options: { workspaceRoot: string; worktreePath: string; redact: Redactor }) {
+  const redact = uiTextRedactor(options.redact);
+  const privateFile = (file: string) => privatePath(file, redact) || path.win32.isAbsolute(file)
+    || /^[A-Za-z]:/u.test(file) || file.split(/[\\/]/u).includes('..');
+  let withheld = privatePath(options.workspaceRoot, redact) || privatePath(options.worktreePath, redact);
+  const displayPaths = (files: string[]) => files.map(file => {
+    if (!privateFile(file)) return file;
+    withheld = true;
+    return REDACTED;
+  });
+  const conflict_files = displayPaths(result.conflict_files);
+  const changed_files = displayPaths(result.changed_files);
+  const out_of_scope_files = displayPaths(result.out_of_scope_files);
+  withheld ||= result.historical_changed_files.some(privateFile) || result.committed_changed_files?.some(privateFile) === true;
+  // Do not let a text-only host arm merge when the operator cannot inspect the original paths.
+  const can_merge = !withheld && result.can_merge;
+  return {
+    ok: result.ok, can_merge, scoped: result.scoped, worktree_head: result.worktree_head,
+    conflict_files, changed_files, out_of_scope_files,
+    ...(can_merge && result.confirmation_id !== undefined && {
+      confirmation_id: result.confirmation_id, confirmation_expires_at: result.confirmation_expires_at,
+    }),
+    ...(withheld ? { message: 'Automatic merge is unavailable because sensitive paths were withheld. Review the changes in the workspace before merging.' }
+      : worktreeMessage(result, redact, 'Unable to check the Git worktree safely.')),
+  };
+}
+
+function worktreeMergeText(result: WorktreeMergeResult, redact: Redactor) {
+  const { merged, outcome, committed, staged } = result;
+  const message = result.commit_failed === true
+    ? { message: 'Changes were staged but Git commit failed. Check git status before committing manually.',
+      message_i18n: uiI18n('backend.worktree.squashCommitFailed', { detail: REDACTED }) }
+    : worktreeMessage(result, redact, 'Check git status to verify the worktree merge.');
+  return { merged, outcome, committed, staged, ...message };
 }
 
 /** Same directory identity the merge preflight uses (case-folded on Windows). */
@@ -254,7 +301,7 @@ export function registerUiControls(context: ToolContext, requireView: (token: st
     );
   }
 
-  async function dispatch(name: string, board: TaskBoard, rawArgs: unknown, signal: AbortSignal): Promise<ControlResult> {
+  async function dispatch(name: string, board: TaskBoard, rawArgs: unknown, signal: AbortSignal, app: boolean): Promise<ControlResponse> {
     assertActive(signal);
     switch (name) {
       case 'team_ui_task_reassign_retry': {
@@ -350,13 +397,18 @@ export function registerUiControls(context: ToolContext, requireView: (token: st
           const runtime = await context.currentRuntime;
           assertActive(signal);
           const path = runtime?.getWorktreePath(board, args.member_id);
-          const worktree_path = path ? (await verifyRedactorFor(board.workspaceRoot))(path) : null;
-          return { body: { worktree_path }, text: { has_worktree: Boolean(worktree_path) } };
+          if (!path) return { body: { worktree_path: null } };
+          const redact = await verifyRedactorFor(board.workspaceRoot);
+          const worktree_path = redact(path);
+          return { body: { worktree_path },
+            ...(app && privatePath(path, uiTextRedactor(redact)) ? { textFallback: { worktree_path: null } } : {}),
+          };
         }
         const { checkWorktreeMergeConflicts } = await import('../worktree-merge.js');
         assertActive(signal);
-        const result = await checkWorktreeMergeConflicts(await worktreeOptions(board, args));
-        return { body: { ...result }, text: { can_merge: result.can_merge, conflicts: result.conflict_files.length } };
+        const options = await worktreeOptions(board, args);
+        const result = await checkWorktreeMergeConflicts(options);
+        return { body: { ...result }, ...(app && { textFallback: worktreeCheckText(result, options) }) };
       }
       case 'team_ui_worktree_merge': {
         const args = validateExternal(uiWorktreeMergeArgs, rawArgs);
@@ -373,10 +425,7 @@ export function registerUiControls(context: ToolContext, requireView: (token: st
             revalidate: async () => { await assertTaskMergeStillCurrent(board, options); },
           }),
         });
-        return {
-          body: { ...result },
-          text: { merged: result.merged, strategy: result.strategy, outcome: result.outcome },
-        };
+        return { body: { ...result }, ...(app && { textFallback: worktreeMergeText(result, uiTextRedactor(options.redact)) }) };
       }
       case 'team_ui_task_diff': {
         const args = validateExternal(z.strictObject({
@@ -396,15 +445,7 @@ export function registerUiControls(context: ToolContext, requireView: (token: st
           redact,
           signal,
         });
-        // Keep the legacy numeric field as the returned row count, never an inferred total.
-        const { task_id, scoped, files, scopes_omitted, files_omitted, directories_collapsed,
-          available, partial, skipped_unscoped, truncated } = result;
-        const sample = scopes_omitted || files_omitted || directories_collapsed || !available || partial || skipped_unscoped;
-        return { body: { ...result }, text: {
-          task_id, scoped, files: files.length,
-          ...(args.file_path === undefined && { available, partial, skipped_unscoped, truncated,
-            scopes_omitted, files_omitted, directories_collapsed, ...(sample && { files_exact: false }) }),
-        } };
+        return { body: { ...result } };
       }
       case 'team_ui_worktree_gc': {
         const args = validateExternal(uiWorktreeGcArgs, rawArgs);
@@ -418,7 +459,10 @@ export function registerUiControls(context: ToolContext, requireView: (token: st
           ...(runtime && { activeWorktreePaths: runtime.activeWorktreePaths(board.workspaceRoot) }),
           redact,
         });
-        return { body: { ...result }, text: { pruned: result.pruned, removed: result.removed_paths.length } };
+        return { body: { ...result }, ...(app && { textFallback: {
+          pruned: result.pruned,
+          ...worktreeMessage(result, uiTextRedactor(redact), 'Unable to inspect Git worktrees safely.'),
+        } }) };
       }
       default:
         throw new TeamError('TEAM_INVALID_ARGUMENT', 'Unsupported runtime control tool.', { message_i18n: uiI18n('backend.uiControl.error.unknownTool') });
@@ -427,8 +471,8 @@ export function registerUiControls(context: ToolContext, requireView: (token: st
 
   async function dispatchUiControl(name: string, rawArgs: unknown, signal: AbortSignal) {
     const { view_token, ...args } = validateExternal(uiBoundArgs.loose(), rawArgs);
-    const { body, text } = await dispatch(name, requireView(view_token), args, signal);
-    return uiResult(body, { text });
+    const { body, textFallback } = await dispatch(name, requireView(view_token), args, signal, true);
+    return uiResult(body, { textFallback });
   }
 
   const handleRuntimeControlTool: RuntimeControlHandler = async (name, rawArgs, signal) => {
@@ -438,8 +482,7 @@ export function registerUiControls(context: ToolContext, requireView: (token: st
       throw new TeamError('TEAM_INVALID_ARGUMENT', 'workspace_root and board_id are required.', { message_i18n: uiI18n('backend.uiControl.error.bindingRequired') });
     }
     const board = await boardFor({ workspace_root, board_id }, signal);
-    const { body } = await dispatch(name, board, args, signal);
-    return body;
+    return (await dispatch(name, board, args, signal, false)).body;
   };
 
   return { dispatchUiControl, handleRuntimeControlTool };

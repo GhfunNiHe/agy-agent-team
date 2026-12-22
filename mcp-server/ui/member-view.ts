@@ -629,7 +629,7 @@ export function createMemberView(ctx: ViewContext, actions: {
       }, { signal: request.signal, timeout: 15_000 });
       if (!active()) return;
       if (result.isError) throw new Error("transcript_unavailable");
-      previewPayload = result.structuredContent;
+      previewPayload = payloadOf(result) ?? undefined;
       paintPreview();
     } catch {
       if (active()) {
@@ -1115,7 +1115,7 @@ export function createMemberView(ctx: ViewContext, actions: {
           timeout: 15_000,
         });
         if (result.isError) throw new Error("transcript_unavailable");
-        return result.structuredContent;
+        return payloadOf(result);
       },
     });
     memberTranscript = { id: node.id, token, view };

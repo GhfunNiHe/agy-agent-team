@@ -11,8 +11,9 @@ import type { TaskBoard } from '../task-board.js';
 import { normalizeBoardId, TeamError } from '../types.js';
 import { MAX_MODEL_ALIAS_LENGTH, WORKSPACE_TOOL_NAMES } from '../external/config.js';
 import { memberCapability, replaceMemberContinuationEvidence, replaceMemberRuntimeEvidence, type MemberCapabilitySource } from '../external/member-capabilities.js';
+import { REDACTED, type Redactor } from '../external/redaction-shapes.js';
 import { wakeSidecarSettings } from '../wake-queue.js';
-import type { DoctorFixActionId } from '../doctor.js';
+import type { DoctorFixActionId, DoctorReport } from '../doctor.js';
 import { listRuntimeControlDescriptors } from '../runtime-control.js';
 import {
   loadRuntimePolicySettings,
@@ -26,10 +27,11 @@ import {
   AVATAR_BINDING_KEY_PATTERN, AVATAR_KEY_PATTERN, AVATAR_PACK_ID_PATTERN, AVATAR_PACK_LIMITS,
   PLUGIN_VERSION, UI_MIME_TYPE, UI_NAME, UI_RESOURCE_URI, type AvatarSettings, type UiNode,
 } from '../ui/contract.js';
+import { uiI18n } from '../ui/display-helpers.js';
 import { boardFields, deferTool, externalMemberId, toolResult, validateExternal } from './shared.js';
 import { readUiPreferences, saveUiPreferences, uiPreferencesSaveArgs } from '../ui/preferences.js';
 import type { ToolContext } from './context.js';
-import { opaqueViewToken, uiBoundArgs, uiResult, uiScopeArgs, uiTaskId } from './ui-common.js';
+import { opaqueViewToken, uiBoundArgs, uiResult, uiScopeArgs, uiTaskId, uiTextDescriptor, uiTextRedactor } from './ui-common.js';
 import { controlTools, registerUiControls } from './ui-controls.js';
 
 const MCP_UI_EXTENSION = 'io.modelcontextprotocol/ui';
@@ -234,15 +236,35 @@ function boardSelection(
   };
   return uiResult(
     { board_id: board.boardId, workspace_root: board.workspaceRoot, boards, ...extra },
-    { text: { board_id: board.boardId }, token },
+    { token },
   );
 }
 
-function boundedAvatarResult(body: Record<string, unknown>, text: Record<string, unknown>): CallToolResult {
+function boundedAvatarResult(body: Record<string, unknown>): CallToolResult {
   if (Buffer.byteLength(JSON.stringify(body)) > MAX_APP_ASSET_BYTES) {
     throw new TeamError('TEAM_INVALID_ARGUMENT', 'The local avatar response is too large. Reduce its image or frame sizes.');
   }
-  return uiResult(body, { text });
+  return uiResult(body);
+}
+
+function doctorReportText(report: DoctorReport, redact: Redactor) {
+  const { overall, duration_ms, runtime_connected } = report;
+  return { overall, duration_ms, runtime_connected, checks: report.checks.map(check => ({
+    id: check.id, status: check.status, title: redact(check.title),
+    title_i18n: uiTextDescriptor(check.title_i18n, redact),
+    ...(check.id === 'network_proxy' && check.status === 'error' ? {
+      // This branch wraps a thrown config error, not a curated diagnostic.
+      summary: 'Unable to read the Web configuration safely.',
+      summary_i18n: uiI18n('backend.doctor.summary.webConfigFailed', { detail: REDACTED }),
+    } : {
+      summary: redact(check.summary), summary_i18n: uiTextDescriptor(check.summary_i18n, redact),
+      summary_i18n_parts: check.summary_i18n_parts?.map(part => uiTextDescriptor(part, redact)),
+    }),
+    ...(check.fix_action && { fix_action: {
+      id: check.fix_action.id, label: redact(check.fix_action.label),
+      label_i18n: uiTextDescriptor(check.fix_action.label_i18n, redact),
+    } }),
+  })) };
 }
 
 export const htmlResource = { uri: UI_RESOURCE_URI, name: UI_NAME, mimeType: UI_MIME_TYPE };
@@ -485,8 +507,8 @@ export function registerUiTools(context: ToolContext) {
   ): Promise<CallToolResult> {
     if (!preferred) {
       const wsExtra = workspaces.length >= 2 ? { workspaces } : {};
-      const text = { needs_selection: true };
-      return uiResult(output === 'compact' ? text : { boards, ...text, ...wsExtra }, { text });
+      const selection = { needs_selection: true };
+      return uiResult(output === 'compact' ? selection : { boards, ...selection, ...wsExtra });
     }
     const board = await boardFor(preferred, signal);
     assertActive(signal);
@@ -580,8 +602,8 @@ export function registerUiTools(context: ToolContext) {
     if (Buffer.byteLength(JSON.stringify(result)) > 2 * 1024 * 1024) {
       throw new TeamError('TEAM_INVALID_ARGUMENT', 'The settings response is too large. Reduce the configured catalog.');
     }
-    // Descriptors, endpoints and credential indicators are private app data, even when redacted.
-    return uiResult(result, { text: { ok: true } });
+    // Mirror only the bounded, credential-redacted settings view, never the draft or raw settings.
+    return uiResult(result);
   }
 
   async function avatarModelRows(workspaceRoot: string): Promise<Pick<AvatarSettings, 'models' | 'modelsUnavailable'>> {
@@ -617,7 +639,7 @@ export function registerUiTools(context: ToolContext) {
     const importer = await import('../ui/avatar-pack-import.js');
     switch (name) {
       case 'team_ui_avatar_import_begin':
-        return uiResult(await importer.beginAvatarPackImport(workspaceRoot, validateExternal(uiAvatarImportBeginArgs, rawArgs), signal), { text: { ok: true } });
+        return uiResult(await importer.beginAvatarPackImport(workspaceRoot, validateExternal(uiAvatarImportBeginArgs, rawArgs), signal));
       case 'team_ui_avatar_import_files':
         return uiResult(await importer.uploadAvatarPackFiles(workspaceRoot, validateExternal(uiAvatarImportFilesArgs, rawArgs), signal));
       case 'team_ui_avatar_import_commit':
@@ -637,14 +659,14 @@ export function registerUiTools(context: ToolContext) {
 
     async function settingsResponse(): Promise<CallToolResult> {
       const [settings, modelRows] = await Promise.all([avatars.getAvatarSettings(workspaceRoot), avatarModelRows(workspaceRoot)]);
-      return boundedAvatarResult({ ...settings, ...modelRows }, { ok: true });
+      return boundedAvatarResult({ ...settings, ...modelRows });
     }
 
     switch (name) {
       case 'team_ui_get_avatars': {
         const { cursor } = validateExternal(uiAvatarPlaneArgs, rawArgs);
         const plane = await avatars.getAvatarPlane(workspaceRoot, cursor);
-        return boundedAvatarResult({ ...plane }, { avatars: Object.keys(plane.avatars).length });
+        return boundedAvatarResult({ ...plane });
       }
       case 'team_ui_avatar_settings_get':
         validateExternal(uiBoundArgs, rawArgs);
@@ -652,12 +674,12 @@ export function registerUiTools(context: ToolContext) {
       case 'team_ui_avatar_pack_get': {
         const { pack_id, pack_scope, cursor } = validateExternal(uiAvatarPackArgs, rawArgs);
         const pack = await avatars.getAvatarPack(workspaceRoot, pack_id, pack_scope, cursor);
-        return boundedAvatarResult({ ...pack }, { avatars: Object.keys(pack.avatars).length });
+        return boundedAvatarResult({ ...pack });
       }
       case 'team_ui_avatar_portrait_get': {
         const { avatar_key, pack_id } = validateExternal(uiAvatarPortraitArgs, rawArgs);
         const portrait = await avatars.getAvatarPortrait(workspaceRoot, avatar_key, pack_id);
-        return boundedAvatarResult({ ...portrait }, { available: portrait.src !== null });
+        return boundedAvatarResult({ ...portrait });
       }
       case 'team_ui_avatar_bindings_save':
         await avatars.saveAvatarBindings(workspaceRoot, validateExternal(uiAvatarBindingArgs, rawArgs));
@@ -718,16 +740,13 @@ export function registerUiTools(context: ToolContext) {
           assertActive(signal);
           if (!board) {
             const wsExtra = workspaces.length >= 2 ? { workspaces } : {};
-            return uiResult(
-              {
-                boards,
-                needs_selection: true,
-                workspace_changed: true,
-                active_workspace_root: target.workspace_root,
-                ...wsExtra,
-              },
-              { text: { needs_selection: true } },
-            );
+            return uiResult({
+              boards,
+              needs_selection: true,
+              workspace_changed: true,
+              active_workspace_root: target.workspace_root,
+              ...wsExtra,
+            });
           }
           return boardSelection(board, boards, openView(board), workspaces, target.workspace_root);
         }
@@ -749,7 +768,7 @@ export function registerUiTools(context: ToolContext) {
           };
           return uiResult(
             { board_id: bound.boardId, workspace_root: bound.workspaceRoot, boards, ...extra },
-            { text: { board_id: bound.boardId }, token: args.view_token },
+            { token: args.view_token },
           );
         }
         return restoreDiscoveredView(discovery, signal);
@@ -794,14 +813,12 @@ export function registerUiTools(context: ToolContext) {
             if (args.task_list) throw new TeamError('TEAM_INVALID_ARGUMENT', 'Request only one snapshot page.');
             const { readPlanDetail } = await import('../ui/snapshot.js');
             const page = await readPlanDetail(board, args.plan_detail, context.providerEnv);
-            const { revision, offset, total, next_offset } = page;
-            return uiResult({ ...page }, { text: { revision, offset, total, next_offset } });
+            return uiResult({ ...page });
           }
           if (args.task_list) {
             const { readTaskListPage } = await import('../ui/snapshot.js');
             const page = await readTaskListPage(board, args.task_list, context.providerEnv);
-            const { task_id, revision, field, offset, total, items } = page;
-            return uiResult(page, { text: { task_id, revision, field, offset, total, item_count: items.length } });
+            return uiResult(page);
           }
           const [snapshot, marker] = await Promise.all([
             makeUiSnapshot(board, true),
@@ -813,11 +830,7 @@ export function registerUiTools(context: ToolContext) {
           const workspaceChanged = activeHintWorkspace !== undefined
             && !sameWorkspace(activeHintWorkspace, board.workspaceRoot)
             && (await hostRoots(signal)).kind === 'rootless';
-          const { board_id, updatedAt, nodes, tasks } = snapshot;
-          return uiResult(
-            { ...snapshot, archived: marker?.archived === true, ...(workspaceChanged ? { workspace_changed: true } : {}) },
-            { text: { board_id, updatedAt, members: nodes.length, tasks: tasks.length } },
-          );
+          return uiResult({ ...snapshot, archived: marker?.archived === true, ...(workspaceChanged ? { workspace_changed: true } : {}) });
         }
         if (hasUiHost()) throw new TeamError('TEAM_INVALID_ARGUMENT', 'Open the view first to select a board.');
         return toolResult(await makeUiSnapshot(await boardFor(args, signal), false));
@@ -841,7 +854,8 @@ export function registerUiTools(context: ToolContext) {
         assertActive(signal);
         const { enableSidecarConfig } = await import('../wake-queue.js');
         const result = await enableSidecarConfig();
-        return uiResult({ ...result }, { text: { enabled: true } });
+        // The UI reloads approval and does not need the host config path in its acknowledgement.
+        return uiResult({ ...result }, { acknowledgement: { enabled: true } });
       }
       case 'team_ui_task_diff': {
         return dispatchUiControl(name, rawArgs, signal);
@@ -880,7 +894,7 @@ export function registerUiTools(context: ToolContext) {
         }
         const result = await cleanupCompletedBoards(board.workspaceRoot, board.stateDir, signal, active, (boardId, boardDir) =>
           shouldSkipBoardCleanup({ workspaceRoot: board.workspaceRoot, stateDir: board.stateDir, boardId, boardDir, signal }));
-        return uiResult({ ...result }, { text: { archived_count: result.archived.length, skipped_count: result.skipped.length } });
+        return uiResult({ ...result });
       }
       case 'team_ui_member_transcript': {
         const args = validateExternal(uiTranscriptArgs, rawArgs);
@@ -900,7 +914,7 @@ export function registerUiTools(context: ToolContext) {
           : args.before_index !== undefined
             ? await runtime.memberTranscriptBefore(board, args.member_id, args.before_index, args.limit)
             : await runtime.memberTranscript(board, args.member_id, args.after_index, args.limit);
-        return uiResult({ ...page }, { text: { entry_count: page.entries.length, has_more: page.has_more, has_older: page.has_older, first_index: page.first_index, latest_index: page.latest_index } });
+        return uiResult({ ...page });
       }
       case 'team_ui_preferences_get': {
         const { view_token } = validateExternal(uiBoundArgs, rawArgs);
@@ -916,7 +930,11 @@ export function registerUiTools(context: ToolContext) {
         const args = validateExternal(uiScopeArgs, rawArgs);
         const board = requireView(args.view_token);
         const policy = loadRuntimePolicySettings(args.scope, board.workspaceRoot);
-        return uiResult({ ...policy }, { text: { scope: policy.scope, model_policy_count: Object.keys(policy.modelPolicies).length } });
+        // The form only consumes base policy fields, never per-model overrides or their keys.
+        const { scope, defaults, effective } = policy;
+        const { modelPolicies: _globalModels, ...globalPatch } = policy.globalPatch;
+        const { modelPolicies: _workspaceModels, ...workspacePatch } = policy.workspacePatch;
+        return uiResult({ ...policy }, { textFallback: { scope, defaults, effective, globalPatch, workspacePatch } });
       }
       case 'team_ui_runtime_policy_save': {
         const args = validateExternal(uiRuntimePolicySaveArgs, rawArgs);
@@ -930,7 +948,8 @@ export function registerUiTools(context: ToolContext) {
             ? {}
             : { modelPolicies: args.modelPolicies as Record<string, RuntimePolicyPatch | null> }),
         });
-        return uiResult({ ...saved }, { text: { scope: saved.scope, model_policy_count: Object.keys(saved.modelPolicies).length } });
+        // Both App callers only check success; the policy form fetches the effective settings again.
+        return uiResult({ ...saved }, { acknowledgement: { scope: saved.scope, model_policy_count: Object.keys(saved.modelPolicies).length } });
       }
       case 'team_ui_doctor': {
         const { view_token } = validateExternal(uiBoundArgs, rawArgs);
@@ -947,7 +966,8 @@ export function registerUiTools(context: ToolContext) {
           includeI18n: true,
           signal,
         });
-        return uiResult({ ...report }, { text: { overall: report.overall, checks: report.checks.length } });
+        const redact = uiTextRedactor(await context.verifyRedactorFor(board.workspaceRoot));
+        return uiResult({ ...report }, { textFallback: doctorReportText(report, redact) });
       }
       case 'team_ui_doctor_fix': {
         const args = validateExternal(uiDoctorFixArgs, rawArgs);
@@ -964,7 +984,12 @@ export function registerUiTools(context: ToolContext) {
           includeI18n: true,
           signal,
         });
-        return uiResult({ ...result }, { text: { fixed: result.fixed, action: result.action } });
+        const redact = uiTextRedactor(await context.verifyRedactorFor(board.workspaceRoot));
+        const { fixed, action, message, message_i18n, report } = result;
+        return uiResult({ ...result }, { textFallback: {
+          fixed, action, message: redact(message), message_i18n: uiTextDescriptor(message_i18n, redact),
+          report: doctorReportText(report, redact),
+        } });
       }
       default: throw new TeamError('TEAM_INVALID_ARGUMENT', 'Unknown task board view tool.');
     }

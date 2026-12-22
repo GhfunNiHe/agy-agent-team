@@ -5,6 +5,20 @@ import lockfile from "proper-lockfile";
 import { normalizeBoardId, TeamError, type TaskTransition, type TeamPlan, type TeamTask } from "./types.js";
 import { TaskProjection } from "./projection.js";
 
+export const TASK_JOURNAL_FILE_NAME = "journal.jsonl";
+
+/** Shared by task transactions and archive cleanup. Never creates the journal itself. */
+export function acquireTaskJournalLock(
+  journalPath: string, options: Pick<lockfile.LockOptions, "fs" | "onCompromised" | "retries"> = {},
+): Promise<() => Promise<void>> {
+  return lockfile.lock(journalPath, {
+    realpath: false,
+    stale: 10_000,
+    retries: { retries: 10, factor: 1.2, minTimeout: 20, maxTimeout: 200 },
+    ...options,
+  });
+}
+
 export interface JournalFileStat {
   size: number;
   mtimeMs: number;
@@ -195,7 +209,7 @@ export class TaskJournal {
     if (!fromRoot || fromRoot === ".." || fromRoot.startsWith(`..${path.sep}`) || path.isAbsolute(fromRoot)) {
       throw new TeamError("TEAM_INVALID_ARGUMENT", "state_dir must stay inside workspace_root", { field: "state_dir" });
     }
-    this.journalPath = path.join(this.stateDir, this.boardId, "journal.jsonl");
+    this.journalPath = path.join(this.stateDir, this.boardId, TASK_JOURNAL_FILE_NAME);
     this.fs = options.fs ?? createNodeJournalFs();
     this.fingerprint = options.fs === undefined ? createHash("sha256") : null;
     this.projection = new TaskProjection(this.boardId);
@@ -344,11 +358,7 @@ export class TaskJournal {
     }
     let release: (() => Promise<void>) | undefined;
     try {
-      release = await lockfile.lock(this.journalPath, {
-        realpath: false,
-        stale: 10_000,
-        retries: { retries: 10, factor: 1.2, minTimeout: 20, maxTimeout: 200 },
-      });
+      release = await acquireTaskJournalLock(this.journalPath);
     } catch (error) {
       if (lstat !== undefined && (error as { code?: string }).code === "ENOENT"
         && this.assertSafePaths(lstat)?.presence === "missing") {
