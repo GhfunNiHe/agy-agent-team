@@ -1,27 +1,24 @@
-import { constants, realpathSync } from "node:fs";
-import type { Stats } from "node:fs";
+import { constants } from "node:fs";
+import type { BigIntStats, Stats } from "node:fs";
 import { lstat, open, opendir, realpath, rename, unlink } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
+import { StringDecoder } from "node:string_decoder";
 import { ACTIVITY_FILE_NAME, isActivityState, MAX_ACTIVITY_BYTES } from "../activity.js";
 import { TaskProjection } from "../projection.js";
 import { probeRuntimeCapabilities, sameStateDir } from "../runtime-control.js";
 import { isTaskAccepted } from "../task-completion.js";
 import { ConfigFiles, isJsonObject } from "../state-files.js";
-import { resolveStateDir } from "../task-board.js";
-import { normalizeBoardId, TeamError } from "../types.js";
+import { DEFAULT_STATE_DIR, normalizeBoardId, TeamError } from "../types.js";
+import { isTempWorkspacePath, rememberActiveWorkspace, sameWorkspace } from "./active-workspace.js";
+
+export { isTempWorkspacePath, readActiveWorkspace, rememberActiveWorkspace, sameWorkspace } from "./active-workspace.js";
+export type { ActiveWorkspace } from "./active-workspace.js";
 
 export interface RecentBoard {
   workspace_root: string;
   board_id: string;
-  updated_at: string;
-}
-
-export interface ActiveWorkspace {
-  workspace_root: string;
-  conversation_id?: string;
   updated_at: string;
 }
 
@@ -66,41 +63,11 @@ export interface BoardCleanupResult {
 export const BOARD_ARCHIVE_FILE = "archive.json";
 
 const RECENT_FILE = "recent-boards.json";
-const ACTIVE_WORKSPACE_FILE = "active-workspace.json";
 const RECENT_LIMIT = 10;
 const MAX_BOARD_OPTIONS = 256;
 const MAX_JOURNAL_BYTES = 32 * 1024 * 1024;
 const MAX_ARCHIVE_BYTES = 4 * 1024;
 const FILE_FLAGS = constants.O_RDONLY | (process.platform === "win32" ? 0 : constants.O_NOFOLLOW | constants.O_NONBLOCK);
-
-export function sameWorkspace(left: string, right: string): boolean {
-  return process.platform === "win32" ? left.toLowerCase() === right.toLowerCase() : left === right;
-}
-
-function canonicalDir(target: string): string {
-  try {
-    return realpathSync(target);
-  } catch {
-    return resolve(target);
-  }
-}
-
-/** True when `candidate` lives inside the OS temporary directory (e.g., throwaway test dirs). */
-export function isTempWorkspacePath(candidate: string): boolean {
-  const roots = new Set<string>();
-  for (const raw of [tmpdir(), process.env.TEMP, process.env.TMP]) {
-    if (typeof raw === "string" && raw.trim().length > 0) roots.add(canonicalDir(raw));
-  }
-  const target = canonicalDir(candidate);
-  for (const tempRoot of roots) {
-    const compareRoot = process.platform === "win32" ? tempRoot.toLowerCase() : tempRoot;
-    const compareTarget = process.platform === "win32" ? target.toLowerCase() : target;
-    if (compareTarget === compareRoot) return true;
-    const rel = relative(compareRoot, compareTarget);
-    if (rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)) return true;
-  }
-  return false;
-}
 
 function readEntries(input: unknown): RecentBoard[] {
   if (!Array.isArray(input)) return [];
@@ -127,52 +94,6 @@ export function recentBoards(home?: string): RecentBoard[] {
   } catch {
     return [];
   }
-}
-
-export function readActiveWorkspace(home?: string): ActiveWorkspace | null {
-  try {
-    const raw = new ConfigFiles("global", undefined, home).read(ACTIVE_WORKSPACE_FILE);
-    if (!isJsonObject(raw) || typeof raw.workspace_root !== "string" || typeof raw.updated_at !== "string") return null;
-    const root = raw.workspace_root.trim();
-    if (root.length === 0 || root.length > 4096 || !isAbsolute(root)) return null;
-    const at = Date.parse(raw.updated_at);
-    if (!Number.isFinite(at)) return null;
-    const conversationId = typeof raw.conversation_id === "string" && raw.conversation_id.trim().length > 0 && raw.conversation_id.trim().length <= 256
-      ? raw.conversation_id.trim()
-      : undefined;
-    return {
-      workspace_root: root,
-      ...(conversationId === undefined ? {} : { conversation_id: conversationId }),
-      updated_at: new Date(at).toISOString(),
-    };
-  } catch {
-    return null;
-  }
-}
-
-export async function rememberActiveWorkspace(
-  workspaceRoot: string,
-  options: { conversationId?: string; home?: string } = {},
-): Promise<void> {
-  try {
-    const trimmed = typeof workspaceRoot === "string" ? workspaceRoot.trim() : "";
-    if (trimmed.length === 0 || trimmed.length > 4096 || !isAbsolute(trimmed)) return;
-    const conv = typeof options.conversationId === "string" && options.conversationId.trim().length > 0 && options.conversationId.trim().length <= 256
-      ? options.conversationId.trim()
-      : undefined;
-    const incomingTemp = isTempWorkspacePath(trimmed);
-    await new ConfigFiles("global", undefined, options.home).update(ACTIVE_WORKSPACE_FILE, (previous) => {
-      const prevRoot = typeof previous.workspace_root === "string" ? previous.workspace_root.trim() : "";
-      if (incomingTemp && prevRoot.length > 0 && isAbsolute(prevRoot) && !isTempWorkspacePath(prevRoot)) {
-        return previous;
-      }
-      return {
-        workspace_root: trimmed,
-        ...(conv === undefined ? {} : { conversation_id: conv }),
-        updated_at: new Date().toISOString(),
-      };
-    });
-  } catch { /* A preference file failure must not undo a committed hook or board operation. */ }
 }
 
 export async function rememberBoard(board: { workspaceRoot: string; boardId: string }, home?: string): Promise<void> {
@@ -210,49 +131,93 @@ function persistenceFailure(action: string, target: string, cause?: unknown): Te
   });
 }
 
-/** Reads the archive marker of one board directory; null means "not archived". */
-async function readArchiveMarker(boardDir: string): Promise<{ archivedAt?: string } | null> {
-  const file = join(boardDir, BOARD_ARCHIVE_FILE);
-  let before: Stats;
+interface DirectoryIdentity {
+  readonly path: string;
+  readonly dev: bigint;
+  readonly ino: bigint;
+}
+
+interface CheckedDirectory {
+  readonly workspace: string;
+  readonly path: string;
+  readonly canonical: string;
+  readonly chain: readonly DirectoryIdentity[];
+  invalid?: true;
+}
+
+function isAtOrBelow(parent: string, candidate: string): boolean {
+  const rel = relative(parent, candidate);
+  return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+/** Inspect the named directory chain, not just the final path's referent. */
+async function inspectDirectoryChain(workspaceRoot: string, directory: string): Promise<CheckedDirectory | null> {
+  const workspace = resolve(workspaceRoot);
+  const path = resolve(directory);
+  if (!isAtOrBelow(workspace, path)) throw invalidArgument("the board directory must stay inside workspace_root", { path });
+  const chain: DirectoryIdentity[] = [];
+  let current = workspace;
+  let canonical: string;
+  const rel = relative(workspace, path);
   try {
-    before = await lstat(file);
-  } catch {
-    return null;
-  }
-  if (before.isSymbolicLink() || !before.isFile() || before.nlink !== 1 || before.size > MAX_ARCHIVE_BYTES) {
-    return null;
-  }
-  let handle: FileHandle;
-  try {
-    handle = await open(file, FILE_FLAGS);
-  } catch {
-    return null;
-  }
-  try {
-    const opened = await handle.stat();
-    if (!opened.isFile() || opened.nlink !== 1 || opened.dev !== before.dev || opened.ino !== before.ino
-      || opened.size > MAX_ARCHIVE_BYTES) return null;
-    const buffer = Buffer.alloc(opened.size);
-    let offset = 0;
-    while (offset < buffer.length) {
-      const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset);
-      if (bytesRead <= 0) return null;
-      offset += bytesRead;
+    for (const segment of ["", ...(rel === "" ? [] : rel.split(sep))]) {
+      current = join(current, segment);
+      const stat = await lstat(current, { bigint: true });
+      if (stat.isSymbolicLink() || !stat.isDirectory()) {
+        throw invalidArgument("board paths must traverse real directories", { path: current });
+      }
+      if (stat.dev < 0n || stat.ino <= 0n) {
+        throw invalidArgument("board directory identity is unavailable", { path: current });
+      }
+      canonical = await realpath(current);
+      if (relative(current, canonical) !== "") {
+        throw invalidArgument("board paths must not be redirected", { path: current });
+      }
+      chain.push({ path: canonical, dev: stat.dev, ino: stat.ino });
     }
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(buffer.toString("utf8"));
-    } catch {
-      return null;
+  } catch (error) {
+    invalidateSummaryDirectory(current);
+    if (error instanceof TeamError) throw error;
+    if (missingPath(error)) return null;
+    throw persistenceFailure("inspect", current, error);
+  }
+  return { workspace, path, canonical: chain[chain.length - 1]!.path, chain };
+}
+
+function matchesDirectoryPrefix(expected: CheckedDirectory, actual: CheckedDirectory): boolean {
+  for (const [index, before] of expected.chain.entries()) {
+    const after = actual.chain[index];
+    if (after === undefined || before.dev !== after.dev || before.ino !== after.ino || relative(before.path, after.path) !== "") {
+      invalidateSummaryDirectory(before.path);
+      return false;
     }
+  }
+  return true;
+}
+
+async function directoryStillMatches(directory: CheckedDirectory): Promise<boolean> {
+  if (directory.invalid) return false;
+  const current = await inspectDirectoryChain(directory.workspace, directory.path).catch(() => null);
+  if (current === null || !matchesDirectoryPrefix(directory, current)) directory.invalid = true;
+  return !directory.invalid;
+}
+
+async function requireSameDirectory(directory: CheckedDirectory): Promise<void> {
+  if (!await directoryStillMatches(directory)) {
+    throw invalidArgument("the board directory changed after validation", { path: directory.path });
+  }
+}
+
+/** Reads the archive marker of one board directory; null means no valid marker. */
+async function readArchiveMarker(directory: CheckedDirectory): Promise<{ archivedAt?: string } | null> {
+  return (await readCheckedBoardFile(directory, BOARD_ARCHIVE_FILE, MAX_ARCHIVE_BYTES, async (handle, opened) => {
+    const buffer = await readSizedBytes(handle, Number(opened.size));
+    if (buffer === null) return null;
+    const parsed: unknown = JSON.parse(buffer.toString("utf8"));
     if (!isJsonObject(parsed) || parsed.archived !== true) return null;
     const at = typeof parsed.archived_at === "string" ? Date.parse(parsed.archived_at) : Number.NaN;
     return Number.isFinite(at) ? { archivedAt: new Date(at).toISOString() } : {};
-  } catch {
-    return null;
-  } finally {
-    await handle.close().catch(() => undefined);
-  }
+  })) ?? null;
 }
 
 interface BoardTaskCounts {
@@ -272,51 +237,198 @@ interface BoardActivitySummary {
   updatedAt?: string;
 }
 
-/** Returns undefined only for an initially absent file, and null for an unsafe or failed read. */
-async function readBoundedActivityFile(directory: string, maxBytes: number): Promise<{ text: string; mtime: Date } | null | undefined> {
-  const file = join(directory, ACTIVITY_FILE_NAME);
-  let before: Stats;
+const MAX_BOARD_SUMMARY_CACHE_ENTRIES = 128; // Per file type.
+const JOURNAL_READ_CHUNK_BYTES = 64 * 1024;
+
+function isPrivateBoundedFile(stat: BigIntStats, maxBytes: number): boolean {
+  return !stat.isSymbolicLink() && stat.isFile() && stat.nlink === 1n && stat.size <= BigInt(maxBytes);
+}
+
+function sameBoardFileVersion(left: BigIntStats, right: BigIntStats): boolean {
+  // Compare at the filesystem's available resolution without rounding to JS milliseconds.
+  return left.dev === right.dev && left.ino === right.ino && left.size === right.size
+    && left.mtimeNs === right.mtimeNs && left.ctimeNs === right.ctimeNs
+    && left.mode === right.mode && left.nlink === right.nlink;
+}
+
+/** Returns undefined only when the leaf is initially absent in a still-validated directory. */
+async function readCheckedBoardFile<T>(
+  directory: CheckedDirectory,
+  filename: string,
+  maxBytes: number,
+  read: (handle: FileHandle, opened: BigIntStats) => Promise<T | null>,
+): Promise<T | null | undefined> {
+  if (!await directoryStillMatches(directory)) return null;
+  const result = await readCheckedLeaf(directory, join(directory.canonical, filename), maxBytes, read);
+  // Also invalidate sibling summaries if the chain changed on a failed read.
+  // Portable Node does not provide directory-relative opens; these are snapshot
+  // checks, not a lock against an unobservable swap-and-restore.
+  return await directoryStillMatches(directory) ? result : null;
+}
+
+async function readCheckedLeaf<T>(
+  directory: CheckedDirectory,
+  file: string,
+  maxBytes: number,
+  read: (handle: FileHandle, opened: BigIntStats) => Promise<T | null>,
+): Promise<T | null | undefined> {
+  let before: BigIntStats;
   try {
-    before = await lstat(file);
+    before = await lstat(file, { bigint: true });
   } catch (error) {
     return (error as NodeJS.ErrnoException | null)?.code === "ENOENT" ? undefined : null;
   }
-  if (before.isSymbolicLink() || !before.isFile() || before.nlink !== 1 || before.size > maxBytes) return null;
-  let handle: FileHandle;
+  if (!isPrivateBoundedFile(before, maxBytes)) return null;
   try {
-    handle = await open(file, FILE_FLAGS);
-  } catch {
-    return null;
-  }
-  try {
-    const opened = await handle.stat();
-    if (!opened.isFile() || opened.nlink !== 1 || opened.dev !== before.dev || opened.ino !== before.ino
-      || opened.size > maxBytes) return null;
-    // Read one extra byte to detect growth, without exceeding the cap by more than one byte.
-    const buffer = Buffer.alloc(opened.size + 1);
-    let offset = 0;
-    while (offset < buffer.length) {
-      const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset);
-      if (bytesRead === 0) break;
-      offset += bytesRead;
+    const handle = await open(file, FILE_FLAGS);
+    try {
+      const opened = await handle.stat({ bigint: true });
+      if (!isPrivateBoundedFile(opened, maxBytes) || !sameBoardFileVersion(before, opened)
+        || !await directoryStillMatches(directory)) return null;
+      const result = await read(handle, opened);
+      if (result === null) return null;
+      const after = await handle.stat({ bigint: true });
+      if (!isPrivateBoundedFile(after, maxBytes) || !sameBoardFileVersion(opened, after)) return null;
+      // A renamed-away descriptor can still have nlink === 1. Recheck the name too.
+      const named = await lstat(file, { bigint: true });
+      if (!isPrivateBoundedFile(named, maxBytes) || !sameBoardFileVersion(opened, named)) return null;
+      return result;
+    } finally {
+      await handle.close();
     }
-    const after = await handle.stat();
-    if (offset !== opened.size || after.size !== opened.size || after.nlink !== 1
-      || after.mtimeMs !== opened.mtimeMs || after.ctimeMs !== opened.ctimeMs) return null;
-    return { text: buffer.toString("utf8", 0, offset), mtime: opened.mtime };
   } catch {
     return null;
-  } finally {
-    await handle.close().catch(() => undefined);
   }
 }
 
-async function readBoardActivitySummary(directory: string): Promise<BoardActivitySummary> {
-  const raw = await readBoundedActivityFile(directory, MAX_ACTIVITY_SUMMARY_BYTES);
-  if (!raw) return { runningMembers: 0 };
+interface SummaryEntry<T> {
+  readonly directory: CheckedDirectory;
+  readonly version: BigIntStats;
+  readonly digest: string;
+  readonly value: T;
+}
+
+interface SummaryRead<T> {
+  readonly value: T;
+  readonly digest?: string;
+  readonly hit?: true;
+}
+
+class BoardSummaryCache<T extends object> {
+  private readonly entries = new Map<string, SummaryEntry<T>>();
+  private hits = 0;
+
+  constructor(private readonly filename: string, private readonly maxBytes: number) {}
+
+  stats() {
+    return { entries: this.entries.size, hits: this.hits };
+  }
+
+  clear(): void {
+    this.entries.clear();
+    this.hits = 0;
+  }
+
+  invalidate(directory: string): void {
+    for (const [key, entry] of this.entries) {
+      if (isAtOrBelow(directory, entry.directory.canonical)) this.entries.delete(key);
+    }
+  }
+
+  async read(
+    directory: CheckedDirectory,
+    boardId: string,
+    read: (handle: FileHandle, opened: BigIntStats, candidate: SummaryEntry<T> | undefined) => Promise<SummaryRead<T> | null>,
+    useCache = true,
+  ): Promise<T | null> {
+    const key = `${directory.canonical}\0${boardId}`;
+    const result = await readCheckedBoardFile(directory, this.filename, this.maxBytes, async (handle, opened) => {
+      const entry = this.entries.get(key);
+      const matches = entry !== undefined && matchesDirectoryPrefix(entry.directory, directory)
+        && sameBoardFileVersion(entry.version, opened);
+      if (!matches) this.entries.delete(key);
+      const candidate = useCache && matches ? entry : undefined;
+      const summary = await read(handle, opened, candidate);
+      return summary === null ? null : { ...summary, version: opened };
+    });
+    if (!result || directory.invalid) {
+      this.entries.delete(key);
+      return null;
+    }
+    if (useCache) {
+      this.entries.delete(key);
+      if (result.digest !== undefined) {
+        this.entries.set(key, { directory, version: result.version, digest: result.digest, value: result.value });
+        if (this.entries.size > MAX_BOARD_SUMMARY_CACHE_ENTRIES) this.entries.delete(this.entries.keys().next().value!);
+      }
+      if (result.hit) this.hits += 1;
+    }
+    return { ...result.value }; // Both summary types contain only primitive fields.
+  }
+}
+
+const taskSummaryCache = new BoardSummaryCache<BoardTaskCounts>("journal.jsonl", MAX_JOURNAL_BYTES);
+const activitySummaryCache = new BoardSummaryCache<BoardActivitySummary>(ACTIVITY_FILE_NAME, MAX_ACTIVITY_SUMMARY_BYTES);
+
+function invalidateSummaryDirectory(directory: string): void {
+  taskSummaryCache.invalidate(directory);
+  activitySummaryCache.invalidate(directory);
+}
+
+/** Summary-cache counters only; no paths, file metadata or contents. */
+export function boardSummaryCacheStats() {
+  return { limit: MAX_BOARD_SUMMARY_CACHE_ENTRIES, journal: taskSummaryCache.stats(), activity: activitySummaryCache.stats() };
+}
+
+/** @internal Resets the process-local summary caches and counters for tests. */
+export function resetBoardSummaryCachesForTest(): void {
+  taskSummaryCache.clear();
+  activitySummaryCache.clear();
+}
+
+async function readSizedBytes(handle: FileHandle, size: number): Promise<Buffer | null> {
+  // Read one extra byte to detect growth, without exceeding the cap by more than one byte.
+  const buffer = Buffer.alloc(size + 1);
+  let offset = 0;
+  while (offset < buffer.length) {
+    const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset);
+    if (bytesRead === 0) break;
+    offset += bytesRead;
+  }
+  return offset === size ? buffer.subarray(0, size) : null;
+}
+
+/** Returns undefined only for an initially absent file, and null for an unsafe or failed read. */
+async function readBoundedActivityFile(directory: CheckedDirectory, maxBytes: number): Promise<{ text: string; mtime: Date } | null | undefined> {
+  return readCheckedBoardFile(directory, ACTIVITY_FILE_NAME, maxBytes, async (handle, opened) => {
+    const bytes = await readSizedBytes(handle, Number(opened.size));
+    return bytes === null ? null : { text: bytes.toString("utf8"), mtime: opened.mtime };
+  });
+}
+
+/**
+ * Metadata is a candidate filter, not a content version: even nanosecond-shaped
+ * NTFS/POSIX stats can alias (coarse clocks, deferred update, restored mtime).
+ * Hash the checked descriptor on hits too. This avoids replay/parse and retains
+ * only a digest and summary per file, not the journal bytes. The checks do not
+ * lock out concurrent writers; a result represents the bytes observed during
+ * this read and cannot promise the path stays unchanged after validation.
+ */
+async function readBoardActivitySummary(directory: CheckedDirectory, boardId: string): Promise<BoardActivitySummary> {
+  return (await activitySummaryCache.read(directory, boardId, async (handle, opened, candidate) => {
+    const bytes = await readSizedBytes(handle, Number(opened.size));
+    if (bytes === null) return null;
+    const digest = createHash("sha256").update(bytes).digest("hex");
+    if (digest === candidate?.digest) return { value: candidate.value, digest, hit: true };
+    const value = parseBoardActivitySummary(bytes.toString("utf8"), opened.mtime);
+    return value === null ? null : { value, digest };
+  })) ?? { runningMembers: 0 };
+}
+
+function parseBoardActivitySummary(text: string, mtime: Date): BoardActivitySummary | null {
   try {
-    const parsed: unknown = JSON.parse(raw.text);
-    if (!isJsonObject(parsed)) return { runningMembers: 0 };
+    const parsed: unknown = JSON.parse(text);
+    if (!isJsonObject(parsed)) return null;
     const leadConversationId = typeof parsed.lead_conversation_id === "string"
       && ACTIVITY_UUID_PATTERN.test(parsed.lead_conversation_id)
       ? parsed.lead_conversation_id.toLowerCase()
@@ -346,42 +458,60 @@ async function readBoardActivitySummary(directory: string): Promise<BoardActivit
     }
     const updatedAt = Number.isFinite(latestMs)
       ? new Date(latestMs).toISOString()
-      : raw.mtime.toISOString();
+      : mtime.toISOString();
     return {
       ...(leadConversationId === undefined ? {} : { leadConversationId }),
       runningMembers,
       updatedAt,
     };
   } catch {
-    return { runningMembers: 0 };
+    return null;
   }
 }
 
-/**
- * Replays one board journal and counts its non-deleted tasks. The file must be a
- * private regular file of bounded size; the opened descriptor is re-checked so a
- * swap between `lstat` and `read` cannot redirect the replay.
- */
-async function readBoardTaskCounts(directory: string, boardId: string): Promise<BoardTaskCounts | null> {
-  const file = join(directory, "journal.jsonl");
-  const before = await lstat(file);
-  if (!before.isFile() || before.nlink !== 1 || before.size > MAX_JOURNAL_BYTES) return null;
-  const handle = await open(file, FILE_FLAGS);
-  try {
-    const stat = await handle.stat();
-    if (!stat.isFile() || stat.nlink !== 1 || stat.dev !== before.dev || stat.ino !== before.ino
-      || stat.size > MAX_JOURNAL_BYTES) return null;
-    const projection = new TaskProjection(boardId);
-    if (stat.size > 0) {
-      let pending = "";
-      const stream = handle.createReadStream({ start: 0, end: stat.size - 1, autoClose: false, encoding: "utf8" });
-      for await (const chunk of stream) {
-        const lines = (pending + chunk).split("\n");
-        pending = lines.pop() ?? "";
-        for (const line of lines) projection.applyLine(line);
-      }
-      if (pending !== "") return null;
+async function readJournalChunks(handle: FileHandle, size: number, consume: (bytes: Buffer) => void): Promise<void> {
+  if (size === 0) return;
+  const buffer = Buffer.allocUnsafe(Math.min(JOURNAL_READ_CHUNK_BYTES, size));
+  let offset = 0;
+  while (offset < size) {
+    const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, size - offset), offset);
+    if (bytesRead === 0) throw new Error("Board journal was truncated during read");
+    consume(buffer.subarray(0, bytesRead));
+    offset += bytesRead;
+  }
+}
+
+/** Replays one board journal and counts its non-deleted tasks. Cleanup always replays. */
+async function readBoardTaskCounts(directory: CheckedDirectory, boardId: string, useCache = true): Promise<BoardTaskCounts | null> {
+  return taskSummaryCache.read(directory, boardId, async (handle, opened, candidate) => {
+    const size = Number(opened.size);
+    let checkedDigest: string | undefined;
+    if (candidate !== undefined) {
+      const hash = createHash("sha256");
+      await readJournalChunks(handle, size, (chunk) => { hash.update(chunk); });
+      checkedDigest = hash.digest("hex");
+      if (checkedDigest === candidate.digest) return { value: candidate.value, digest: checkedDigest, hit: true };
     }
+
+    const projection = new TaskProjection(boardId);
+    const decoder = new StringDecoder("utf8");
+    const hash = useCache && size > 0 ? createHash("sha256") : undefined;
+    let pending = "";
+    await readJournalChunks(handle, size, (chunk) => {
+      hash?.update(chunk);
+      const lines = decoder.write(chunk).split("\n");
+      if (lines.length === 1) {
+        pending += lines[0]!;
+        return;
+      }
+      projection.applyLine(pending + lines[0]!);
+      for (let i = 1; i < lines.length - 1; i += 1) projection.applyLine(lines[i]!);
+      pending = lines[lines.length - 1]!;
+    });
+    if (decoder.end() !== "" || pending !== "") return null;
+    const digest = hash?.digest("hex");
+    if (checkedDigest !== undefined && checkedDigest !== digest) return null;
+
     let total = 0;
     let active = 0;
     let completed = 0;
@@ -391,28 +521,25 @@ async function readBoardTaskCounts(directory: string, boardId: string): Promise<
       if (task.status === "in_progress") active += 1;
       if (isTaskAccepted(task)) completed += 1;
     }
-    return { total, active, completed, updatedAt: stat.mtime.toISOString() };
-  } finally {
-    await handle.close();
-  }
+    return { value: { total, active, completed, updatedAt: opened.mtime.toISOString() }, digest };
+  }, useCache);
 }
 
 async function summarizeBoard(
   workspaceRoot: string,
-  directory: string,
+  directory: CheckedDirectory,
   boardId: string,
   includeArchived: boolean,
 ): Promise<AvailableBoard | null> {
   try {
-    if (!(await lstat(directory)).isDirectory()) return null;
     // Hidden archived boards don't need their journal replayed or activity read.
     if (!includeArchived && (await readArchiveMarker(directory)) !== null) return null;
     const [counts, activitySummary, marker] = await Promise.all([
       readBoardTaskCounts(directory, boardId),
-      readBoardActivitySummary(directory),
+      readBoardActivitySummary(directory, boardId),
       includeArchived ? readArchiveMarker(directory) : null,
     ]);
-    if (counts === null) return null;
+    if (counts === null || !await directoryStillMatches(directory)) return null;
     const updatedAt = activitySummary.updatedAt && activitySummary.updatedAt > counts.updatedAt
       ? activitySummary.updatedAt
       : counts.updatedAt;
@@ -435,6 +562,19 @@ async function summarizeBoard(
   }
 }
 
+async function openCheckedState(state: CheckedDirectory): Promise<Awaited<ReturnType<typeof opendir>> | null> {
+  let directory: Awaited<ReturnType<typeof opendir>>;
+  try {
+    directory = await opendir(state.canonical);
+  } catch {
+    invalidateSummaryDirectory(state.path);
+    return null;
+  }
+  if (await directoryStillMatches(state)) return directory;
+  await directory.close().catch(() => undefined);
+  return null;
+}
+
 export async function scanWorkspaceBoards(
   workspaceRoot: string,
   stateDir: string,
@@ -445,17 +585,18 @@ export async function scanWorkspaceBoards(
     throw invalidArgument("options must be an object", { field: "options" });
   }
   const includeArchived = options.includeArchived === true;
-  let directory: Awaited<ReturnType<typeof opendir>>;
-  try {
-    directory = await opendir(resolveStateDir(workspaceRoot, stateDir));
-  } catch {
-    return [];
-  }
+  const state = await inspectBoardState(workspaceRoot, stateDir).catch(() => null);
+  if (state === null) return [];
+  const directory = await openCheckedState(state);
+  if (directory === null) return [];
   const boards: AvailableBoard[] = [];
   try {
     for await (const entry of directory) {
-      if (signal.aborted || boards.length >= MAX_BOARD_OPTIONS) break;
-      if (!entry.isDirectory()) continue;
+      if (signal.aborted || state.invalid || boards.length >= MAX_BOARD_OPTIONS) break;
+      if (!entry.isDirectory()) {
+        invalidateSummaryDirectory(join(state.path, entry.name));
+        continue;
+      }
       let boardId: string;
       try {
         boardId = normalizeBoardId(entry.name);
@@ -463,53 +604,59 @@ export async function scanWorkspaceBoards(
         if (!(error instanceof TeamError)) throw error;
         continue;
       }
-      const board = await summarizeBoard(workspaceRoot, join(directory.path, entry.name), boardId, includeArchived);
+      const checked = await inspectBoardInState(state, boardId).catch(() => null);
+      if (checked === null) continue;
+      const board = await summarizeBoard(workspaceRoot, checked, boardId, includeArchived);
       if (board === null) continue;
       boards.push(board);
     }
   } catch { /* Return the valid boards discovered before a directory error. */ }
+  if (!await directoryStillMatches(state)) return [];
   return boards.sort((left, right) => right.updated_at.localeCompare(left.updated_at) || left.board_id.localeCompare(right.board_id));
 }
 
-/**
- * Resolves one existing board directory, refusing a link or a redirected state
- * directory at every level. Throws TEAM_INVALID_ARGUMENT for an unsafe path.
- */
+async function inspectBoardState(workspaceRoot: string, stateDir: string): Promise<CheckedDirectory | null> {
+  // Keep the same lexical containment/default as resolveStateDir, but inspect
+  // asynchronously here so a rejected component can invalidate its cache subtree.
+  const value = stateDir === undefined ? DEFAULT_STATE_DIR : stateDir;
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw invalidArgument("state_dir must be a non-empty string", { field: "state_dir" });
+  }
+  const state = resolve(workspaceRoot, value);
+  if (relative(workspaceRoot, state) === "" || !isAtOrBelow(workspaceRoot, state)) {
+    throw invalidArgument("state_dir must stay inside workspace_root", { field: "state_dir" });
+  }
+  return inspectDirectoryChain(workspaceRoot, state);
+}
+
+async function inspectBoardInState(state: CheckedDirectory, boardId: string): Promise<CheckedDirectory | null> {
+  if (state.invalid) return null;
+  try {
+    const board = await inspectDirectoryChain(state.workspace, join(state.path, boardId));
+    if (board === null) {
+      await directoryStillMatches(state);
+      return null;
+    }
+    if (!matchesDirectoryPrefix(state, board)) {
+      state.invalid = true;
+      return null;
+    }
+    return board;
+  } catch (error) {
+    await directoryStillMatches(state);
+    throw error;
+  }
+}
+
+/** Resolves an existing board without traversing a redirected directory. */
 async function resolveBoardDirectory(
   workspaceRoot: string,
   stateDir: string,
   boardId: string,
-): Promise<string | null> {
+): Promise<CheckedDirectory | null> {
   const board = normalizeBoardId(boardId);
-  const state = resolveStateDir(workspaceRoot, stateDir);
-  let stateStat: Stats;
-  try {
-    stateStat = await lstat(state);
-  } catch (error) {
-    if (missingPath(error)) return null;
-    throw persistenceFailure("inspect", state, error);
-  }
-  if (stateStat.isSymbolicLink() || !stateStat.isDirectory()) {
-    throw invalidArgument("the state directory must be a real directory", { path: state });
-  }
-  if (relative(await realpath(state), state) !== "") {
-    throw invalidArgument("the state directory must not be redirected", { path: state });
-  }
-  const directory = join(state, board);
-  let boardStat: Stats;
-  try {
-    boardStat = await lstat(directory);
-  } catch (error) {
-    if (missingPath(error)) return null;
-    throw persistenceFailure("inspect", directory, error);
-  }
-  if (boardStat.isSymbolicLink() || !boardStat.isDirectory()) {
-    throw invalidArgument("the board directory must be a real directory", { board_id: board, path: directory });
-  }
-  if (relative(await realpath(directory), directory) !== "") {
-    throw invalidArgument("the board directory must not be redirected", { board_id: board, path: directory });
-  }
-  return directory;
+  const state = await inspectBoardState(workspaceRoot, stateDir);
+  return state === null ? null : inspectBoardInState(state, board);
 }
 
 /** Reports whether one board has a valid archive marker; never throws. */
@@ -527,8 +674,9 @@ export async function isBoardArchived(
     : { archived: true, archivedAt: marker.archivedAt };
 }
 
-async function writeArchiveMarker(directory: string, archivedAt: string): Promise<void> {
-  const target = join(directory, BOARD_ARCHIVE_FILE);
+async function writeArchiveMarker(directory: CheckedDirectory, archivedAt: string): Promise<void> {
+  const target = join(directory.canonical, BOARD_ARCHIVE_FILE);
+  await requireSameDirectory(directory);
   let existing: Stats | null;
   try {
     existing = await lstat(target);
@@ -543,38 +691,52 @@ async function writeArchiveMarker(directory: string, archivedAt: string): Promis
   const body = `${JSON.stringify({ archived: true, archived_at: archivedAt }, null, 2)}\n`;
   const temporary = `${target}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
   let handle: FileHandle | null = null;
+  let created = false;
   try {
+    await requireSameDirectory(directory);
     handle = await open(temporary, "wx", 0o600);
+    created = true;
+    await requireSameDirectory(directory);
     await handle.writeFile(body);
     await handle.sync();
     await handle.close();
     handle = null;
+    await requireSameDirectory(directory);
     await rename(temporary, target);
+    created = false;
+    await requireSameDirectory(directory);
   } catch (error) {
     if (handle !== null) await handle.close().catch(() => undefined);
-    await unlink(temporary).catch(() => undefined);
+    // Do not attempt cleanup via a path whose parent has changed.
+    if (created && await directoryStillMatches(directory)) await unlink(temporary).catch(() => undefined);
+    if (error instanceof TeamError) throw error;
     throw persistenceFailure("replace", target, error);
   }
 }
 
-async function removeArchiveMarker(directory: string): Promise<void> {
-  const target = join(directory, BOARD_ARCHIVE_FILE);
+async function removeArchiveMarker(directory: CheckedDirectory): Promise<void> {
+  const target = join(directory.canonical, BOARD_ARCHIVE_FILE);
+  await requireSameDirectory(directory);
   let existing: Stats;
   try {
     existing = await lstat(target);
   } catch (error) {
-    if (missingPath(error)) return;
+    if (missingPath(error)) {
+      await requireSameDirectory(directory);
+      return;
+    }
     throw persistenceFailure("inspect", target, error);
   }
   if (existing.isSymbolicLink() || !existing.isFile()) {
     throw invalidArgument("the board archive marker is not a regular file", { path: target });
   }
+  await requireSameDirectory(directory);
   try {
     await unlink(target);
   } catch (error) {
-    if (missingPath(error)) return;
-    throw persistenceFailure("remove", target, error);
+    if (!missingPath(error)) throw persistenceFailure("remove", target, error);
   }
+  await requireSameDirectory(directory);
 }
 
 /**
@@ -664,14 +826,14 @@ export async function shouldSkipBoardCleanup(options: {
   const { workspaceRoot, stateDir, boardId, boardDir, home, signal } = options;
   // Keep the directory checks independent of the leaf-file safety checks.
   const directory = await resolveBoardDirectory(workspaceRoot, stateDir, boardId).catch(() => null);
-  if (directory === null || relative(directory, boardDir) !== "") return true;
+  if (directory === null || relative(directory.canonical, boardDir) !== "") return true;
   const activity = await readBoundedActivityFile(directory, MAX_ACTIVITY_BYTES);
   if (activity === null || (activity !== undefined && activityBlocksCleanup(activity.text, boardId))) return true;
 
   const live = await probeRuntimeCapabilities({
     workspaceRoot, boardId, stateDir, signal, ...(home === undefined ? {} : { home }),
   });
-  if (live.reason === "ambiguous" || live.reason === "capability_mismatch") return true;
+  if (!await directoryStillMatches(directory) || live.reason === "ambiguous" || live.reason === "capability_mismatch") return true;
   // An in-scope live descriptor that couldn't report capabilities isn't proof
   // of inactivity. Ignore out-of-scope peers and allow the normal no-peer case.
   if (live.candidates?.some(candidate => candidate.capabilitySupported === false
@@ -698,22 +860,17 @@ export async function cleanupCompletedBoards(
   const result: BoardCleanupResult = { archived: [], skipped: [] };
   const active = new Set<string>();
   for (const id of activeBoardIds ?? []) active.add(id.toLowerCase());
-  let state;
-  try {
-    state = resolveStateDir(workspaceRoot, stateDir);
-  } catch {
-    return result;
-  }
-  let directory: Awaited<ReturnType<typeof opendir>>;
-  try {
-    directory = await opendir(state);
-  } catch {
-    return result;
-  }
+  const state = await inspectBoardState(workspaceRoot, stateDir).catch(() => null);
+  if (state === null) return result;
+  const directory = await openCheckedState(state);
+  if (directory === null) return result;
   try {
     for await (const entry of directory) {
-      if (signal?.aborted === true) break;
-      if (!entry.isDirectory()) continue;
+      if (signal?.aborted === true || state.invalid) break;
+      if (!entry.isDirectory()) {
+        invalidateSummaryDirectory(join(state.path, entry.name));
+        continue;
+      }
       let boardId: string;
       try {
         boardId = normalizeBoardId(entry.name);
@@ -721,33 +878,35 @@ export async function cleanupCompletedBoards(
         if (!(error instanceof TeamError)) throw error;
         continue;
       }
-      const boardDir = join(directory.path, entry.name);
-      const marker = await readArchiveMarker(boardDir);
-      if (marker !== null) continue;
-      let counts: BoardTaskCounts | null = null;
-      try {
-        counts = await readBoardTaskCounts(boardDir, boardId);
-      } catch {
-        counts = null;
+      const board = await inspectBoardInState(state, boardId).catch(() => null);
+      if (board === null) {
+        result.skipped.push(boardId);
+        continue;
       }
+      const marker = await readArchiveMarker(board);
+      if (marker !== null) continue;
+      const counts = await readBoardTaskCounts(board, boardId, false).catch(() => null);
       const finished = counts !== null && counts.total > 0 && counts.completed === counts.total;
       if (!finished || active.has(boardId.toLowerCase())) {
         result.skipped.push(boardId);
         continue;
       }
       try {
-        if (hasLiveMembers && await hasLiveMembers(boardId, boardDir)) {
+        if (hasLiveMembers && await hasLiveMembers(boardId, board.canonical)) {
           result.skipped.push(boardId);
           continue;
         }
         if (signal?.aborted) break;
-        await archiveBoard(workspaceRoot, stateDir, boardId, true);
+        // Use the snapshot that was replayed; resolving again could archive a
+        // different board installed at this name during the liveness check.
+        await writeArchiveMarker(board, new Date().toISOString());
         result.archived.push(boardId);
       } catch {
         result.skipped.push(boardId);
       }
     }
   } catch { /* Return the boards handled before a directory error. */ }
+  await directoryStillMatches(state);
   return result;
 }
 

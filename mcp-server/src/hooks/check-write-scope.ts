@@ -1,6 +1,4 @@
 import { findNativeBinding, resolveHookWorkspace, type HookWorkspace } from "../activity.js";
-import { approvalStatus } from "../approval.js";
-import { TaskBoard } from "../task-board.js";
 import { isBoardArtifactRelativePath } from "../write-scope-policy.js";
 import { trackActivity } from "./activity-events.js";
 import {
@@ -36,6 +34,11 @@ function planArguments(toolCall: HookToolCall): Record<string, unknown> | null {
     : toolCall.args;
 }
 
+async function isStrictApproval(workspaceRoot?: string): Promise<boolean> {
+  const { approvalStatus } = await import("../approval.js");
+  return approvalStatus(workspaceRoot).mode === "strict";
+}
+
 /**
  * Return the active assignments only for a verified out-of-scope edit. Unknown inputs
  * defer to the ordinary host policy; neither outcome grants permission.
@@ -59,6 +62,8 @@ async function auditWrite(
   const resolution = classifyWriteTarget({ root: workspace.workspaceRoot, cwd }, rawPath);
   if (resolution.kind === "unknown") return null;
 
+  // esbuild inlines this into the CJS hook without initializing it on skipped paths.
+  const { TaskBoard } = await import("../task-board.js");
   const board = new TaskBoard({
     workspaceRoot: workspace.workspaceRoot,
     stateDir: workspace.stateDir,
@@ -97,7 +102,7 @@ async function evaluate(input: Record<string, unknown>): Promise<{
       const approved = target === null ? null : await resolveHookWorkspace({ ...input, cwd: target });
       if (approved !== null && target === approved.workspaceRoot) workspace = approved;
     }
-    return approvalStatus(workspace?.workspaceRoot).mode === "strict"
+    return (await isStrictApproval(workspace?.workspaceRoot))
       ? { confirmation: { decision: "force_ask" } }
       : null;
   }
@@ -106,9 +111,8 @@ async function evaluate(input: Record<string, unknown>): Promise<{
   if (workspace === null) return null;
   const conflictTaskIds = await auditWrite(toolCall, input, workspace);
   if (conflictTaskIds === null) return null;
-  const mode = approvalStatus(workspace.workspaceRoot).mode;
   // Unlike ask, force_ask is not satisfied by an old Always Allow grant.
-  return mode === "strict"
+  return (await isStrictApproval(workspace.workspaceRoot))
     ? { conflictTaskIds, confirmation: { decision: "force_ask", reason: safeReason(OUT_OF_SCOPE_REASON) } }
     : { conflictTaskIds };
 }

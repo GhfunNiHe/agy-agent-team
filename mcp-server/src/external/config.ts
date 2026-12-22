@@ -52,8 +52,10 @@ import { TeamError } from "../types.js";
 import { createConfigParseCache, readConfigBytes, RUNTIME_POLICY_DEFAULTS, sameConfigVersion } from "../runtime-policy.js";
 import { isLoopbackHost } from "./configured-json.js";
 import { EXTERNAL_PROTOCOLS as PROTOCOLS, type ExternalProtocol } from "./protocols.js";
+import { MAX_MODEL_ALIAS_LENGTH, REDACTED, redactCredentialShapes, type Redactor } from "./redaction-shapes.js";
 
 export type { ExternalProtocol } from "./protocols.js";
+export { MAX_MODEL_ALIAS_LENGTH, redactCredentialShapes, type Redactor } from "./redaction-shapes.js";
 
 /** Explicitly configurable tools, separate from the four fixed board tools. */
 export const WORKSPACE_TOOL_NAMES = Object.freeze([
@@ -65,9 +67,6 @@ export const WORKSPACE_TOOL_NAMES = Object.freeze([
 export type WorkspaceToolName = (typeof WORKSPACE_TOOL_NAMES)[number];
 export const TURN_REASONING_EFFORTS = ["off", "low", "medium", "high", "xhigh", "max"] as const;
 export type TurnReasoningEffort = (typeof TURN_REASONING_EFFORTS)[number];
-
-/** Redacts every known credential and every common credential shape in a string. */
-export type Redactor = (text: string) => string;
 
 /**
  * Reasoning effort accepted by pi-ai (ThinkingLevel plus "off"). The value is
@@ -162,9 +161,6 @@ const MAX_OUTPUT_TOKENS = 1000000;
 const MAX_PRICE_RATE = 100000;
 const MAX_TURNS_LIMIT = 1000;
 const SUBSTRING_REDACTION_MIN_LENGTH = 8;
-const REDACTED = "[redacted]";
-/** Header values that are only a scheme word; the credential follows them. */
-const CREDENTIAL_SCHEMES: ReadonlySet<string> = new Set(["bearer", "basic", "token", "digest"]);
 
 const GLOBAL_CONFIG_SEGMENTS: readonly string[] = [".gemini", "config", "agent-team", "models.json"];
 const WORKSPACE_CONFIG_SEGMENTS: readonly string[] = [".agent-team", "models.json"];
@@ -184,7 +180,6 @@ const REASONING_SET: ReadonlySet<string> = new Set(REASONING_EFFORTS);
 const TOOL_SET: ReadonlySet<string> = new Set(WORKSPACE_TOOL_NAMES);
 
 /** Aliases become object keys and log labels, so they stay deliberately narrow. */
-export const MAX_MODEL_ALIAS_LENGTH = 256;
 const ALIAS_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/-]*$/u;
 export function isModelAlias(value: unknown): value is string {
   return typeof value === "string" && value.length <= MAX_MODEL_ALIAS_LENGTH && ALIAS_PATTERN.test(value) &&
@@ -193,11 +188,6 @@ export function isModelAlias(value: unknown): value is string {
 const ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/u;
 const CONTROL_CHARACTER = /[\u0000-\u001F\u007F]/u;
 const UNSAFE_LABEL = /^[^\u0000-\u001F\u007F]{1,64}$/u;
-/** Generic credential shapes: redacted even when the value was never loaded. */
-const SHAPE_OPENAI_KEY = /\bsk-[A-Za-z0-9_-]{8,}\b/gu;
-const SHAPE_BEARER = /\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/giu;
-const SHAPE_HEADER =
-  /\b(x-api-key|api[-_]?key|authorization|access[-_]?token|client[-_]?secret)("?\s*[:=]\s*)(["']?)([A-Za-z0-9._~+/=:@-]{4,})/giu;
 
 const TOP_LEVEL_FIELDS: ReadonlySet<string> = new Set(["models", "providers"]);
 const ENTRY_FIELDS: ReadonlySet<string> = new Set([
@@ -914,18 +904,7 @@ function createRedactorState(initial: readonly string[]): RedactorState {
     let output = text;
     if (longPattern !== undefined) output = output.replace(longPattern, REDACTED);
     if (shortPattern !== undefined) output = output.replace(shortPattern, REDACTED);
-    output = output.replace(SHAPE_OPENAI_KEY, REDACTED);
-    output = output.replace(SHAPE_BEARER, `$1${REDACTED}`);
-    output = output.replace(
-      SHAPE_HEADER,
-      (match: string, name: string, separator: string, quote: string, value: string): string => {
-        // A bare scheme word is not the credential; the bearer rule above already
-        // handled the value that follows it.
-        if (CREDENTIAL_SCHEMES.has(value.toLowerCase())) return match;
-        return `${name}${separator}${quote}${REDACTED}`;
-      },
-    );
-    return output;
+    return redactCredentialShapes(output);
   };
   const containsLiteral = (text: string): boolean =>
     (longPattern !== undefined && text.search(longPattern) !== -1) ||
@@ -961,13 +940,6 @@ function createRedactorState(initial: readonly string[]): RedactorState {
     return parts.length > 1 && containsLiteral(parts.join(""));
   };
   return { redact, addSecret, containsSecret };
-}
-
-const SHAPE_ONLY_REDACTOR: Redactor = createRedactorState([]).redact;
-
-/** Redacts generic credential shapes (API keys, Bearer tokens, secret headers) without needing a loaded registry. */
-export function redactCredentialShapes(text: string): string {
-  return SHAPE_ONLY_REDACTOR(text);
 }
 
 /**

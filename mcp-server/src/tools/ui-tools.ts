@@ -691,12 +691,13 @@ export function registerUiTools(context: ToolContext) {
           return restoreDiscoveredView(await availableBoards(signal), signal, 'compact');
         }
         const board = await boardFor(args, signal);
+        // Explicit opens remain discoverable; legacy snapshot adapters may not support materialization.
+        if (typeof board.initializeForOpen === 'function') await board.initializeForOpen();
         if (!hosted) {
           const snapshot = await makeUiSnapshot(board, false);
           await rememberBoard(board);
           return toolResult(snapshot);
         }
-        await board.initializeForOpen();
         await rememberBoard(board);
         return uiResult({ board_id: board.boardId }, { token: openView(board) });
       }

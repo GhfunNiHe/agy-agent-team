@@ -478,8 +478,9 @@ describe('board archive and cleanup', () => {
       const all = await scanWorkspaceBoards(workspace, STATE_DIR, signal(), { includeArchived: true });
       expect(all.map(({ board_id }) => board_id)).toEqual(['archived', 'corrupt-marker', 'false-marker', 'no-marker']);
       expect(all[0]).toMatchObject({ archived: true, task_count: 1, lead_conversation_id: CONVERSATION_ID });
-      expect(replay.mock.calls).toHaveLength(4);
-      expect(replay.mock.calls.some(([line]) => line.includes('"subject":"archived"'))).toBe(true);
+      // The visible, unchanged journals were summarized by the first scan.
+      expect(replay.mock.calls).toHaveLength(1);
+      expect(replay.mock.calls[0]?.[0]).toContain('"subject":"archived"');
     } finally {
       replay.mockRestore();
     }

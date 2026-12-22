@@ -16,12 +16,11 @@ import * as nodeFs from "node:fs";
 import * as nodeFsp from "node:fs/promises";
 import * as path from "node:path";
 
-import lockfile from "proper-lockfile";
-
 import type { TaskBoard } from "./task-board.js";
 import { DEFAULT_STATE_DIR, TeamError, isTaskId, normalizeBoardId } from "./types.js";
 import type { TeamErrorCode } from "./types.js";
-import { MAX_MODEL_ALIAS_LENGTH, redactCredentialShapes, type ExternalProtocol, type Redactor } from "./external/config.js";
+import type { ExternalProtocol } from "./external/protocols.js";
+import { MAX_MODEL_ALIAS_LENGTH, redactCredentialShapes, type Redactor } from "./external/redaction-shapes.js";
 import type { ActivityState, UiUsage } from "./ui/contract.js";
 
 export type { ActivityState } from "./ui/contract.js";
@@ -1400,6 +1399,7 @@ async function withLock<T>(target: string, run: () => Promise<T>): Promise<T> {
   await assertLockPath(target + ".lock");
   let release: (() => Promise<void>) | null = null;
   try {
+    const { default: lockfile } = await import("proper-lockfile");
     release = await lockfile.lock(target, LOCK_OPTIONS);
   } catch (error) {
     throw persistenceFailure("lock", target, error);

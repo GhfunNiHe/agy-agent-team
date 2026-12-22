@@ -4,7 +4,6 @@ import {
   resolveHookWorkspace,
 } from "../activity.js";
 import type { ActivityState, HookWorkspace } from "../activity.js";
-import { rememberActiveWorkspace } from "../ui/board-recovery.js";
 import {
   parseLazyArguments,
   taskBoardToolOf,
@@ -118,6 +117,8 @@ export async function trackActivity(
   const modelName = textField(input.modelName);
 
   if (startsSession) {
+    // Keep the preference store (and its lock implementation) off tool-event paths.
+    const { rememberActiveWorkspace } = await import("../ui/active-workspace.js");
     await rememberActiveWorkspace(workspace.workspaceRoot, { conversationId });
     await recordNativeActivity(workspace.workspaceRoot, workspace.stateDir, conversationId, {
       state: eventName === "PreInvocation" ? "thinking" : "idle",

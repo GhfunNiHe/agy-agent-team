@@ -1506,7 +1506,7 @@ export class TaskBoard {
 
   /** Stable snapshot for UI: active tasks, the current plan and its last update. */
   async readSnapshot(): Promise<TaskBoardSnapshot> {
-    return this.journal.transact((tx) => {
+    return this.journal.read((tx) => {
       const allTasks = [...tx.tasks.values()];
       const index = createTaskViewIndex(allTasks);
       let updatedAt: string | null = null;

@@ -178,7 +178,7 @@ export class TaskJournal {
   }
 
   /** Read the projection without ever preparing or recreating the journal. */
-  read<T>(callback: (view: Pick<JournalTransaction, "tasks" | "plan">) => T | Promise<T>): Promise<T> {
+  read<T>(callback: (view: Pick<JournalTransaction, "tasks" | "plan" | "taskTransitions">) => T | Promise<T>): Promise<T> {
     return this.enqueue(async () => {
       const lstat = this.fs.lstat?.bind(this.fs) ?? lstatJournalPath;
       let presence = this.assertSafePaths(lstat);
@@ -187,7 +187,11 @@ export class TaskJournal {
       if (presence === "lock-only" && this.assertSafePaths(lstat) === "present") {
         presence = "present";
       }
-      const project = () => callback({ tasks: this.projection.tasks, plan: this.projection.plan });
+      const project = () => callback({
+        tasks: this.projection.tasks,
+        plan: this.projection.plan,
+        taskTransitions: this.projection.taskTransitions.map((event) => ({ ...event })),
+      });
       if (presence !== "present") {
         if (presence === "missing") return project();
         throw new TeamError("TEAM_TASK_PERSISTENCE_UNCONFIRMED", "journal lock exists without a journal", {
