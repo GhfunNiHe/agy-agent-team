@@ -920,6 +920,7 @@ interface ViewState {
   /** Newest entries were dropped to keep the window bounded. */
   trimmedNewest: boolean;
   hasLoaded: boolean;
+  renderedLoaded: boolean;
   loading: boolean;
   /** A load is in flight for the older direction; drives the top button. */
   loadingOlder: boolean;
@@ -1002,6 +1003,7 @@ export function createTranscriptView(options: TranscriptViewOptions): Transcript
     hasOlder: false,
     trimmedNewest: false,
     hasLoaded: false,
+    renderedLoaded: false,
     loading: false,
     loadingOlder: false,
     controller: null,
@@ -1174,8 +1176,10 @@ function setTab(state: ViewState, next: TranscriptTab): void {
   const shell = shells.get(state);
   if (!shell || state.disposed) return;
   if (next === "overview" && shell.overviewBody === null) return;
+  const returning = state.tab === "overview" && next === "conversation";
   state.tab = next === "overview" ? "overview" : "conversation";
   applyTab(state);
+  if (returning && state.hasLoaded && state.pinned) scrollToEnd(state);
   // Reopening the conversation asks for the newest page; the overview tab
   // keeps the snapshot it already has.
   if (state.hasLoaded && state.tab === "conversation") void refresh(state);
@@ -1228,8 +1232,6 @@ async function pullTail(state: ViewState): Promise<void> {
   if (state.loading || state.loadingOlder || state.disposed) return;
   state.loading = true;
   state.error = "";
-  const shell = shells.get(state);
-  const anchor = shell && !state.pinned ? captureAnchor(shell.list) : null;
   const controller = typeof AbortController === "function" ? new AbortController() : null;
   state.controller = controller;
   try {
@@ -1275,8 +1277,7 @@ async function pullTail(state: ViewState): Promise<void> {
     if (!state.disposed) {
       state.loading = false;
       state.controller = null;
-      render(state);
-      if (anchor !== null && shell) restoreAnchor(shell.list, anchor);
+      render(state, { keepAnchor: !state.pinned });
     }
   }
 }
@@ -1531,60 +1532,100 @@ function toolGroupNode(entries: TranscriptEntry[], state: ViewState, key: string
   return node;
 }
 
-function render(state: ViewState): void {
+function render(state: ViewState, options?: { keepAnchor?: boolean; scrollRequested?: boolean }): void {
   const shell = shells.get(state);
   if (!shell || state.disposed) return;
+  const { list } = shell;
   const lastKey = state.order.length > 0 ? state.order[state.order.length - 1] : undefined;
   const last = lastKey === undefined ? undefined : state.entries.get(lastKey);
   const tailLive = last !== undefined && isRunningTail(last);
   const plan = buildPlan(state, tailLive);
   const next = new Map<string, string>();
   const held = new Map<string, HTMLElement>();
-  for (const child of Array.from(shell.list.children)) {
+  const children = Array.from(list.children);
+  for (const child of children) {
     if (child instanceof HTMLElement && child.dataset.key !== undefined) held.set(child.dataset.key, child);
   }
   const nodes = new Map<string, HTMLElement>();
-  for (const item of plan) {
-    const signature = getLocale() + ":" + item.signature;
+  let added: Set<HTMLElement> | undefined;
+  const locale = getLocale();
+  let changed = false;
+  let anchor: ScrollAnchor | null = null;
+  // On a tail poll, only an actual list mutation needs the reader's anchor.
+  const mutate = () => {
+    if (!changed && options?.keepAnchor) anchor = captureAnchor(list);
+    changed = true;
+  };
+  for (const [position, item] of plan.entries()) {
+    const signature = locale + ":" + item.signature;
     next.set(item.key, signature);
     const previous = held.get(item.key);
     if (previous && state.rendered.get(item.key) === signature) {
+      if (previous !== children[position]) mutate();
       nodes.set(item.key, previous);
       held.delete(item.key);
       continue;
     }
+    mutate();
     const node = item.kind === "toolGroup"
       ? toolGroupNode(item.entries, state, item.key, tailLive)
       : entryNode(item.entry, tailLive, item.key, state);
     if (previous) {
-      shell.list.replaceChild(node, previous);
+      list.replaceChild(node, previous);
       held.delete(item.key);
     } else {
-      shell.list.append(node);
+      (added ??= new Set()).add(node);
     }
     nodes.set(item.key, node);
   }
-  for (const node of held.values()) node.remove();
-  orderList(shell.list, nodes, plan);
-  state.rendered = next;
+  if (held.size) {
+    mutate();
+    for (const node of held.values()) node.remove();
+  }
+  if (changed) {
+    orderList(list, nodes, plan, added);
+    state.rendered = next;
+  }
+  const loadedNow = state.hasLoaded && !state.renderedLoaded;
+  state.renderedLoaded = state.hasLoaded;
   renderEmpty(state);
   renderFoot(state);
   renderOverview(state);
-  if (state.pinned) scrollToEnd(state);
+  if (options?.scrollRequested || (state.pinned && (changed || loadedNow))) scrollToEnd(state);
+  if (anchor) restoreAnchor(list, anchor);
 }
 
 /** Puts the plan's nodes in plan order, leaving nodes already in place untouched. */
-function orderList(list: HTMLElement, nodes: Map<string, HTMLElement>, plan: StreamItem[]): void {
+function orderList(list: HTMLElement, nodes: Map<string, HTMLElement>, plan: StreamItem[], added?: Set<HTMLElement>): void {
   let cursor = list.firstElementChild;
+  let pending: HTMLElement[] | undefined;
+  const attach = (node: HTMLElement | DocumentFragment): void => {
+    if (cursor) list.insertBefore(node, cursor);
+    else list.append(node);
+  };
+  const flush = (): void => {
+    if (!pending) return;
+    const fragment = pending.length > 1 ? document.createDocumentFragment?.() : undefined;
+    if (fragment?.nodeType === 11) {
+      for (const node of pending) fragment.append(node);
+      attach(fragment);
+    } else {
+      for (const node of pending) attach(node);
+    }
+    pending = undefined;
+  };
   for (const item of plan) {
     const node = nodes.get(item.key);
     if (!node) continue;
-    if (node === cursor) {
-      cursor = cursor.nextElementSibling;
+    if (added?.has(node)) {
+      (pending ??= []).push(node);
       continue;
     }
-    list.insertBefore(node, cursor);
+    flush();
+    if (node === cursor) cursor = cursor.nextElementSibling;
+    else attach(node);
   }
+  flush();
 }
 
 function renderEmpty(state: ViewState): void {
@@ -1592,16 +1633,19 @@ function renderEmpty(state: ViewState): void {
   if (!shell) return;
   const list = shell.list;
   setText(shell.empty, state.error !== "" ? t(state.error) : state.hasLoaded ? t("transcript.renderEmpty.setText") : t("transcript.renderEmpty.setText2"));
-  shell.empty.hidden = list.childElementCount > 0;
-  list.hidden = list.childElementCount === 0 && state.hasLoaded;
+  const hasRows = list.childElementCount > 0;
+  if (Boolean(shell.empty.hidden) !== hasRows) shell.empty.hidden = hasRows;
+  const hideList = !hasRows && state.hasLoaded;
+  if (Boolean(list.hidden) !== hideList) list.hidden = hideList;
 }
 
 function renderFoot(state: ViewState): void {
   const shell = shells.get(state);
   if (!shell) return;
   const older = shell.older;
-  older.hidden = !state.hasOlder;
-  older.disabled = state.loading || state.loadingOlder;
+  if (older.hidden !== !state.hasOlder) older.hidden = !state.hasOlder;
+  const busy = state.loading || state.loadingOlder;
+  if (Boolean(older.disabled) !== busy) older.disabled = busy;
   setText(older, state.loadingOlder ? t("common.loading") : t("transcript.buildShell.loadEarlier"));
   updateLatest(state);
 }
@@ -1610,8 +1654,10 @@ function updateLatest(state: ViewState): void {
   const shell = shells.get(state);
   if (!shell) return;
   const newer = hasNewerEntries(state);
-  shell.latest.hidden = !newer && (state.pinned || shell.list.childElementCount === 0);
-  shell.latest.disabled = state.loading || state.loadingOlder;
+  const hideLatest = !newer && (state.pinned || shell.list.childElementCount === 0);
+  const busy = state.loading || state.loadingOlder;
+  if (shell.latest.hidden !== hideLatest) shell.latest.hidden = hideLatest;
+  if (Boolean(shell.latest.disabled) !== busy) shell.latest.disabled = busy;
   setText(shell.latest, newer ? t("transcript.updateLatest.goToLatest") : t("transcript.buildShell.scrollToBottom"));
 }
 
@@ -1664,8 +1710,7 @@ async function showLatest(state: ViewState): Promise<void> {
     if (!state.disposed) {
       state.loading = false;
       state.controller = null;
-      render(state);
-      if (state.tab === "conversation") scrollToEnd(state);
+      render(state, { scrollRequested: true });
     }
   }
 }

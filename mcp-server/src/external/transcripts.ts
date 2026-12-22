@@ -38,7 +38,7 @@
  *   from open to read, so no reopen happens between the check and the read.
  */
 import { createHash } from "node:crypto";
-import { constants as fsFlags } from "node:fs";
+import { constants as fsFlags, type BigIntStats } from "node:fs";
 import * as nodeFsp from "node:fs/promises";
 import * as path from "node:path";
 import lockfile from "proper-lockfile";
@@ -107,6 +107,7 @@ const MAX_TIMESTAMP_LENGTH = 64;
 const MAX_LINE_BYTES = 128 * 1024;
 /** In-memory entry cap of one read, protecting a hostile line count. */
 const MAX_FILE_BYTES = 16 * 1024 * 1024;
+const PREFIX_CHUNK_BYTES = 256 * 1024;
 const MAX_BLOCKS = 64;
 const FILE_NOFOLLOW = process.platform === "win32" ? 0 : fsFlags.O_NOFOLLOW | fsFlags.O_NONBLOCK;
 const BOARD_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u;
@@ -612,33 +613,59 @@ async function openAppendHandle(filePath: string, redact: Redactor): Promise<{ h
   }
 }
 
-async function readFromHandle(handle: FileHandle, size: number): Promise<string> {
-  const buffer = Buffer.alloc(size);
+async function readInto(handle: FileHandle, buffer: Buffer, size: number, position: number): Promise<number> {
   let offset = 0;
   while (offset < size) {
-    const { bytesRead } = await handle.read(buffer, offset, size - offset, offset);
+    const { bytesRead } = await handle.read(buffer, offset, size - offset, position + offset);
     if (bytesRead === 0) break;
     offset += bytesRead;
   }
-  return buffer.subarray(0, offset).toString("utf8");
+  return offset;
 }
 
-function completeLines(text: string): { bytes: number; lines: { raw: string; value: TranscriptEntry }[] } {
-  const intact = text.slice(0, text.lastIndexOf("\n") + 1);
-  const lines: { raw: string; value: TranscriptEntry }[] = [];
-  let last = -1;
-  for (const line of intact.split("\n")) {
-    if (line.length === 0 || Buffer.byteLength(line) >= MAX_LINE_BYTES) continue;
-    try {
-      const raw: unknown = JSON.parse(line);
-      if (!isRecord(raw) || typeof raw.role !== "string" || !Array.isArray(raw.blocks)) continue;
-      const index = typeof raw.index === "number" && Number.isSafeInteger(raw.index) && raw.index >= 0 ? raw.index : last + 1;
-      if (index <= last || index >= Number.MAX_SAFE_INTEGER - 10_000) continue;
-      lines.push({ raw: line + "\n", value: { index, role: raw.role, at: isoTimestamp(raw.at), blocks: storedBlocks(raw.blocks) } });
-      last = index;
-    } catch { /* Ignore an invalid complete line. */ }
+async function readFromHandle(handle: FileHandle, size: number, position = 0): Promise<Buffer> {
+  const buffer = Buffer.allocUnsafe(size);
+  return buffer.subarray(0, await readInto(handle, buffer, size, position));
+}
+
+/** Hashes the entire reusable prefix, not just windows that miss middle-line edits. */
+async function hashPrefix(handle: FileHandle, size: number): Promise<ReturnType<typeof createHash> | null> {
+  const hash = createHash("sha256");
+  const buffer = Buffer.allocUnsafe(Math.min(size, PREFIX_CHUNK_BYTES));
+  for (let position = 0; position < size;) {
+    const length = Math.min(buffer.length, size - position);
+    if (await readInto(handle, buffer, length, position) !== length) return null;
+    hash.update(buffer.subarray(0, length));
+    position += length;
   }
-  return { bytes: Buffer.byteLength(intact), lines };
+  return hash;
+}
+
+type LineVisitor = (line: string, index: number, role: string, at: unknown, blocks: readonly unknown[]) => void;
+
+/** Only validates line envelopes unless a reader asks to materialize their payloads. */
+function scanCompleteLines(buffer: Buffer, lastIndex = -1, visit?: LineVisitor): { bytes: number; count: number; lastIndex: number } {
+  const bytes = buffer.lastIndexOf(0x0a) + 1;
+  let count = 0;
+  for (let start = 0; start < bytes;) {
+    const end = buffer.indexOf(0x0a, start);
+    const length = end - start;
+    const lineStart = start;
+    start = end + 1;
+    if (length === 0 || length >= MAX_LINE_BYTES) continue;
+    const line = buffer.toString("utf8", lineStart, end);
+    // Preserve the decoded line limit, including replacement of malformed UTF-8.
+    if (line.length !== length && Buffer.byteLength(line) >= MAX_LINE_BYTES) continue;
+    let raw: unknown;
+    try { raw = JSON.parse(line); } catch { continue; }
+    if (!isRecord(raw) || typeof raw.role !== "string" || !Array.isArray(raw.blocks)) continue;
+    const index = typeof raw.index === "number" && Number.isSafeInteger(raw.index) && raw.index >= 0 ? raw.index : lastIndex + 1;
+    if (index <= lastIndex || index >= Number.MAX_SAFE_INTEGER - 10_000) continue;
+    visit?.(line, index, raw.role, raw.at, raw.blocks);
+    lastIndex = index;
+    count += 1;
+  }
+  return { bytes, count, lastIndex };
 }
 
 function fitStoredEntry(entry: TranscriptEntry): TranscriptEntry {
@@ -677,6 +704,25 @@ async function replaceHistory(filePath: string, body: string): Promise<void> {
   }
 }
 
+interface ReadCache {
+  readonly dev: bigint;
+  readonly ino: bigint;
+  readonly parsedBytes: number;
+  readonly fileSize: bigint;
+  readonly mtimeNs: bigint;
+  readonly lastIndex: number;
+  /** Validated disk structure; keep original text so later redaction precedes truncation. */
+  readonly entries: readonly TranscriptEntry[];
+  readonly prefixDigest: string;
+}
+
+/** Redact only the requested page with the current rules and never expose cached objects. */
+function sanitizeWindow(
+  entries: readonly TranscriptEntry[], redact: Redactor, start: number, end?: number,
+): TranscriptEntry[] {
+  return entries.slice(start, end).map((entry) => sanitizeEntry(entry, redact));
+}
+
 /**
  * Persists the transcript of one external teammate of one board.
  *
@@ -694,8 +740,8 @@ export class TranscriptStore {
   readonly filePath: string;
   private readonly redact: Redactor;
   private queue: WriteQueue = { entries: [], chain: Promise.resolve(), error: undefined };
-  /** Last parsed file, keyed by the file identity and size it was read at. */
-  private cache: { key: string; entries: TranscriptEntry[] } | null = null;
+  /** Last validated complete-line prefix and its private, unsanitized entries. */
+  private cache: ReadCache | null = null;
 
   constructor(workspaceRoot: string, boardId: string, memberId: string, redact: Redactor, stateDir?: string) {
     if (typeof workspaceRoot !== "string" || workspaceRoot.length === 0) {
@@ -747,47 +793,51 @@ export class TranscriptStore {
   /**
    * Reads one page. Pass next_index from the previous page as afterIndex. An
    * omitted afterIndex starts at the first entry; the page always holds the
-   * entries written so far, never the ones still queued.
+   * entries written so far, never the ones still queued. A per-read redactor
+   * overrides the store default without changing the cached raw entries.
    */
-  async read(afterIndex?: number, limit?: number): Promise<TranscriptPage> {
+  async read(afterIndex?: number, limit?: number, redact?: Redactor): Promise<TranscriptPage> {
     const cursor = normalizeAfterIndex(afterIndex);
     const size = normalizeLimit(limit);
+    const currentRedactor = redact ?? this.redact;
     await this.flush().catch(() => undefined);
-    const all = await this.loadAll();
+    const all = await this.loadAll(currentRedactor);
     const start = lowerBound(all.entries, cursor + 1);
-    return pageOf(all.latest, all.first, cursor, all.entries.slice(start, start + size));
+    return pageOf(all.latest, all.first, cursor, sanitizeWindow(all.entries, currentRedactor, start, start + size));
   }
 
   /**
-   * Reads the newest window. The first look at a member uses this, so an open
-   * overview never parses the whole file and the view starts at the tail.
+   * Reads the newest window. The first look at a member uses this so the view
+   * starts at the tail without walking through earlier pages.
    */
-  async readTail(limit?: number): Promise<TranscriptPage> {
+  async readTail(limit?: number, redact?: Redactor): Promise<TranscriptPage> {
     const size = normalizeLimit(limit);
+    const currentRedactor = redact ?? this.redact;
     await this.flush().catch(() => undefined);
-    const all = await this.loadAll();
-    return tailPageOf(all.latest, all.first, all.entries.slice(Math.max(0, all.entries.length - size)));
+    const all = await this.loadAll(currentRedactor);
+    return tailPageOf(all.latest, all.first, sanitizeWindow(all.entries, currentRedactor, Math.max(0, all.entries.length - size)));
   }
 
   /** Reads the window just before beforeIndex; the reader walks backwards page by page. */
-  async readBefore(beforeIndex: number, limit?: number): Promise<TranscriptPage> {
+  async readBefore(beforeIndex: number, limit?: number, redact?: Redactor): Promise<TranscriptPage> {
     const cursor = normalizeBeforeIndex(beforeIndex);
     const size = normalizeLimit(limit);
+    const currentRedactor = redact ?? this.redact;
     await this.flush().catch(() => undefined);
-    const all = await this.loadAll();
+    const all = await this.loadAll(currentRedactor);
     const end = lowerBound(all.entries, cursor);
-    return beforePageOf(all.latest, all.first, cursor, all.entries.slice(Math.max(0, end - size), end));
+    return beforePageOf(all.latest, all.first, cursor, sanitizeWindow(all.entries, currentRedactor, Math.max(0, end - size), end));
   }
 
   async nextIndex(): Promise<number> {
     await this.flush();
-    const all = await this.loadAll();
+    const all = await this.loadAll(this.redact);
     return all.latest + 1;
   }
 
-  /** Reads the file once per observed file identity; an unchanged file never reparses. */
-  private async loadAll(): Promise<{ entries: TranscriptEntry[]; first: number; latest: number }> {
-    const entries = await this.readAll();
+  /** Verifies the cached prefix and reparses only when needed. */
+  private async loadAll(redact: Redactor): Promise<{ entries: readonly TranscriptEntry[]; first: number; latest: number }> {
+    const entries = await this.readAll(redact);
     return { entries, first: entries[0]?.index ?? -1, latest: entries.at(-1)?.index ?? -1 };
   }
 
@@ -815,15 +865,19 @@ export class TranscriptStore {
       try {
         last = await openAppendHandle(this.filePath, this.redact);
         if (last.end > MAX_FILE_BYTES) throw unsafeState(this.redact, "the transcript exceeds its storage limit", this.filePath);
-        const old = completeLines(await readFromHandle(last.handle, last.end));
-        const start = (old.lines.at(-1)?.value.index ?? -1) + 1;
+        const existing = await readFromHandle(last.handle, last.end);
+        if (existing.length !== last.end) throw new Error("Transcript shortened during append.");
+        const old = scanCompleteLines(existing);
+        const start = old.lastIndex + 1;
         const additions = entries.map((entry, i) => serializeEntry(entry, start + i));
         const bytes = additions.reduce((sum, line) => sum + Buffer.byteLength(line), 0);
-        if (old.lines.length + additions.length <= MAX_TRANSCRIPT_HISTORY && old.bytes + bytes <= MAX_FILE_BYTES) {
+        if (old.count + additions.length <= MAX_TRANSCRIPT_HISTORY && old.bytes + bytes <= MAX_FILE_BYTES) {
           if (old.bytes !== last.end) await last.handle.truncate(old.bytes);
           await writeAt(last.handle, additions.join(""), old.bytes);
         } else {
-          const incoming = [...old.lines.map(({ raw }) => raw), ...additions];
+          const incoming: string[] = [];
+          scanCompleteLines(existing, -1, (line) => incoming.push(line + "\n"));
+          for (const line of additions) incoming.push(line);
           const kept: string[] = [];
           let remaining = MAX_FILE_BYTES;
           for (let i = incoming.length - 1; i >= 0 && kept.length < MAX_TRANSCRIPT_HISTORY; i--) {
@@ -847,44 +901,83 @@ export class TranscriptStore {
     }
   }
 
-  private async resolveDirectories(create = true): Promise<void> {
+  private async resolveDirectories(create = true, redact = this.redact): Promise<void> {
     const expected: readonly { dir: string; expected: string }[] = [
       { dir: this.stateDir, expected: this.stateDir },
       { dir: path.join(this.stateDir, this.boardId), expected: path.join(this.stateDir, this.boardId) },
       { dir: this.directory, expected: this.directory },
     ];
     for (const entry of expected) {
-      if (create) await ensureDirectory(entry.dir, this.redact);
-      else if (!(await nodeFsp.lstat(entry.dir)).isDirectory()) throw unsafeState(this.redact, "invalid transcript directory", entry.dir);
+      if (create) await ensureDirectory(entry.dir, redact);
+      else if (!(await nodeFsp.lstat(entry.dir)).isDirectory()) throw unsafeState(redact, "invalid transcript directory", entry.dir);
       let resolved: string;
       try {
         resolved = await nodeFsp.realpath(entry.dir);
       } catch (error) {
-        throw fsFailure("resolve", entry.dir, error, this.redact);
+        throw fsFailure("resolve", entry.dir, error, redact);
       }
       if (!samePath(path.resolve(resolved), entry.expected)) {
-        throw unsafeState(this.redact, "the transcript directory resolves outside the workspace", entry.dir);
+        throw unsafeState(redact, "the transcript directory resolves outside the workspace", entry.dir);
       }
     }
   }
 
-  private async readAll(): Promise<TranscriptEntry[]> {
-    try { await this.resolveDirectories(false); } catch { return []; }
+  private async readAll(redact: Redactor): Promise<readonly TranscriptEntry[]> {
+    try { await this.resolveDirectories(false, redact); } catch { return []; }
     let handle: FileHandle | undefined;
     try {
-      handle = await openExisting(this.filePath, false, this.redact);
-      const stat = await handle.stat({ bigint: true });
-      // The key covers the bytes on disk: same inode, size and mtime means the
-      // parsed entries are still exactly what this store last read.
-      const key = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}`;
-      if (this.cache !== null && this.cache.key === key) return this.cache.entries;
-      const { lines } = completeLines(await readFromHandle(handle, Math.min(Number(stat.size), MAX_FILE_BYTES)));
-      const entries = lines.map(({ value }) => sanitizeEntry(value, this.redact));
-      this.cache = { key, entries };
-      return entries;
+      handle = await openExisting(this.filePath, false, redact);
+      let stat = await handle.stat({ bigint: true });
+      // Retry cold if the file changes while we verify the prefix or read the tail.
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        if (!stat.isFile() || stat.nlink !== 1n) return [];
+        const snapshot = await this.readSnapshot(handle, stat, attempt === 0 ? this.cache : null);
+        const after = await handle.stat({ bigint: true });
+        if (snapshot !== null && after.dev === stat.dev && after.ino === stat.ino && after.nlink === 1n
+          && after.size === stat.size && after.mtimeNs === stat.mtimeNs && after.ctimeNs === stat.ctimeNs) {
+          this.cache = snapshot;
+          return snapshot.entries;
+        }
+        stat = after;
+      }
+      throw new Error("Transcript changed repeatedly during read.");
     } catch (error) {
       if (errorCodeOf(error) === "ENOENT" || error instanceof TeamError) return [];
-      throw fsFailure("read", this.filePath, error, this.redact);
+      throw fsFailure("read", this.filePath, error, redact);
     } finally { await handle?.close().catch(() => undefined); }
+  }
+
+  private async readSnapshot(handle: FileHandle, stat: BigIntStats, cached: ReadCache | null): Promise<ReadCache | null> {
+    let prefix: ReadCache | null = null;
+    let hash: ReturnType<typeof createHash> | undefined;
+    if (cached !== null && stat.dev === cached.dev && stat.ino === cached.ino
+      && cached.parsedBytes < MAX_FILE_BYTES && stat.size >= BigInt(cached.parsedBytes)
+      && (stat.size > cached.fileSize || (stat.size === cached.fileSize && stat.mtimeNs === cached.mtimeNs))) {
+      // Metadata alone cannot prove an append: an in-place edit can preserve
+      // size/mtime or accompany growth. Stream all reusable bytes through the
+      // digest, but decode and parse only the new complete lines.
+      const verified = await hashPrefix(handle, cached.parsedBytes);
+      if (verified === null) return null;
+      if (verified.copy().digest("hex") === cached.prefixDigest) {
+        if (stat.size === BigInt(cached.parsedBytes)) return cached;
+        prefix = cached;
+        hash = verified;
+      }
+    }
+
+    const start = prefix?.parsedBytes ?? 0;
+    const size = Number(stat.size > BigInt(MAX_FILE_BYTES) ? BigInt(MAX_FILE_BYTES) : stat.size);
+    const buffer = await readFromHandle(handle, size - start, start);
+    if (buffer.length !== size - start) return null;
+    const added: TranscriptEntry[] = [];
+    const { bytes, lastIndex } = scanCompleteLines(buffer, prefix?.lastIndex, (_line, index, role, at, blocks) => {
+      added.push({ index, role, at: isoTimestamp(at), blocks: storedBlocks(blocks) });
+    });
+    hash ??= createHash("sha256");
+    const prefixDigest = hash.update(buffer.subarray(0, bytes)).digest("hex");
+    return {
+      dev: stat.dev, ino: stat.ino, parsedBytes: start + bytes, fileSize: stat.size, mtimeNs: stat.mtimeNs,
+      lastIndex, entries: prefix === null ? added : added.length === 0 ? prefix.entries : prefix.entries.concat(added), prefixDigest,
+    };
   }
 }

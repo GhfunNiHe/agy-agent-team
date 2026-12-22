@@ -23,7 +23,6 @@ import { isAbsolute, join, resolve } from "node:path";
 import { memberContinuationEvidenceOf, promptTurnBudgetOf, type MemberContinuationEvidence, type MemberPromptTurnBudget } from "./external/member-capabilities.js";
 import { TeamError } from "./types.js";
 import { uiI18n, type UiI18nDescriptor } from "./ui/display-helpers.js";
-import { inspectWorktreeMergeState } from "./worktree-merge.js";
 
 export const RUNTIME_CONTROL_TOOLS: ReadonlySet<string> = new Set([
   "team_ui_member_action",
@@ -1138,8 +1137,10 @@ export async function forwardRuntimeControlTool(
       // R19: the merge request already reached the runtime, so a timeout or dropped
       // reply cannot prove the main workspace is untouched. Report uncertain instead
       // of claiming the runtime is offline.
-      const verification = options.workspaceRoot?.trim()
-        ? await inspectWorktreeMergeState(options.workspaceRoot, "").catch(() => undefined)
+      const workspaceRoot = options.workspaceRoot;
+      const verification = workspaceRoot?.trim()
+        ? await import("./worktree-merge.js").then(({ inspectWorktreeMergeState }) =>
+          inspectWorktreeMergeState(workspaceRoot, "")).catch(() => undefined)
         : undefined;
       throw new TeamError(
         "TEAM_CONFLICT",

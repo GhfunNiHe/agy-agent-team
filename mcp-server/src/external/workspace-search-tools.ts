@@ -854,44 +854,41 @@ function isSingleLinkFile(absolute: string): boolean {
   }
 }
 
-/** Lists the visible entries of one directory; hidden entries stay hidden. */
-function readDirectory(context: WorkspaceContext, absolute: string, relative: string): DirectoryEntryInfo[] {
+/** Takes a sorted directory snapshot without statting individual files yet. */
+function readDirectoryEntries(absolute: string, relative: string): nodeFs.Dirent[] {
   let entries: nodeFs.Dirent[];
   try {
     entries = nodeFs.readdirSync(absolute, { withFileTypes: true });
   } catch (error) {
     throw mapFsError(error, "list", relative.length === 0 ? "." : relative);
   }
-  const listed: DirectoryEntryInfo[] = [];
-  for (const entry of entries) {
-    const childRelative = relative.length === 0 ? entry.name : relative + "/" + entry.name;
-    let kind: DirectoryEntryInfo["kind"];
-    let linked = false;
-    if (entry.isDirectory()) {
-      kind = "dir";
-    } else if (entry.isFile()) {
-      kind = "file";
-      linked = !isSingleLinkFile(absolute + path.sep + entry.name);
-    } else {
-      kind = "other";
-    }
-    listed.push({
-      name: entry.name,
-      relative: childRelative,
-      kind,
-      linked,
-      // A hidden or refused name is still counted by list_dir, but it is never
-      // listed, searched or returned: the caller sees only that it was skipped.
-      protected: entry.name.startsWith(".") || isProtectedSegment(entry.name) || isProtectedByOptions(context, childRelative),
-    });
-  }
-  listed.sort((left, right) => {
-    const leftDir = left.kind === "dir" ? 0 : 1;
-    const rightDir = right.kind === "dir" ? 0 : 1;
+  return entries.sort((left, right) => {
+    const leftDir = left.isDirectory() ? 0 : 1;
+    const rightDir = right.isDirectory() ? 0 : 1;
     if (leftDir !== rightDir) return leftDir - rightDir;
     return left.name < right.name ? -1 : left.name > right.name ? 1 : 0;
   });
-  return listed;
+}
+
+function describeDirectoryEntry(
+  context: WorkspaceContext, absolute: string, relative: string, entry: nodeFs.Dirent,
+): DirectoryEntryInfo {
+  const childRelative = relative.length === 0 ? entry.name : relative + "/" + entry.name;
+  const kind = entry.isDirectory() ? "dir" : entry.isFile() ? "file" : "other";
+  return {
+    name: entry.name,
+    relative: childRelative,
+    kind,
+    linked: kind === "file" && !isSingleLinkFile(absolute + path.sep + entry.name),
+    // A hidden or refused name is still counted by list_dir, but it is never
+    // listed, searched or returned: the caller sees only that it was skipped.
+    protected: entry.name.startsWith(".") || isProtectedSegment(entry.name) || isProtectedByOptions(context, childRelative),
+  };
+}
+
+/** Lists the visible entries of one directory; hidden entries stay hidden. */
+function readDirectory(context: WorkspaceContext, absolute: string, relative: string): DirectoryEntryInfo[] {
+  return readDirectoryEntries(absolute, relative).map((entry) => describeDirectoryEntry(context, absolute, relative, entry));
 }
 interface ProcessSpec {
   readonly program: string;
@@ -1628,8 +1625,49 @@ function parseGlobClass(source: string, open: number): { token: GlobToken; next:
 }
 
 // ---------------------------------------------------------------------------
-// Bounded traversal shared by grep_search and find_files
+// Cooperative search budgeting and bounded workspace traversal
 // ---------------------------------------------------------------------------
+
+const SEARCH_SLICE_STEPS = 64;
+const SEARCH_SLICE_MS = 10;
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+/** One budget per search call; the fast path does not allocate or await a promise. */
+class SearchSlice {
+  private steps = 0;
+  private deadline = performance.now() + SEARCH_SLICE_MS;
+
+  constructor(private readonly signal: AbortSignal | undefined) {}
+
+  get aborted(): boolean {
+    return this.signal?.aborted === true;
+  }
+
+  reset(): void {
+    this.steps = 0;
+    this.deadline = performance.now() + SEARCH_SLICE_MS;
+  }
+
+  checkpoint(): Promise<boolean> | undefined {
+    if (this.steps < SEARCH_SLICE_STEPS && performance.now() < this.deadline) {
+      this.steps += 1;
+      return undefined;
+    }
+    return this.pause();
+  }
+
+  private async pause(): Promise<boolean> {
+    if (this.aborted) return false;
+    await yieldToEventLoop();
+    if (this.aborted) return false;
+    this.reset();
+    this.steps += 1;
+    return true;
+  }
+}
 
 /** Directory names that are never entered during a traversal. */
 function isSkippedDirectory(name: string): boolean {
@@ -1639,13 +1677,10 @@ function isSkippedDirectory(name: string): boolean {
 
 /** Mutable traversal budget shared by every directory visited for one call. */
 interface TraversalState {
-  readonly workspaceRoot: string;
   readonly seen: Set<string>;
   readonly visitedLimit: number;
   visited: number;
   truncated: boolean;
-  stopped: boolean;
-  readonly signal: AbortSignal | undefined;
 }
 
 interface VisitResult {
@@ -1653,34 +1688,53 @@ interface VisitResult {
   readonly truncated: boolean;
 }
 
+function resolveTraversalDirectory(context: WorkspaceContext, relative: string): string {
+  return relative.length === 0
+    ? workspaceRootReal(context)
+    : resolveWorkspacePath(context, relative, "directory", false).absolute;
+}
+
 /** Walks the workspace breadth-first, refusing links, protected names and skipped directories. */
-async function walkWorkspace(context: WorkspaceContext, start: readonly string[], state: TraversalState, visit: (entry: DirectoryEntryInfo) => void): Promise<VisitResult> {
+async function walkWorkspace(
+  context: WorkspaceContext,
+  start: readonly string[],
+  state: TraversalState,
+  slice: SearchSlice,
+  visit: (entry: DirectoryEntryInfo) => void,
+): Promise<VisitResult> {
   const queue = [...start];
   for (const item of queue) state.seen.add(item);
-  while (queue.length > 0) {
-    if (state.stopped) break;
-    if (state.signal?.aborted === true) {
-      state.stopped = true;
-      break;
-    }
-    const relative = queue.shift() as string;
-    let entries: DirectoryEntryInfo[];
+  directories: for (let cursor = 0; cursor < queue.length; cursor += 1) {
+    if (slice.aborted) break;
+    const directoryPause = slice.checkpoint();
+    if (directoryPause !== undefined && !(await directoryPause)) break;
+    const relative = queue[cursor] as string;
+    let absolute: string;
+    let entries: nodeFs.Dirent[];
     try {
-      entries = readDirectory(
-        context,
-        relative.length === 0 ? workspaceRootReal(context) : resolveWorkspacePath(context, relative, "directory", false).absolute,
-        relative,
-      );
+      absolute = resolveTraversalDirectory(context, relative);
+      entries = readDirectoryEntries(absolute, relative);
     } catch {
       continue;
     }
-    for (const entry of entries) {
-      if (state.stopped) break;
+    for (const dirent of entries) {
+      if (slice.aborted) break directories;
+      const entryPause = slice.checkpoint();
+      if (entryPause !== undefined) {
+        if (!(await entryPause)) break directories;
+        // The directory could have moved or become a link while we yielded.
+        // Recheck the path before statting files from the earlier snapshot.
+        try {
+          absolute = resolveTraversalDirectory(context, relative);
+        } catch {
+          continue directories;
+        }
+      }
+      const entry = describeDirectoryEntry(context, absolute, relative, dirent);
       if (entry.protected) continue;
       if (state.visited >= state.visitedLimit) {
         state.truncated = true;
-        state.stopped = true;
-        break;
+        break directories;
       }
       state.visited += 1;
       if (entry.kind === "dir") {
@@ -1827,8 +1881,8 @@ function successResult<T>(context: WorkspaceContext, text: string, details: T): 
 }
 
 /** One traversal budget shared by a single grep_search or find_files call. */
-function newTraversalState(context: WorkspaceContext, limit: number, signal: AbortSignal | undefined): TraversalState {
-  return { workspaceRoot: context.workspaceRoot, seen: new Set<string>(), visitedLimit: limit, visited: 0, truncated: false, stopped: false, signal };
+function newTraversalState(limit: number): TraversalState {
+  return { seen: new Set<string>(), visitedLimit: limit, visited: 0, truncated: false };
 }
 
 const LIST_DIR_PARAMETERS = {
@@ -2053,13 +2107,14 @@ function createGrepSearchTool(context: WorkspaceContext): WorkspaceSearchTool {
         matcher = compiled.regex ? new GrepRegexMatcher(compiled) : undefined;
         const segments = validateWorkspaceRelativePath(pathArgument);
         assertPathAllowed(context, segments);
+        const slice = new SearchSlice(signal);
         const resolved = resolveWorkspacePath(context, pathArgument, "any", false);
-        const state = newTraversalState(context, MAX_VISITED_ENTRIES, signal);
+        const state = newTraversalState(MAX_VISITED_ENTRIES);
         const candidates: string[] = [];
         if (resolved.exists && resolved.stats !== null && resolved.stats.isFile()) {
           candidates.push(resolved.relative);
         } else if (resolved.exists) {
-          await walkWorkspace(context, [resolved.relative], state, (entry) => {
+          await walkWorkspace(context, [resolved.relative], state, slice, (entry) => {
             if (entry.kind === "file") candidates.push(entry.relative);
           });
         }
@@ -2075,8 +2130,10 @@ function createGrepSearchTool(context: WorkspaceContext): WorkspaceSearchTool {
         let bytes = 0;
         let budgetFull = false;
         for (const relative of candidates) {
-          if (signal?.aborted === true) break;
-          if (budgetFull) break;
+          if (slice.aborted || budgetFull) break;
+          // Check before resolution/read so every skip path spends a step too.
+          const filePause = slice.checkpoint();
+          if (filePause !== undefined && !(await filePause)) break;
           const absolute = resolveWorkspacePath(context, relative, "file", false).absolute;
           const file = readScanFile(absolute, MAX_GREP_FILE_BYTES);
           if (file.outcome === "too-large") {
@@ -2097,6 +2154,8 @@ function createGrepSearchTool(context: WorkspaceContext): WorkspaceSearchTool {
           }
           const text = file.buffer.toString("utf8");
           const outcome = matcher === undefined ? runLiteralGrep(compiled, text) : await matcher.match(text, signal);
+          // Worker matches already yield; don't count that wait as synchronous work.
+          if (matcher !== undefined) slice.reset();
           filesSearched += 1;
           if (outcome.timedOut) {
             throw workspaceError(
@@ -2185,8 +2244,9 @@ function createFindFilesTool(context: WorkspaceContext): WorkspaceSearchTool {
         const compiled = parseGlobSegment(pattern);
         const segments = validateWorkspaceRelativePath(pathArgument);
         assertPathAllowed(context, segments);
+        const slice = new SearchSlice(signal);
         const resolved = resolveWorkspacePath(context, pathArgument, "directory", false);
-        const state = newTraversalState(context, MAX_VISITED_ENTRIES, signal);
+        const state = newTraversalState(MAX_VISITED_ENTRIES);
         const found: string[] = [];
         let total = 0;
         let budgetFull = false;
@@ -2200,7 +2260,7 @@ function createFindFilesTool(context: WorkspaceContext): WorkspaceSearchTool {
           }
           found.push(entry.relative);
         };
-        const outcome = await walkWorkspace(context, [resolved.relative], state, visit);
+        const outcome = await walkWorkspace(context, [resolved.relative], state, slice, visit);
         found.sort();
         const body = found.length === 0 ? "[no files match " + pattern + "]" : found.join("\n");
         const details: FindFilesDetails = {

@@ -555,25 +555,27 @@ async function readDiff(
   const pathspec = file === undefined ? ["--", ...scopes]
     : ["--", `:(literal)${file}`, `:(exclude,literal)${file}/`];
 
-  const repository = await runGit(gitRoot, ["rev-parse", "--is-inside-work-tree"], options.signal);
+  // The probes are independent; interpret their results in the original order.
+  const [repository, status, head] = await Promise.all([
+    runGit(gitRoot, ["rev-parse", "--is-inside-work-tree"], options.signal),
+    runGit(
+      gitRoot,
+      [...gitOptions, "status", "--porcelain", file === undefined ? "--untracked-files=normal" : "--untracked-files=all", ...pathspec],
+      options.signal,
+    ),
+    runGit(gitRoot, ["rev-parse", "--verify", "--quiet", "HEAD"], options.signal),
+  ]);
   if (!repository.ok || repository.stdout.trim() !== "true") {
     if (repository.aborted) return emptyResult(taskId, scoped, ABORTED_MESSAGE);
     return emptyResult(taskId, scoped, NOT_A_REPOSITORY_MESSAGE);
   }
-
-  const status = await runGit(
-    gitRoot,
-    [...gitOptions, "status", "--porcelain", file === undefined ? "--untracked-files=normal" : "--untracked-files=all", ...pathspec],
-    options.signal,
-  );
   if (status.aborted) return emptyResult(taskId, scoped, ABORTED_MESSAGE);
   if (!status.ok) return emptyResult(taskId, scoped, FAILED_MESSAGE);
+  if (head.aborted) return emptyResult(taskId, scoped, ABORTED_MESSAGE);
+  if (!head.ok && head.exitCode !== 1) return emptyResult(taskId, scoped, FAILED_MESSAGE);
 
   // One diff against HEAD includes both the index and working tree, without
   // showing intermediate edits twice. Only an unborn branch needs two diffs.
-  const head = await runGit(gitRoot, ["rev-parse", "--verify", "--quiet", "HEAD"], options.signal);
-  if (head.aborted) return emptyResult(taskId, scoped, ABORTED_MESSAGE);
-  if (!head.ok && head.exitCode !== 1) return emptyResult(taskId, scoped, FAILED_MESSAGE);
   const baselines = head.ok ? [["HEAD"]] : [["--cached"], []];
   const diff = (mode: "--stat" | "--patch") => Promise.all(baselines.map((base) => runGit(
     gitRoot,
@@ -581,12 +583,12 @@ async function readDiff(
     options.signal,
   )));
 
-  const stats = await diff("--stat");
+  const [stats, patches] = await Promise.all([diff("--stat"), diff("--patch")]);
   if (stats.some((run) => run.aborted)) return emptyResult(taskId, scoped, ABORTED_MESSAGE);
   const statOk = stats.every((run) => run.ok);
   const stat = statOk ? filterStat(stats.map((run) => run.stdout).join(""), sanitize) : { stat: "" };
-  const patches = statOk ? await diff("--patch") : [];
-  if (patches.some((run) => run.aborted)) return emptyResult(taskId, scoped, ABORTED_MESSAGE);
+  // A failed stat formerly skipped the patch probe; ignore its outcome then.
+  if (statOk && patches.some((run) => run.aborted)) return emptyResult(taskId, scoped, ABORTED_MESSAGE);
   const incomplete = !statOk || patches.some((run) => !run.ok);
   if (incomplete && file !== undefined) return emptyResult(taskId, scoped, {
     message: "单文件 Git 差异读取失败，请重试", message_i18n: uiI18n("backend.taskDiff.singleFileFailed"),

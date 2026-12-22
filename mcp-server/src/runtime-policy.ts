@@ -10,10 +10,116 @@
  * Patch-only persistence: only fields explicitly changed away from built-in defaults
  * are written to disk, so unmodified fields always inherit future default upgrades.
  */
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, type BigIntStats } from "node:fs";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 import { z } from "zod";
 import { EXTERNAL_PROTOCOLS } from "./external/protocols.js";
-import { ConfigFiles, type ConfigScope, type JsonObject } from "./state-files.js";
+import { ConfigFiles, isJsonObject, type ConfigScope, type JsonObject } from "./state-files.js";
 import { TeamError } from "./types.js";
+
+const MAX_CACHED_CONFIG_FILES = 16;
+const SCOPED_CONFIG_MAX_BYTES = 1024 * 1024; // Same bound as ConfigFiles.read/update.
+const CONFIG_READ_FLAGS = constants.O_RDONLY | (process.platform === "win32" ? 0 : constants.O_NOFOLLOW | constants.O_NONBLOCK);
+
+interface ConfigFileSnapshot {
+  readonly bytes: Buffer;
+  readonly identity?: string;
+}
+
+export function sameConfigVersion(a: BigIntStats, b: BigIntStats): boolean {
+  return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs
+    && a.ctimeNs === b.ctimeNs && a.mode === b.mode && a.nlink === b.nlink && a.uid === b.uid && a.gid === b.gid;
+}
+
+/** Read the already checked descriptor, with size bounded by the caller. */
+export function readConfigBytes(fd: number, before: BigIntStats, canonicalPath?: string): ConfigFileSnapshot {
+  const bytes = Buffer.allocUnsafe(Number(before.size));
+  let offset = 0;
+  while (offset < bytes.length) {
+    const n = readSync(fd, bytes, offset, bytes.length - offset, offset);
+    if (n === 0) throw new Error("Configuration changed while reading.");
+    offset += n;
+  }
+  if (!sameConfigVersion(before, fstatSync(fd, { bigint: true }))) throw new Error("Configuration changed while reading.");
+  if (canonicalPath === undefined || before.ino <= 0n || before.dev < 0n || before.mtimeNs <= 0n || before.ctimeNs <= 0n) {
+    return { bytes };
+  }
+  const { dev, ino, size, mtimeNs, ctimeNs, mode, uid, gid, nlink } = before;
+  return { bytes, identity: `${canonicalPath}\0${dev}:${ino}:${size}:${mtimeNs}:${ctimeNs}:${mode}:${uid}:${gid}:${nlink}` };
+}
+
+/** Retain only successful file-local parses, never effective settings or ENV values. */
+export function createConfigParseCache<T>() {
+  const entries = new Map<string, { snapshot: ConfigFileSnapshot; parsed: T }>();
+  return (key: string, read: () => ConfigFileSnapshot | undefined, parse: (text: string) => T): T | undefined => {
+    const entry = entries.get(key);
+    // Drop on absence, failure, unknown identity, or changed bytes. Re-insertion
+    // also refreshes LRU order. Even a hit must open/read the checked descriptor:
+    // permissions can change, and coarse filesystems can report identical stats
+    // for an equal-size overwrite (including a restored mtime).
+    entries.delete(key);
+    const snapshot = read();
+    if (snapshot === undefined) return undefined;
+    if (snapshot.identity !== undefined && entry?.snapshot.identity === snapshot.identity
+        && entry.snapshot.bytes.equals(snapshot.bytes)) {
+      entries.set(key, entry);
+      return entry.parsed;
+    }
+    const parsed = parse(snapshot.bytes.toString("utf8"));
+    if (snapshot.identity !== undefined) {
+      entries.set(key, { snapshot, parsed });
+      if (entries.size > MAX_CACHED_CONFIG_FILES) entries.delete(entries.keys().next().value!);
+    }
+    return parsed;
+  };
+}
+
+/** Cached read side of ConfigFiles for fixed filenames; writes still use ConfigFiles.update. */
+export function createScopedConfigReader<T>(name: string, parse: (raw: JsonObject) => T) {
+  if (!/^[a-z][a-z0-9.-]*\.json$/u.test(name)) throw new Error("Invalid configuration filename.");
+  const cached = createConfigParseCache<T>();
+  return (scope: ConfigScope, workspaceRoot?: string, home = homedir()): T | undefined => {
+    if (scope === "workspace" && workspaceRoot === undefined) {
+      throw new TeamError("TEAM_INVALID_ARGUMENT", "A workspace is required for project settings.");
+    }
+    const root = resolve(scope === "global" ? home : workspaceRoot!);
+    return cached(`${scope}:${root}`, () => {
+      // Keep root resolution errors distinct, as ConfigFiles does (Web callers
+      // can explicitly allow a missing root, but not an unsafe config file).
+      let target = realpathSync.native(root);
+      try {
+        for (const segment of scope === "global" ? [".gemini", "config", "agent-team"] : [".agent-team"]) {
+          target = join(target, segment);
+          const dir = lstatSync(target, { throwIfNoEntry: false });
+          if (dir === undefined) return undefined;
+          if (!dir.isDirectory()) throw new Error("Invalid configuration directory.");
+        }
+        target = join(target, name);
+        const before = lstatSync(target, { bigint: true, throwIfNoEntry: false });
+        if (before === undefined) return undefined;
+        if (!before.isFile() || before.nlink !== 1n || before.size > SCOPED_CONFIG_MAX_BYTES) throw new Error("Invalid configuration file.");
+        const fd = openSync(target, CONFIG_READ_FLAGS);
+        try {
+          const current = fstatSync(fd, { bigint: true });
+          const canonical = realpathSync.native(target);
+          const insideRoot = process.platform === "win32" ? canonical.toLowerCase() === target.toLowerCase() : canonical === target;
+          if (!insideRoot || !sameConfigVersion(before, current)) throw new Error("Configuration changed while opening.");
+          return readConfigBytes(fd, current, canonical);
+        } finally {
+          closeSync(fd);
+        }
+      } catch {
+        throw new TeamError("TEAM_INVALID_ARGUMENT", `Unable to read ${name} safely.`);
+      }
+    }, (text) => {
+      let raw: unknown;
+      try { raw = JSON.parse(text.trimStart()); } catch { /* Report only the fixed filename. */ }
+      if (!isJsonObject(raw)) throw new TeamError("TEAM_INVALID_ARGUMENT", `Unable to read ${name} safely.`);
+      return parse(raw);
+    });
+  };
+}
 
 export const RUNTIME_POLICY_FILE = "runtime-policy.json";
 
@@ -112,17 +218,20 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
+const readPolicyFile = createScopedConfigReader(RUNTIME_POLICY_FILE, (raw) => {
+  const parsed = RuntimePolicyFileSchema.safeParse(raw);
+  if (!parsed.success) throw new Error(parsed.error.issues[0]?.message ?? "Invalid runtime policy schema.");
+  return parsed.data;
+});
+
 function readPolicyLayer(scope: ConfigScope, workspaceRoot?: string, home?: string): RuntimePolicyFileData {
-  let raw: JsonObject | null;
   try {
-    raw = new ConfigFiles(scope, workspaceRoot, home).read(RUNTIME_POLICY_FILE);
+    return readPolicyFile(scope, workspaceRoot, home) ?? {};
   } catch {
+    // Resolution has always fallen back to defaults for a bad layer; inspection
+    // below still exposes the error, and neither path can use the last good parse.
     return {};
   }
-  if (raw === null) return {};
-  const parsed = RuntimePolicyFileSchema.safeParse(raw);
-  if (!parsed.success) return {};
-  return parsed.data;
 }
 
 /** Validates raw runtime-policy.json for diagnostics (throws on corrupt JSON or invalid schema). */
@@ -132,13 +241,9 @@ export function inspectRuntimePolicyFile(
   home?: string,
 ): { exists: boolean; valid: boolean; error?: string; data?: RuntimePolicyFileData } {
   try {
-    const raw = new ConfigFiles(scope, workspaceRoot, home).read(RUNTIME_POLICY_FILE);
-    if (raw === null) return { exists: false, valid: true };
-    const parsed = RuntimePolicyFileSchema.safeParse(raw);
-    if (!parsed.success) {
-      return { exists: true, valid: false, error: parsed.error.issues[0]?.message ?? "Invalid runtime policy schema." };
-    }
-    return { exists: true, valid: true, data: parsed.data };
+    const data = readPolicyFile(scope, workspaceRoot, home);
+    if (data === undefined) return { exists: false, valid: true };
+    return { exists: true, valid: true, data: structuredClone(data) };
   } catch (error) {
     return {
       exists: true,
@@ -328,7 +433,7 @@ export function loadRuntimePolicySettings(
 ): RuntimePolicySettingsSnapshot {
   const globalPatch = readPolicyLayer("global", undefined, home);
   const workspacePatch = workspaceRoot !== undefined ? readPolicyLayer("workspace", workspaceRoot, home) : {};
-  const effective = resolveRuntimePolicy({ workspaceRoot, home });
+  const effective = applyLayer(applyLayer({ ...RUNTIME_POLICY_DEFAULTS }, globalPatch), workspacePatch);
   const mergedModels: Record<string, RuntimePolicyPatch> = {};
   for (const [k, v] of Object.entries(globalPatch.modelPolicies ?? {})) {
     mergedModels[k] = { ...v };
@@ -340,8 +445,8 @@ export function loadRuntimePolicySettings(
     scope,
     defaults: { ...RUNTIME_POLICY_DEFAULTS },
     effective,
-    globalPatch,
-    workspacePatch,
+    globalPatch: structuredClone(globalPatch),
+    workspacePatch: structuredClone(workspacePatch),
     modelPolicies: mergedModels,
   };
 }

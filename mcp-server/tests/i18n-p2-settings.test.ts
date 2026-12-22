@@ -18,7 +18,7 @@ interface SettingsModules {
   };
   createModelSettingsPanel(container: TestElement, call: Call): ProbePanel;
   createWebSettingsPanel(container: TestElement, call: Call): ProbePanel;
-  createSettingsView(ctx: unknown, actions: unknown): { disposeSettings(): void; refreshLocale(): void };
+  createSettingsView(ctx: unknown, actions: unknown): { updateSettingsPanels(): void; disposeSettings(): void; refreshLocale(): void };
   onLocaleChange(listener: () => void): () => void;
   setLocale(locale: "en" | "zh-CN"): void;
   t(key: string, params?: Record<string, string | number>): string;
@@ -294,6 +294,34 @@ it("whitelists descriptor keys and re-translates a previously thrown ZIP error",
   expect(settings.settingsDescriptorText(descriptor("backend.doctor.summary.version", { version: "1.2.3" }), "fallback")).toBe("Running version v1.2.3");
 });
 
+it.each(["model", "web"] as const)("renders %s providers from a text-only settings response", async connectionTab => {
+  const { root, doc } = mount();
+  const controls = new Map<string, TestElement>();
+  const listNames = new Set(["tabs", "connectionTabs", "appearanceButtons", "themeModeButtons", "memberTabs"]);
+  const get = (name: string) => {
+    if (!controls.has(name)) { const el = doc.createElement("div"); controls.set(name, el); root.append(el); }
+    return controls.get(name)!;
+  };
+  const elements = new Proxy({}, { get: (_target, key) => listNames.has(String(key)) ? [] : get(String(key)) });
+  const provider = { id: "fixture", displayName: "Text-only fixture provider", credential: { configured: false } };
+  const tool = connectionTab === "model" ? "team_ui_models_list" : "team_ui_web_config_get";
+  const body = connectionTab === "model"
+    ? { legacyCount: 0, presets: [], providers: [{ ...provider, protocol: "openai-completions", baseUrl: "https://example.test/v1", models: [] }] }
+    : { search: [{ ...provider, kind: "search", endpoint: "https://example.test/search", method: "GET", authType: "none", enabled: true }], fetch: [], routes: { search: "auto", fetch: "http" } };
+  const callServerTool = vi.fn(async (name: string) => {
+    if (name !== tool) throw new Error(`Unexpected tool ${name}`);
+    return { content: [{ type: "text", text: JSON.stringify(body) }] };
+  });
+  const view = settings.createSettingsView({ elements, state: { token: "board", surface: "settings", settingsTab: "models",
+    connectionTab, connectionScope: "workspace", themeMode: "host", surfaceStyle: "liquid_glass", approval: { status: "unknown" } },
+    callServerTool, showToast: vi.fn() }, {});
+  disposers.push(view.disposeSettings);
+  view.updateSettingsPanels();
+  await setImmediate();
+  expect(callServerTool.mock.calls[0]?.slice(0, 2)).toEqual([tool, { view_token: "board", scope: "workspace" }]);
+  expect(get(connectionTab === "model" ? "modelSettings" : "webSettings").textContent).toContain(provider.displayName);
+});
+
 it("updates an open Doctor report and fix error without refetching or replacing controls", async () => {
   const { root, doc } = mount();
   const controls = new Map<string, TestElement>();
@@ -355,31 +383,56 @@ it("updates an open Doctor report and fix error without refetching or replacing 
 });
 
 describe("settings localization coverage", () => {
-  it("returns app-only Doctor descriptors in structured MCP output without changing compact text", async () => {
+  it("returns app-only Doctor diagnostics and fix reports in both result formats", async () => {
     const home = await mkdtemp(join(tmpdir(), "agy-doctor-i18n-"));
+    const configured = "known-workspace-credential-fixture";
+    const secrets = [configured, "sk-proxydiagnosticfixture", "ghp_" + "g".repeat(20), "AIza" + "a".repeat(20)];
+    const proxyHost = `${secrets.join(".")}.example.invalid`;
     vi.stubEnv("HOME", home);
     vi.stubEnv("USERPROFILE", home);
     try {
       const board = { workspaceRoot: home, stateDir: ".agent-team", boardId: "doctor-i18n", initializeForOpen: async () => {} };
       const { dispatchUiTool } = registerUiTools({
         server: { getClientCapabilities: () => ({ extensions: { "io.modelcontextprotocol/ui": {} } }) },
-        boardFor: async () => board, assertActive() {}, providerEnv: {},
+        boardFor: async () => board, assertActive() {},
+        // The URL parser folds case in HTTP hosts. Use an opaque SOCKS host for the case-sensitive AIza fixture.
+        providerEnv: { HTTPS_PROXY: `socks5://${proxyHost}:8080` },
+        verifyRedactorFor: vi.fn(async (workspaceRoot: string) => {
+          expect(workspaceRoot).toBe(home);
+          return (message: string) => message.replaceAll(configured, "[redacted]");
+        }),
       } as unknown as ToolContext);
       const signal = new AbortController().signal;
       const opened = await dispatchUiTool("team_ui_open", { board_id: board.boardId }, signal);
       const args = { view_token: opened._meta?.view_token };
       const result = await dispatchUiTool("team_ui_doctor", args, signal);
+      const expectSafeReport = (report: Record<string, unknown>) => {
+        expect(report).toMatchObject({ overall: expect.any(String), duration_ms: expect.any(Number), runtime_connected: true });
+        const checks = report.checks as Record<string, unknown>[];
+        expect(checks.find(check => check.id === "version_consistency")).toMatchObject({ title_i18n: { key: "backend.doctor.title.version" } });
+        expect(checks.find(check => check.id === "network_proxy")).toMatchObject({ status: "ok", summary: expect.stringContaining("[redacted]"),
+          summary_i18n: { key: "backend.doctor.summary.proxyEnabledWithUrl", params: { proxy: expect.stringContaining("[redacted]") } } });
+        for (const check of checks) expect(check).not.toHaveProperty("details");
+      };
+      const textOnly = (reply: typeof result) => {
+        const [text] = reply.content;
+        if (text?.type !== "text") throw new Error("Missing Doctor text fallback.");
+        for (const secret of secrets) expect(text.text).not.toContain(secret);
+        return JSON.parse(text.text) as Record<string, unknown>;
+      };
+      expect(JSON.stringify(result.structuredContent)).toContain(proxyHost);
       expect(result.structuredContent).toMatchObject({ checks: expect.arrayContaining([
-        expect.objectContaining({ title_i18n: { key: "backend.doctor.title.version" } }),
+        expect.objectContaining({ id: "network_proxy", details: expect.objectContaining({ https_proxy: expect.any(String) }) }),
       ]) });
-      const [text] = result.content;
-      expect(text?.type === "text" && JSON.parse(text.text)).toEqual({
-        overall: result.structuredContent?.overall, checks: expect.any(Number),
-      });
+      expectSafeReport(textOnly(result));
       const fixed = await dispatchUiTool("team_ui_doctor_fix", { ...args, action: "clean_stale_recent_boards" }, signal);
-      expect(fixed.structuredContent).toMatchObject({ fixed: true, message_i18n: { key: "backend.doctor.message.staleBoardsRemoved" } });
-      const [fixedText] = fixed.content;
-      expect(fixedText?.type === "text" && JSON.parse(fixedText.text)).toEqual({ fixed: true, action: "clean_stale_recent_boards" });
+      expect(fixed.structuredContent).toMatchObject({
+        fixed: true, message_i18n: { key: "backend.doctor.message.staleBoardsRemoved" }, report: { checks: expect.any(Array) },
+      });
+      const fallback = textOnly(fixed);
+      expect(fallback).toMatchObject({ fixed: true, action: "clean_stale_recent_boards", message: expect.any(String),
+        message_i18n: { key: "backend.doctor.message.staleBoardsRemoved" } });
+      expectSafeReport(fallback.report as Record<string, unknown>);
     } finally {
       vi.unstubAllEnvs();
       await rm(home, { recursive: true, force: true });

@@ -35,19 +35,51 @@ export function createSettingsView(ctx: ViewContext, actions: {
 
   let pendingConnectionNav: { navigate: () => void; returnFocus: HTMLElement | null } | undefined;
   const connectionStateChanged = () => queueMicrotask(updateConnectionLocks);
-  const modelSettings: ConnectionPanel = createModelSettingsPanel(elements.modelSettings, callConnectionSetting, connectionStateChanged);
-  const webSettings: ConnectionPanel = createWebSettingsPanel(elements.webSettings, callConnectionSetting, connectionStateChanged);
-  const avatarSettings = createAvatarSettingsPanel({
-    container: elements.avatarSettings,
-    call: callConnectionSetting,
-    callPack: callAvatarPackAction,
-    onChanged: restartAvatarRequest,
-  });
+  let disposed = false;
+  let modelSettings: ConnectionPanel | undefined;
+  let webSettings: ConnectionPanel | undefined;
+  let avatarSettings: ReturnType<typeof createAvatarSettingsPanel> | undefined;
+  let runtimePolicy: ReturnType<typeof createRuntimePolicyView> | undefined;
 
   const { refreshAppearanceLocale, setHostContext, onThemeChange, applySurfaceStyle, syncThemeSettingsUi, calibrateSurfaceStyle, disposeAppearance } = createAppearanceView(ctx);
-  const {
-    hasPolicyDraft, loadRuntimePolicy, invalidateRuntimePolicy, refreshRuntimePolicyPreview, refreshRuntimePolicyLocale, promoteConfirmedWorkspaceDraft,
-  } = createRuntimePolicyView(ctx, { applySurfaceStyle, runPoll });
+
+  function mountAvatarSettings() {
+    if (avatarSettings) return avatarSettings;
+    avatarSettings = createAvatarSettingsPanel({
+      container: elements.avatarSettings,
+      call: callConnectionSetting,
+      callPack: callAvatarPackAction,
+      onChanged: restartAvatarRequest,
+    });
+    // The first-frame appearance scan predates this dialog's lazy mount.
+    const dialog = elements.avatarSettings.querySelector<HTMLDialogElement>("#avatar-pack-delete-confirm");
+    if (dialog) {
+      dialog.classList.add("lg-glass", "lg-glass-regular", "lg-refract");
+      state.liquidGlass?.attachRefraction(dialog);
+    }
+    return avatarSettings;
+  }
+
+  function mountRuntimePolicy() {
+    // Initialization only resets the hidden form. Surface calibration is owned
+    // by appearanceView and remains available before settings are opened.
+    return runtimePolicy ??= createRuntimePolicyView(ctx, { applySurfaceStyle, runPoll });
+  }
+
+  function mountSettingsPanels(): void {
+    if (disposed || state.destroyed) return;
+    modelSettings ??= createModelSettingsPanel(elements.modelSettings, callConnectionSetting, connectionStateChanged);
+    webSettings ??= createWebSettingsPanel(elements.webSettings, callConnectionSetting, connectionStateChanged);
+    mountAvatarSettings();
+    mountRuntimePolicy();
+  }
+
+  async function loadRuntimePolicy(): Promise<void> {
+    if (!disposed && !state.destroyed) await mountRuntimePolicy().loadRuntimePolicy();
+  }
+  function invalidateRuntimePolicy(): void { runtimePolicy?.invalidateRuntimePolicy(); }
+  function promoteConfirmedWorkspaceDraft(root?: string): void { runtimePolicy?.promoteConfirmedWorkspaceDraft(root); }
+  function refreshRuntimePolicyPreview(): void { runtimePolicy?.refreshRuntimePolicyPreview(); }
   // One shared lens per tab track; attach only measures geometry, so hidden panels stay cheap.
   const settingsTabsTrack = elements.tabs[0]?.parentElement ?? null;
   const connectionTabsTrack = elements.connectionTabs[0]?.parentElement ?? null;
@@ -63,7 +95,7 @@ export function createSettingsView(ctx: ViewContext, actions: {
       const diagnostic = readConnectionDiagnosticError(payloadOf(result));
       if (diagnostic) throw diagnostic;
     }
-    const payload = readRecord(result.structuredContent);
+    const payload = payloadOf(result);
     if (result.isError === true || !payload) throw new Error(t("settings.error.operationIncomplete"));
     return payload;
   }
@@ -85,10 +117,10 @@ export function createSettingsView(ctx: ViewContext, actions: {
   }
 
   function connectionShown(): boolean {
-    return !state.destroyed && state.surface === "settings" && state.settingsTab === "models";
+    return !disposed && !state.destroyed && state.surface === "settings" && state.settingsTab === "models";
   }
 
-  function currentConnectionPanel(): ConnectionPanel {
+  function currentConnectionPanel(): ConnectionPanel | undefined {
     return state.connectionTab === "model" ? modelSettings : webSettings;
   }
 
@@ -97,10 +129,11 @@ export function createSettingsView(ctx: ViewContext, actions: {
   }
 
   function connectionLocked(): boolean {
-    return connectionShown() && (state.selectingBoardVersion !== undefined || currentConnectionPanel().isBusy());
+    return connectionShown() && (state.selectingBoardVersion !== undefined || currentConnectionPanel()?.isBusy() === true);
   }
 
   function updateConnectionLocks(): void {
+    if (disposed) return;
     const locked = connectionLocked();
     elements.connectionScope.disabled = !connectionShown() || !state.token || locked;
     for (const button of elements.connectionTabs) button.disabled = locked;
@@ -121,6 +154,8 @@ export function createSettingsView(ctx: ViewContext, actions: {
   }
 
   function updateSettingsPanels(): void {
+    if (disposed) return;
+    if (state.surface === "settings") mountSettingsPanels();
     // Installing a board confirms its identity even while orchestration is hidden.
     promoteConfirmedWorkspaceDraft();
     if (!state.token && !state.destroyed) {
@@ -151,8 +186,8 @@ export function createSettingsView(ctx: ViewContext, actions: {
       button.tabIndex = selected ? 0 : -1;
     }
     const contextKey = state.token ?? "";
-    modelSettings.update(state.connectionScope, modelActive, contextKey);
-    webSettings.update(state.connectionScope, webActive, contextKey);
+    modelSettings?.update(state.connectionScope, modelActive, contextKey);
+    webSettings?.update(state.connectionScope, webActive, contextKey);
     updateConnectionLocks();
     if (shown && hadPanelFocus && (focused !== document.activeElement || (focused instanceof HTMLElement && focused.closest("[hidden]")))) {
       const tab = currentConnectionTab();
@@ -163,7 +198,7 @@ export function createSettingsView(ctx: ViewContext, actions: {
 
   function acceptConnectionNavigation(navigate: () => void, returnFocus = document.activeElement as HTMLElement | null): void {
     if (connectionLocked() || pendingConnectionNav) return;
-    if (!connectionShown() || !currentConnectionPanel().isDirty()) { navigate(); return; }
+    if (!connectionShown() || !currentConnectionPanel()?.isDirty()) { navigate(); return; }
     pendingConnectionNav = { navigate, returnFocus };
     elements.connectionDiscard.showModal();
     elements.connectionStay.focus();
@@ -194,8 +229,12 @@ export function createSettingsView(ctx: ViewContext, actions: {
   }
 
   function updateAvatarSettings(): void {
-    avatarSettings.setContext({
-      active: !state.destroyed && state.surface === "settings" && state.settingsTab === "appearance",
+    if (disposed) return;
+    const active = !state.destroyed && state.surface === "settings" && state.settingsTab === "appearance";
+    // Snapshot callbacks also run on the main surface; they should not mount a panel.
+    const panel = active ? mountAvatarSettings() : avatarSettings;
+    panel?.setContext({
+      active,
       switching: state.selectingBoardVersion !== undefined,
       token: state.token,
       members: state.snapshot?.nodes,
@@ -502,6 +541,8 @@ export function createSettingsView(ctx: ViewContext, actions: {
   }
 
   function showSettings(tab: SettingsTab): void {
+    if (disposed || state.destroyed) return;
+    mountSettingsPanels();
     pendingAutoApproval = null;
     elements.stage.scrollTop = 0;
     state.settingsTab = tab;
@@ -518,16 +559,15 @@ export function createSettingsView(ctx: ViewContext, actions: {
     } else if (tab === "orchestration") {
       renderApproval();
       void loadApproval();
-      if (!hasPolicyDraft()) void loadRuntimePolicy();
+      if (!runtimePolicy?.hasPolicyDraft()) void loadRuntimePolicy();
     }
     window.requestAnimationFrame(() => state.liquidGlass?.syncAllPills());
   }
 
   function hasUnsavedSettingsDraft(): boolean {
-    if (state.surface !== "settings") return false;
-    if (hasPolicyDraft() || state.approval.saving || pendingConnectionNav) return true;
-    if (modelSettings.isDirty() || webSettings.isDirty() || avatarSettings.isDirty()) return true;
-    if (modelSettings.isBusy() || webSettings.isBusy() || avatarSettings.isBusy()) return true;
+    if (disposed || state.surface !== "settings") return false;
+    if (runtimePolicy?.hasPolicyDraft() || state.approval.saving || pendingConnectionNav) return true;
+    if ([modelSettings, webSettings, avatarSettings].some(panel => panel && (panel.isDirty() || panel.isBusy()))) return true;
     const active = document.activeElement;
     if (active instanceof HTMLElement && elements.viewSettings.contains(active)) {
       const tag = active.tagName;
@@ -839,18 +879,21 @@ export function createSettingsView(ctx: ViewContext, actions: {
   });
 
   function disposeSettings(): void {
+    if (disposed) return;
+    disposed = true;
     pendingAutoApproval = null;
     invalidateRuntimePolicy();
     disposeAppearance();
     finishConnectionNavigation(false);
-    modelSettings.dispose();
-    webSettings.dispose();
-    avatarSettings.dispose();
+    modelSettings?.dispose();
+    webSettings?.dispose();
+    avatarSettings?.dispose();
   }
 
   function refreshLocale(): void {
+    if (disposed) return;
     refreshAppearanceLocale();
-    refreshRuntimePolicyLocale();
+    runtimePolicy?.refreshRuntimePolicyLocale();
     renderApproval();
     refreshSettingsCopy(elements.doctorSummary);
     refreshSettingsCopy(elements.doctorList);

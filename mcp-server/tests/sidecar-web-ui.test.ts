@@ -18,6 +18,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  promises as fsPromises,
   readFileSync,
   readdirSync,
   realpathSync,
@@ -25,12 +26,13 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { request } from 'node:http';
+import { request, ServerResponse } from 'node:http';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { build, transform } from 'esbuild';
 
 import { updateBoardActivity } from '../src/activity.js';
@@ -926,6 +928,126 @@ describe('POST /api/tool', () => {
 /* -------------------------------------------------------------------------- */
 
 describe('SSE event stream', () => {
+  const idlePollMs = 600_000;
+
+  function gate() {
+    let release!: () => void;
+    const wait = new Promise<void>(resolve => { release = resolve; });
+    return { wait, release };
+  }
+
+  async function baselineFixture() {
+    const privateHome = makeTemp('sse-baseline-home-');
+    const directory = join(privateHome, '.gemini', 'config', 'agent-team', 'runtime-control');
+    const descriptor = join(directory, 'descriptor.json');
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(descriptor, JSON.stringify({ instance: 'initial' }));
+    const authorize = vi.fn(() => true);
+    const dedicated = webUi.createSidecarWebServer({ htmlPath, home: privateHome, pollMs: idlePollMs,
+      bridge: { isWorkspaceAuthorized: authorize } });
+    const { url } = await dedicated.start();
+    const endpoint = url + '/api/events?workspace=' + encodeURIComponent(workspaceSse) + '&board_id=ready-baseline';
+    return { dedicated, endpoint, descriptor, authorize };
+  }
+
+  function observeBaseline(descriptor: string, ...holds: ReturnType<typeof gate>[]) {
+    const originalStat = fsPromises.stat;
+    let samples = 0;
+    const stat = vi.spyOn(fsPromises, 'stat').mockImplementation(async (path, options) => {
+      if (path === descriptor) await holds[samples++]?.wait;
+      return originalStat(path, options);
+    });
+    syncBuiltinESMExports();
+    return { samples: () => samples, restore: () => {
+      for (const hold of holds) hold.release();
+      stat.mockRestore();
+      syncBuiltinESMExports();
+    } };
+  }
+
+  it('waits for each stream’s baseline even when a new client joins an in-flight sample', async () => {
+    const { dedicated, endpoint, descriptor, authorize } = await baselineFixture();
+    const initial = gate(), joined = gate();
+    const baseline = observeBaseline(descriptor, initial, joined);
+    const writes = vi.spyOn(ServerResponse.prototype, 'write');
+    const intervals = vi.spyOn(globalThis, 'setInterval');
+    const readyWrites = () => writes.mock.calls.filter(([chunk], index) => {
+      const response = writes.mock.contexts[index] as ServerResponse;
+      return response.req.url?.includes('board_id=ready-baseline') && typeof chunk === 'string' && chunk.startsWith('event: ready\n');
+    }).length;
+    const first = openSse(endpoint);
+    let second: SseStream | undefined;
+    try {
+      await waitFor(() => first.status() === 200 && baseline.samples() === 1, 'initial asynchronous baseline stat');
+      expect(readyWrites()).toBe(0);
+
+      const beforeJoin = authorize.mock.calls.length;
+      second = openSse(endpoint);
+      // The joiner’s debounce runs (reauthorizing both streams) while the first stat is held.
+      await waitFor(() => second?.status() === 200 && authorize.mock.calls.length >= beforeJoin + 3, 'joiner debounce during initial sample');
+      expect(baseline.samples()).toBe(1);
+      expect(readyWrites()).toBe(0);
+
+      initial.release();
+      await first.waitFor('ready');
+      await waitFor(() => baseline.samples() === 2, 'a new baseline round for the joiner');
+      expect(readyWrites()).toBe(1);
+      joined.release();
+      await second.waitFor('ready');
+      expect(readyWrites()).toBe(2);
+
+      writeFileSync(descriptor, JSON.stringify({ instance: 'replacement' }));
+      // Drive the existing poll callback so notification does not depend on fs.watch support.
+      const poll = intervals.mock.calls.find(([, delay]) => delay === idlePollMs)?.[0];
+      expect(poll).toBeDefined();
+      poll?.();
+      await Promise.all([first, second].map(async stream => {
+        const changed = await stream.waitFor('boards_changed', data => (data as { global?: boolean })?.global === true);
+        expect(JSON.parse(changed.data)).toMatchObject({ global: true, workspace_root: realpathSync(workspaceSse) });
+      }));
+      expect(readyWrites()).toBe(2);
+    } finally {
+      first.abort();
+      second?.abort();
+      baseline.restore();
+      writes.mockRestore();
+      intervals.mockRestore();
+      await dedicated.close();
+    }
+  });
+
+  it('releases an unseeded group when the last client disconnects', async () => {
+    const { dedicated, endpoint, descriptor } = await baselineFixture();
+    const baseline = observeBaseline(descriptor, gate());
+    const intervals = vi.spyOn(globalThis, 'setInterval');
+    const clear = vi.spyOn(globalThis, 'clearInterval');
+    const stream = openSse(endpoint);
+    let replacement: SseStream | undefined;
+    try {
+      await waitFor(() => stream.status() === 200 && baseline.samples() === 1, 'a held baseline for the disconnecting client');
+      const index = intervals.mock.calls.findIndex(([, delay]) => delay === idlePollMs);
+      expect(index).toBeGreaterThanOrEqual(0);
+      const poll = intervals.mock.results[index]?.value;
+      expect(poll).toBeDefined();
+      stream.abort();
+      await waitFor(() => clear.mock.calls.some(([timer]) => timer === poll), 'the disconnected group’s poll timer to clear');
+      await waitFor(() => stream.ended(), 'the unready stream to end');
+      expect(stream.events).toEqual([]);
+
+      // A reconnect on the same key must not be chained to the discarded, held scan.
+      replacement = openSse(endpoint);
+      await replacement.waitFor('ready');
+      expect(baseline.samples()).toBe(2);
+    } finally {
+      stream.abort();
+      replacement?.abort();
+      baseline.restore();
+      intervals.mockRestore();
+      clear.mockRestore();
+      await dedicated.close();
+    }
+  });
+
   it('announces readiness, board changes, snapshot changes and native growth', async () => {
     const eventsUrl = baseUrl + '/api/events?workspace=' + encodeURIComponent(workspaceSse)
       + '&board_id=default&conversation_id=' + CONVERSATION_ID;

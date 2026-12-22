@@ -22,14 +22,12 @@
  *   events also work on Windows where directory watching can be delayed.
  */
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import {
-  readFileSync, readdirSync, statSync, watch,
-} from "node:fs";
+import { readFileSync, statSync, watch } from "node:fs";
+import { readFile, readdir, stat } from "node:fs/promises";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve as resolvePath } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 /** Default board state directory, relative to a workspace root. */
@@ -48,6 +46,7 @@ const MAX_HTML_BYTES = 32 * 1024 * 1024;
 const MAX_TARGET_CHARS = 8192;
 /** Upper bound of directory entries fingerprinted per poll. */
 const MAX_DIRECTORY_ENTRIES = 512;
+const DIRECTORY_STAT_CONCURRENCY = 64;
 /** Upper bound of concurrent live event streams. */
 const MAX_SSE_CLIENTS = 64;
 /** Upper bound of workspace roots forwarded from one request. */
@@ -200,37 +199,41 @@ function parseMemberPath(rawPath) {
 }
 
 /** Names inside a directory, used to detect that the board list changed. */
-function directoryNames(directory) {
+async function directoryNames(directory) {
   if (directory === undefined) return "";
   try {
-    const names = readdirSync(directory).sort();
+    const names = (await readdir(directory)).sort();
     if (names.length > MAX_DIRECTORY_ENTRIES) return `${names.slice(0, MAX_DIRECTORY_ENTRIES).join("|")}|+more`;
     return names.join("|");
   } catch { return ""; }
 }
 
 /** `size:mtime` fingerprint of a single file (e.g. global recent-boards.json). */
-function fileSignature(filePath) {
+async function fileSignature(filePath) {
   if (filePath === undefined) return "missing";
   try {
-    const info = statSync(filePath);
+    const info = await stat(filePath);
     if (!info.isFile()) return "missing";
     return `${info.size}:${Math.trunc(info.mtimeMs)}`;
   } catch { return "missing"; }
 }
 
 /** `name:size:mtime` fingerprint of a directory, used to detect board writes. */
-function directorySignature(directory) {
+async function directorySignature(directory) {
   if (directory === undefined) return "missing";
   let names;
-  try { names = readdirSync(directory).sort(); }
+  try { names = (await readdir(directory)).sort(); }
   catch { return "missing"; }
   const parts = [];
-  for (const name of names.slice(0, MAX_DIRECTORY_ENTRIES)) {
-    try {
-      const info = statSync(join(directory, name));
-      parts.push(`${name}:${info.size}:${Math.trunc(info.mtimeMs)}`);
-    } catch { parts.push(`${name}:?`); }
+  const count = Math.min(names.length, MAX_DIRECTORY_ENTRIES);
+  for (let start = 0; start < count; start += DIRECTORY_STAT_CONCURRENCY) {
+    const batch = names.slice(start, Math.min(start + DIRECTORY_STAT_CONCURRENCY, count));
+    parts.push(...await Promise.all(batch.map(async (name) => {
+      try {
+        const info = await stat(join(directory, name));
+        return `${name}:${info.size}:${Math.trunc(info.mtimeMs)}`;
+      } catch { return `${name}:?`; }
+    })));
   }
   if (names.length > MAX_DIRECTORY_ENTRIES) parts.push("+more");
   return parts.join("|");
@@ -289,7 +292,12 @@ function readJsonBody(req, limit) {
  * @param {number} [options.heartbeatMs] SSE comment heartbeat interval.
  */
 
-const MAX_HOST_THEME_BYTES = 256 * 1024;
+const MAX_HOST_THEME_BYTES = 256n * 1024n;
+const MAX_HOST_THEME_CACHE_ENTRIES = 64;
+// NTFS can coalesce rapid writes even though stat exposes nanosecond fields.
+// Don't keep a reusable entry for a file read within this short write window.
+const WINDOWS_FILE_SETTLE_MS = process.platform === "win32" ? 32 : 0;
+const hostThemeFileCache = new Map();
 const HEX_COLOR = /^#(?:[0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/iu;
 const LIGHT_THEME_NAME = /\b(?:light|day|latte|dawn|snow|paper|porcelain|ivory|alabaster|solarized\s*light|quiet\s*light|github\s*light|hc[-_\s]*light)\b/iu;
 const DARK_THEME_NAME = /\b(?:dark|night|mocha|dracula|monokai|obsidian|midnight|abyss|nord|tokyo\s*night|one\s*dark|hc[-_\s]*black)\b/iu;
@@ -360,14 +368,88 @@ function stripJsonc(text) {
   return out.replace(/,\s*([}\]])/gu, "$1");
 }
 
-function readBoundedText(filePath) {
+function parseHostThemeFile(text, source, mtimeNs) {
   try {
-    const info = statSync(filePath);
-    if (!info.isFile() || info.size <= 0 || info.size > MAX_HOST_THEME_BYTES) return null;
-    return { text: readFileSync(filePath, "utf8"), mtimeMs: info.mtimeMs };
-  } catch {
-    return null;
+    const parsed = JSON.parse(source === "settings.json" ? stripJsonc(text) : text);
+    if (parsed === null || typeof parsed !== "object") return null;
+    let theme;
+    let background;
+    if (source === "storage.json") {
+      background = normalizeHexColor(
+        parsed.themeBackground ?? parsed.windowsState?.lastActiveWindow?.uiState?.themeBackground,
+      );
+      theme = themeFromName(parsed.theme) ?? themeFromHex(background);
+    } else if (source === "settings.json") {
+      if (parsed["window.autoDetectColorScheme"] === true) return null;
+      theme = themeFromName(parsed["workbench.colorTheme"]);
+    } else {
+      background = normalizeHexColor(parsed.hubSurfaceBackgroundColor);
+      theme = themeFromName(
+        parsed.theme ?? parsed.colorTheme ?? parsed.colorScheme ?? parsed.activeTheme ?? parsed.themeMode,
+      ) ?? themeFromHex(background);
+    }
+    return theme === undefined ? null : { theme, background, source, mtimeNs };
+  } catch { return null; /* ignore malformed JSON or JSONC */ }
+}
+
+function sameFileInfo(a, b) {
+  return a.dev === b.dev && a.ino === b.ino && a.size === b.size
+    && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+}
+
+function recentlyWritten(info) {
+  return WINDOWS_FILE_SETTLE_MS > 0 && Date.now() - WINDOWS_FILE_SETTLE_MS
+    <= Number((info.mtimeNs > info.ctimeNs ? info.mtimeNs : info.ctimeNs) / 1_000_000n);
+}
+
+function themeFileCacheHit(filePath, info) {
+  const cached = hostThemeFileCache.get(filePath);
+  hostThemeFileCache.delete(filePath);
+  if (cached === undefined || !sameFileInfo(cached.info, info)) return undefined;
+  hostThemeFileCache.set(filePath, cached);
+  return cached;
+}
+
+function cacheThemeSummary(filePath, source, info, bytes, recentWrite) {
+  const summary = parseHostThemeFile(bytes.toString("utf8"), source, info.mtimeNs);
+  if (!recentWrite) {
+    hostThemeFileCache.set(filePath, { info, summary });
+    if (hostThemeFileCache.size > MAX_HOST_THEME_CACHE_ENTRIES) {
+      hostThemeFileCache.delete(hostThemeFileCache.keys().next().value);
+    }
   }
+  return summary;
+}
+
+function readHostThemeFile(filePath, source) {
+  try {
+    const info = statSync(filePath, { bigint: true });
+    if (!info.isFile() || info.size <= 0n || info.size > MAX_HOST_THEME_BYTES) return null;
+    const recentWrite = recentlyWritten(info);
+    const cached = themeFileCacheHit(filePath, info);
+    if (cached !== undefined) return cached.summary;
+    const bytes = readFileSync(filePath);
+    if (BigInt(bytes.length) !== info.size) return null;
+    // Don't cache a read racing an in-place write or atomic replacement.
+    const current = statSync(filePath, { bigint: true });
+    if (!current.isFile() || !sameFileInfo(info, current)) return null;
+    return cacheThemeSummary(filePath, source, info, bytes, recentWrite);
+  } catch { return null; }
+}
+
+async function readHostThemeFileAsync(filePath, source) {
+  try {
+    const info = await stat(filePath, { bigint: true });
+    if (!info.isFile() || info.size <= 0n || info.size > MAX_HOST_THEME_BYTES) return null;
+    const recentWrite = recentlyWritten(info);
+    const cached = themeFileCacheHit(filePath, info);
+    if (cached !== undefined) return cached.summary;
+    const bytes = await readFile(filePath);
+    if (BigInt(bytes.length) !== info.size) return null;
+    const current = await stat(filePath, { bigint: true });
+    if (!current.isFile() || !sameFileInfo(info, current)) return null;
+    return cacheThemeSummary(filePath, source, info, bytes, recentWrite);
+  } catch { return null; }
 }
 
 function defaultAntigravityDataDirs() {
@@ -391,67 +473,24 @@ function defaultAntigravityDataDirs() {
   return dirs;
 }
 
-/**
- * Detect Antigravity's live light/dark theme (and optional surface hex) from its
- * local user-data config files. Prefers VS Code / Antigravity editor state
- * (`User/globalStorage/storage.json` and `User/settings.json`, choosing the most
- * recently written one), falling back to `app_storage.json` only when needed.
- */
-export function readHostTheme(customDirs) {
+function hostThemeFiles(customDirs) {
   const dirs = Array.isArray(customDirs) ? customDirs : defaultAntigravityDataDirs();
+  return dirs.flatMap((dir) => [
+    [resolvePath(dir, "User", "globalStorage", "storage.json"), "storage.json"],
+    [resolvePath(dir, "User", "settings.json"), "settings.json"],
+    [resolvePath(dir, "app_storage.json"), "app_storage.json"],
+  ]);
+}
+
+function selectHostTheme(summaries) {
   const primary = [];
   const fallback = [];
-
-  for (const dir of dirs) {
-    const storageFile = readBoundedText(join(dir, "User", "globalStorage", "storage.json"));
-    if (storageFile !== null) {
-      try {
-        const parsed = JSON.parse(storageFile.text);
-        if (parsed && typeof parsed === "object") {
-          const background = normalizeHexColor(
-            parsed.themeBackground ?? parsed.windowsState?.lastActiveWindow?.uiState?.themeBackground,
-          );
-          const theme = themeFromName(parsed.theme) ?? themeFromHex(background);
-          if (theme !== undefined) {
-            primary.push({ theme, background, source: "storage.json", mtimeMs: storageFile.mtimeMs });
-          }
-        }
-      } catch { /* ignore malformed JSON */ }
-    }
-
-    const settingsFile = readBoundedText(join(dir, "User", "settings.json"));
-    if (settingsFile !== null) {
-      try {
-        const parsed = JSON.parse(stripJsonc(settingsFile.text));
-        if (parsed && typeof parsed === "object" && parsed["window.autoDetectColorScheme"] !== true) {
-          const theme = themeFromName(parsed["workbench.colorTheme"]);
-          if (theme !== undefined) {
-            primary.push({ theme, background: undefined, source: "settings.json", mtimeMs: settingsFile.mtimeMs });
-          }
-        }
-      } catch { /* ignore malformed JSONC */ }
-    }
-
-    const appStorageFile = readBoundedText(join(dir, "app_storage.json"));
-    if (appStorageFile !== null) {
-      try {
-        const parsed = JSON.parse(appStorageFile.text);
-        if (parsed && typeof parsed === "object") {
-          const background = normalizeHexColor(parsed.hubSurfaceBackgroundColor);
-          const theme = themeFromName(
-            parsed.theme ?? parsed.colorTheme ?? parsed.colorScheme ?? parsed.activeTheme ?? parsed.themeMode,
-          ) ?? themeFromHex(background);
-          if (theme !== undefined) {
-            fallback.push({ theme, background, source: "app_storage.json", mtimeMs: appStorageFile.mtimeMs });
-          }
-        }
-      } catch { /* ignore malformed JSON */ }
-    }
+  for (const summary of summaries) {
+    if (summary !== null) (summary.source === "app_storage.json" ? fallback : primary).push(summary);
   }
-
   const pool = primary.length > 0 ? primary : fallback;
   if (pool.length === 0) return null;
-  pool.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  pool.sort((a, b) => a.mtimeNs === b.mtimeNs ? 0 : a.mtimeNs > b.mtimeNs ? -1 : 1);
   const winner = pool[0];
   let background = winner.background;
   if (background === undefined) {
@@ -463,6 +502,18 @@ export function readHostTheme(customDirs) {
     ...(background === undefined ? {} : { background }),
     source: winner.source,
   };
+}
+
+/**
+ * Detect Antigravity's live light/dark theme. Prefer the most recent editor
+ * state (`storage.json` or `settings.json`) to the fallback `app_storage.json`.
+ */
+export function readHostTheme(customDirs) {
+  return selectHostTheme(hostThemeFiles(customDirs).map(([path, source]) => readHostThemeFile(path, source)));
+}
+
+async function readStreamHostTheme(customDirs) {
+  return selectHostTheme(await Promise.all(hostThemeFiles(customDirs).map(([path, source]) => readHostThemeFileAsync(path, source))));
 }
 
 export function createSidecarWebServer(options = {}) {
@@ -491,6 +542,7 @@ export function createSidecarWebServer(options = {}) {
   const runtimeControlDir = join(globalConfigDir, "runtime-control");
 
   const clients = new Set();
+  const streamGroups = new Map();
   let server;
   let bridge;
   let ownsBridge = false;
@@ -536,17 +588,25 @@ export function createSidecarWebServer(options = {}) {
 
   /** Cached UI bundle; a rebuilt HTML file is picked up on its next request. */
   function taskBoardHtml() {
+    const cached = htmlCache;
+    htmlCache = undefined;
     try {
-      const info = statSync(htmlPath);
-      if (!info.isFile() || info.size <= 0 || info.size > MAX_HTML_BYTES) return null;
-      if (htmlCache !== undefined && htmlCache.mtimeMs === info.mtimeMs && htmlCache.size === info.size) {
-        return htmlCache.body;
+      const info = statSync(htmlPath, { bigint: true });
+      if (!info.isFile() || info.size <= 0n || info.size > MAX_HTML_BYTES) return null;
+      const recentWrite = recentlyWritten(info);
+      if (!recentWrite && cached !== undefined && sameFileInfo(cached.info, info)) {
+        htmlCache = cached;
+        return cached.body;
       }
       // Cache the per-instance page, not a script. The static build remains untouched.
-      const html = readFileSync(htmlPath, "utf8");
+      const bytes = readFileSync(htmlPath);
+      if (BigInt(bytes.length) !== info.size) return null;
+      const current = statSync(htmlPath, { bigint: true });
+      if (!current.isFile() || !sameFileInfo(info, current)) return null;
+      const html = bytes.toString("utf8");
       if (!/<head>/iu.test(html)) return null;
       const body = Buffer.from(html.replace(/<head>/iu, `<head><meta name="agent-team-token" content="${sessionToken}">`));
-      htmlCache = { mtimeMs: info.mtimeMs, size: info.size, body };
+      if (!recentWrite) htmlCache = { info, body };
       return body;
     } catch { return null; }
   }
@@ -681,22 +741,174 @@ export function createSidecarWebServer(options = {}) {
   function stopClient(client) {
     if (client.closed) return;
     client.closed = true;
-    if (client.pending !== undefined) {
-      clearTimeout(client.pending);
-      client.pending = undefined;
-    }
-    for (const timer of client.timers) clearInterval(timer);
-    client.timers.length = 0;
-    for (const watcher of client.watchers) {
-      try { watcher.close(); } catch { /* the directory may already be gone */ }
-    }
-    client.watchers.length = 0;
     clients.delete(client);
+    const group = client.group;
+    group.clients.delete(client);
+    if (group.clients.size === 0) {
+      streamGroups.delete(group.key);
+      clearTimeout(group.pending);
+      clearInterval(group.pollTimer);
+      clearInterval(group.heartbeatTimer);
+      group.pending = group.pollTimer = group.heartbeatTimer = undefined;
+      for (const watcher of group.watchers) {
+        try { watcher.close(); } catch { /* the directory may already be gone */ }
+      }
+      group.watchers.length = 0;
+    }
     try { client.res.end(); } catch { /* the socket is already gone */ }
   }
 
+  function writeEventChunk(client, chunk) {
+    const { res } = client;
+    if (client.closed || res.writableEnded || res.destroyed) return;
+    try { res.write(chunk); }
+    catch { stopClient(client); }
+  }
+
+  function sendEvent(client, event, data) {
+    writeEventChunk(client, `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  }
+
+  function keepAuthorized(client) {
+    if (client.closed) return false;
+    if (client.authorized()) return true;
+    // Refresh the selector without revealing anything about the revoked workspace.
+    sendEvent(client, "boards_changed", { boards: [], global: true, at: new Date().toISOString() });
+    stopClient(client);
+    return false;
+  }
+
+  function createStreamGroup(key, workspaceRoot, boardId) {
+    const group = {
+      key, clients: new Set(), watchers: [], running: false, round: 0,
+      pending: undefined, pollTimer: undefined, heartbeatTimer: undefined, check, schedule,
+    };
+    const state = stateDirectory(workspaceRoot);
+    const boardDirectory = state === undefined || boardId === undefined ? undefined : join(state, boardId);
+
+    async function check() {
+      // Even when a native read is pending, a watcher or poll can revoke access.
+      for (const client of group.clients) keepAuthorized(client);
+      if (group.clients.size === 0 || group.running) return;
+      clearTimeout(group.pending);
+      group.pending = undefined;
+      group.running = true;
+      const round = ++group.round;
+      try {
+        const [snapshot, boards, activeWorkspaceSig, recentBoardsSig, runtimeControlSig] = await Promise.all([
+          directorySignature(boardDirectory ?? state), directoryNames(state),
+          fileSignature(activeWorkspacePath), fileSignature(recentBoardsPath), directorySignature(runtimeControlDir),
+        ]);
+        if (group.clients.size === 0) return;
+        const globalBoards = `${activeWorkspaceSig}|${recentBoardsSig}|${runtimeControlSig}`;
+        let at;
+        let boardList;
+        for (const client of group.clients) {
+          if (!keepAuthorized(client) || client.joinedRound === round) continue;
+          client.round = round;
+          const firstObservation = client.snapshot === undefined;
+          if (!firstObservation && snapshot !== client.snapshot && keepAuthorized(client)) {
+            at ??= new Date().toISOString();
+            sendEvent(client, "snapshot_changed", {
+              workspace_root: workspaceRoot ?? null, board_id: boardId ?? null, at,
+            });
+          }
+          const localChanged = client.boards !== undefined && boards !== client.boards;
+          const globalChanged = client.globalBoards !== undefined && globalBoards !== client.globalBoards;
+          if ((localChanged || globalChanged) && keepAuthorized(client)) {
+            boardList ??= boards.split("|").filter((name) => BOARD_ID.test(name)).slice(0, MAX_DIRECTORY_ENTRIES);
+            at ??= new Date().toISOString();
+            sendEvent(client, "boards_changed", {
+              workspace_root: workspaceRoot ?? null,
+              boards: boardList,
+              ...(globalChanged ? { global: true } : {}),
+              at,
+            });
+          }
+          client.snapshot = snapshot;
+          client.boards = boards;
+          client.globalBoards = globalBoards;
+          // Once ready is observable, writes must be compared to this baseline, not absorbed by it.
+          if (firstObservation) sendEvent(client, "ready", { ok: true });
+        }
+
+        let nativeJson;
+        let nativeSignature;
+        const readNative = workspaceRoot !== undefined && boardId !== undefined
+          && typeof bridge?.readNativeSubagentActivity === "function";
+        if (group.clients.size > 0 && readNative) {
+          try {
+            const activity = await bridge.readNativeSubagentActivity(workspaceRoot, boardId);
+            if (group.clients.size === 0) return;
+            try { nativeJson = JSON.stringify(Array.isArray(activity) ? activity : []); }
+            catch { /* skip non-serializable activity */ }
+            nativeSignature = nativeJson ?? "[]";
+          } catch { /* keep the last good native snapshot */ }
+        }
+        if (group.clients.size === 0) return;
+        const detectedTheme = await readStreamHostTheme(hostThemeDirs);
+        if (group.clients.size === 0) return;
+        const themeSignature = detectedTheme === null ? "" : `${detectedTheme.theme}|${detectedTheme.background ?? ""}`;
+        let nativeAt;
+        for (const client of group.clients) {
+          // Reauthorize after the native/theme reads; joiners seed from their
+          // next full round, never from an in-flight read.
+          if (!keepAuthorized(client) || client.round !== round) continue;
+          if (nativeSignature !== undefined) {
+            if (client.native !== undefined && client.native !== nativeSignature && nativeJson !== undefined) {
+              // Reuse the serialized activity; the conversation field is per client.
+              nativeAt ??= JSON.stringify(new Date().toISOString());
+              writeEventChunk(client, `event: native_activity\ndata: ${client.nativeScope},"activity":${nativeJson},"at":${nativeAt}}\n\n`);
+            }
+            client.native = nativeSignature;
+          }
+          if (detectedTheme !== null && themeSignature !== client.hostTheme && keepAuthorized(client)) {
+            sendEvent(client, "host_theme", detectedTheme);
+          }
+          client.hostTheme = themeSignature;
+        }
+      } catch { /* a transient read failure keeps the last good snapshot */ }
+      finally {
+        group.running = false;
+        // A joiner’s debounce can expire during this check; it still needs a fresh round.
+        for (const client of group.clients) {
+          if (client.joinedRound !== round) continue;
+          schedule();
+          break;
+        }
+      }
+    }
+
+    function schedule() {
+      if (group.clients.size === 0 || group.pending !== undefined) return;
+      group.pending = setTimeout(() => {
+        group.pending = undefined;
+        void check();
+      }, 60);
+      group.pending.unref?.();
+    }
+
+    for (const directory of new Set([state, boardDirectory, globalConfigDir, runtimeControlDir])) {
+      if (directory === undefined) continue;
+      try {
+        const watcher = watch(directory, { persistent: false }, schedule);
+        watcher.on("error", () => { /* polling covers a vanished directory */ });
+        group.watchers.push(watcher);
+      } catch { /* fs.watch is unavailable here: polling is authoritative anyway */ }
+    }
+    group.pollTimer = setInterval(() => { void check(); }, pollMs);
+    group.pollTimer.unref?.();
+    group.heartbeatTimer = setInterval(() => {
+      for (const client of group.clients) {
+        if (keepAuthorized(client)) writeEventChunk(client, ": ping\n\n");
+      }
+    }, heartbeatMs);
+    group.heartbeatTimer.unref?.();
+    return group;
+  }
+
   function openEventStream(req, res, searchParams) {
-    if (clients.size >= MAX_SSE_CLIENTS) {
+    if (closing || clients.size >= MAX_SSE_CLIENTS) {
       sendFailure(res, 429, { code: "TEAM_UNAVAILABLE", message: "Too many live Sidecar UI connections." });
       return;
     }
@@ -734,128 +946,33 @@ export function createSidecarWebServer(options = {}) {
     for (const [name, value] of Object.entries(originHeaders(req))) {
       res.setHeader(name, value);
     }
-    res.flushHeaders?.();
-    res.write("event: ready\ndata: {\"ok\":true}\n\n");
 
+    // Conversation IDs affect only delivery, not which data is observed.
+    const key = JSON.stringify([workspaceRoot, boardId]);
+    let group = streamGroups.get(key);
+    const first = group === undefined;
+    if (first) {
+      group = createStreamGroup(key, workspaceRoot, boardId);
+      streamGroups.set(key, group);
+    }
     const client = {
-      res, closed: false, pending: undefined, running: false,
-      timers: [], watchers: [], snapshot: undefined, boards: undefined, globalBoards: undefined, native: undefined, hostTheme: undefined,
+      res, authorized, group, closed: false, joinedRound: group.round, round: undefined,
+      snapshot: undefined, boards: undefined, globalBoards: undefined, native: undefined, hostTheme: undefined,
+      nativeScope: JSON.stringify({
+        workspace_root: workspaceRoot, board_id: boardId, conversation_id: conversationId,
+      }).slice(0, -1),
     };
-
-    const write = (chunk) => {
-      if (client.closed || res.writableEnded || res.destroyed) return false;
-      try { res.write(chunk); return true; }
-      catch { stopClient(client); return false; }
-    };
-
-    const send = (event, data) => {
-      let text;
-      try { text = JSON.stringify(data === undefined ? {} : data); } catch { return false; }
-      return write(`event: ${event}\ndata: ${text}\n\n`);
-    };
-
-    const state = stateDirectory(workspaceRoot);
-    const snapshotDirectory = state === undefined ? undefined : boardId !== undefined ? join(state, boardId) : state;
-    const browserBoardList = () => {
-      const names = directoryNames(state);
-      return names.length === 0 ? [] : names.split("|").filter((name) => BOARD_ID.test(name)).slice(0, MAX_DIRECTORY_ENTRIES);
-    };
-
-    async function check() {
-      if (client.closed || client.running) return;
-      if (!authorized()) {
-        // A global change may have removed this workspace. Refresh the selector,
-        // but do not inspect the revoked workspace or send any of its contents.
-        send("boards_changed", { boards: [], global: true, at: new Date().toISOString() });
-        stopClient(client);
-        return;
-      }
-      client.running = true;
-      try {
-        const snapshotSignature = directorySignature(snapshotDirectory);
-        if (client.snapshot !== undefined && snapshotSignature !== client.snapshot) {
-          send("snapshot_changed", {
-            workspace_root: workspaceRoot ?? null,
-            board_id: boardId ?? null,
-            at: new Date().toISOString(),
-          });
-        }
-        client.snapshot = snapshotSignature;
-
-        const boardsSignature = directoryNames(state);
-        const globalBoardsSignature = `${fileSignature(activeWorkspacePath)}|${fileSignature(recentBoardsPath)}|${directorySignature(runtimeControlDir)}`;
-        const localBoardsChanged = client.boards !== undefined && boardsSignature !== client.boards;
-        const globalBoardsChanged = client.globalBoards !== undefined && globalBoardsSignature !== client.globalBoards;
-        if (localBoardsChanged || globalBoardsChanged) {
-          send("boards_changed", {
-            workspace_root: workspaceRoot ?? null,
-            boards: browserBoardList(),
-            ...(globalBoardsChanged ? { global: true } : {}),
-            at: new Date().toISOString(),
-          });
-        }
-        client.boards = boardsSignature;
-        client.globalBoards = globalBoardsSignature;
-
-        if (bridge !== undefined && typeof bridge.readNativeSubagentActivity === "function"
-          && workspaceRoot !== undefined && boardId !== undefined) {
-          const activity = await bridge.readNativeSubagentActivity(workspaceRoot, boardId);
-          const entries = Array.isArray(activity) ? activity : [];
-          let signature;
-          try { signature = JSON.stringify(entries); } catch { signature = "[]"; }
-          if (client.native !== undefined && signature !== client.native) {
-            send("native_activity", {
-              workspace_root: workspaceRoot,
-              board_id: boardId,
-              ...(conversationId === undefined ? {} : { conversation_id: conversationId }),
-              activity: entries,
-              at: new Date().toISOString(),
-            });
-          }
-          client.native = signature;
-        }
-        const detectedTheme = readHostTheme(hostThemeDirs);
-        const themeSig = detectedTheme === null ? "" : `${detectedTheme.theme}|${detectedTheme.background ?? ""}`;
-        if (detectedTheme !== null && themeSig !== client.hostTheme) {
-          send("host_theme", detectedTheme);
-        }
-        client.hostTheme = themeSig;
-      } catch { /* a transient read failure keeps the last good snapshot */ }
-      finally { client.running = false; }
-    }
-
-    const schedule = () => {
-      if (client.closed || client.pending !== undefined) return;
-      client.pending = setTimeout(() => {
-        client.pending = undefined;
-        void check();
-      }, 60);
-      client.pending.unref?.();
-    };
-
-    for (const directory of [state, boardId === undefined ? undefined : snapshotDirectory, globalConfigDir, runtimeControlDir]) {
-      if (directory === undefined) continue;
-      try {
-        const watcher = watch(directory, { persistent: false }, () => schedule());
-        watcher.on("error", () => { /* the poll below covers a vanished directory */ });
-        client.watchers.push(watcher);
-      } catch { /* fs.watch is unavailable here: polling is authoritative anyway */ }
-    }
-
-    const pollTimer = setInterval(() => { void check(); }, pollMs);
-    pollTimer.unref?.();
-    const heartbeatTimer = setInterval(() => { write(": ping\n\n"); }, heartbeatMs);
-    heartbeatTimer.unref?.();
-    client.timers.push(pollTimer, heartbeatTimer);
-
     clients.add(client);
+    group.clients.add(client);
     const close = () => stopClient(client);
-    req.on("close", close);
-    req.on("aborted", close);
-    res.on("close", close);
-    res.on("error", close);
-    // Seed the comparison state so that only real changes are announced.
-    void check();
+    req.once("close", close);
+    req.once("aborted", close);
+    res.once("close", close);
+    res.once("error", close);
+    res.flushHeaders?.();
+    // Seed each stream from its first shared observation without replaying it.
+    if (first) void group.check();
+    else group.schedule();
   }
 
   async function handleRequest(req, res) {
@@ -1006,15 +1123,15 @@ export function createSidecarWebServer(options = {}) {
     const instance = server;
     server = undefined;
     if (instance !== undefined) {
-      await Promise.race([
-        new Promise((yes) => {
-          try {
-            instance.close(() => yes());
-            instance.closeAllConnections?.();
-          } catch { yes(); }
-        }),
-        delay(2000, undefined, { ref: false }).catch(() => undefined),
-      ]);
+      await new Promise((resolve) => {
+        const finish = () => { clearTimeout(deadline); resolve(); };
+        const deadline = setTimeout(finish, 2000);
+        deadline.unref?.();
+        try {
+          instance.close(finish);
+          instance.closeAllConnections?.();
+        } catch { finish(); }
+      });
     }
     startedPort = 0;
     if (ownsBridge && bridge !== null && typeof bridge === "object" && typeof bridge.close === "function") {

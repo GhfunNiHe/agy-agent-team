@@ -629,7 +629,7 @@ export function createMemberView(ctx: ViewContext, actions: {
       }, { signal: request.signal, timeout: 15_000 });
       if (!active()) return;
       if (result.isError) throw new Error("transcript_unavailable");
-      previewPayload = result.structuredContent;
+      previewPayload = payloadOf(result) ?? undefined;
       paintPreview();
     } catch {
       if (active()) {
@@ -701,6 +701,7 @@ export function createMemberView(ctx: ViewContext, actions: {
     renderedActionSignature = "";
     renderedActionNodeId = "";
     clearHeadMeta();
+    metricsKey = "";
     metrics.replaceChildren();
     elements.memberActions.replaceChildren();
     elements.memberBody.replaceChildren();
@@ -728,23 +729,90 @@ export function createMemberView(ctx: ViewContext, actions: {
     overview.append(worktree.label);
   }
 
+  let metricsKey = "", headMetaKey = "";
+
   function clearHeadMeta(): void {
+    headMetaKey = "";
     headMeta.replaceChildren();
     headMeta.hidden = true;
   }
 
-  function updateMetrics(node: UiNode): void {
-    metrics.replaceChildren();
+  function updateHeadMeta(node: UiNode, locale: string, runtimeConnected: boolean, force: boolean): void {
+    const modelName = expanded && node.model_alias && node.model_name !== node.model_alias && node.model_name !== node.label
+      ? node.model_name : undefined;
+    const blockReason = displayBlockReason(node);
+    const key = JSON.stringify([locale, node.kind, modelName, node.protocol, node.read_only, blockReason,
+      expanded ? node.updated_at : null, node.kind === "external" ? [node.turns_used, node.max_turns,
+        runtimeConnected ? node.turn_count : null] : null]);
+    if (!force && key === headMetaKey) return;
+    const meta = el("div", "detail-meta");
+    meta.append(setReaderCopy(chip(""), null, () => KIND_LABEL[node.kind]));
+    if (modelName) meta.append(chip(modelName));
+    if (node.protocol) meta.append(chip(node.protocol));
+    if (node.read_only) meta.append(setReaderCopy(chip(""), null, () => t("memberDetail.updateMetrics.chip")));
+    if (blockReason) {
+      const reason = () => blockReason;
+      const badge = setReaderCopy(chip(""), null, reason);
+      meta.append(setReaderCopy(badge, "title", reason));
+    }
+    if (expanded && node.updated_at) meta.append(setReaderCopy(chip(""), null, () => t("memberDetail.updateMetrics.chip2", { time: formatLogTime(node.updated_at ?? "") })));
+    headMeta.replaceChildren(meta);
+    headMeta.hidden = false;
+    if (node.kind === "external") {
+      const turns = el("div", "member-turns");
+      const { turns_used: used, max_turns: limit } = node;
+      turns.append(setReaderCopy(chip(""), null, () => t("memberDetail.updateMetrics.chip3", { used: used ?? "—", limit: limit ?? "—" })));
+      if (used !== undefined && limit !== undefined && limit > 0) {
+        const progress = el("progress", "member-turn-progress");
+        setReaderCopy(progress, "aria-label", () => t("memberDetail.updateMetrics.setAttribute"));
+        progress.max = limit;
+        progress.value = Math.min(limit, used);
+        turns.append(progress);
+      }
+      turns.append(setReaderCopy(chip(""), null, () => t("memberDetail.updateMetrics.chip4", { totalTurns: runtimeConnected ? node.turn_count ?? "—" : "—" })));
+      headMeta.append(turns);
+    }
+    headMetaKey = key;
+  }
+
+  function selectLatestMetricTask(taskId: string): void {
+    const task = findTask(taskId);
+    if (task && state.standaloneMember === null) selectTask(task);
+  }
+
+  function updateMetrics(node: UiNode, force: boolean, restoreFocus: boolean): void {
+    const locale = getLocale();
+    const runtimeConnected = state.snapshot?.runtime_connected !== false;
+    updateHeadMeta(node, locale, runtimeConnected, force);
+    const standalone = state.standaloneMember !== null;
     const blocked = isBlocked(node);
     const failed = node.state === "error" && !blocked;
+    const recoveryReason = blocked || failed ? extractNodeErrorSummary(node) : "";
+    const live = runtimeConnected ? node.runtime_live ?? (node.can_continue || node.can_switch_model ? true : undefined) : undefined;
+    const jumps = (blocked || failed) && !standalone ? node.task_ids.slice(0, 2).filter(id => findTask(id)) : [];
+    const current = expanded ? undefined : node.task_ids.find(id => findTask(id)?.status === "in_progress") ?? node.task_ids[0];
+    const tasks = (expanded ? node.task_ids : current ? [current] : []).map(id => [id, findTask(id)] as const);
+    const logs = expanded ? node.logs.map(log => [log.at, log.state,
+      resolveBackendText((log as typeof log & { label_i18n?: unknown }).label_i18n, log.label), log.tool ?? ""] as const) : [];
+    const continuation = node.kind === "external" ? continuationExplanation(node, runtimeConnected) : [];
+    const usage = node.usage;
+    const showWorktree = node.kind === "external" && Boolean(state.token && state.snapshot?.runtime_connected);
+    const key = JSON.stringify([locale, expanded, standalone, node.kind, blocked, failed, recoveryReason,
+      blocked || failed ? [node.can_message, node.can_continue, live, jumps] : null, showWorktree, continuation,
+      usage && [usage.input_tokens, usage.output_tokens, usage.cache_read_tokens, usage.cache_write_tokens, node.cost_usd, node.cost_partial],
+      node.task_ids.length, tasks.map(([id, task]) => [id, task?.subject, task?.status]), logs]);
+    if (!force && key === metricsKey && (!showWorktree || worktree?.token === state.token)) return;
+    metricsKey = key;
+    const active = document.activeElement;
+    const focusKey = restoreFocus && active instanceof HTMLElement && metrics.contains(active) ? active.dataset.metricKey : null;
+    metrics.replaceChildren();
     if (blocked || failed) {
       const recovery = el("div", "member-recovery-banner");
       recovery.dataset.tone = failed ? "error" : "warn";
       const rTitle = el("div", "member-recovery-title");
       setReaderCopy(rTitle, null, () => failed ? t("memberDetail.updateMetrics.rTitleTextContent") : t("memberDetail.updateMetrics.rTitleTextContent2"));
       const rDetail = el("div", "member-recovery-detail");
-      const reason = extractNodeErrorSummary(node);
-      setReaderCopy(rDetail, null, () => reason
+      setReaderCopy(rDetail, null, () => recoveryReason
         || (failed
           ? t("memberDetail.updateMetrics.rDetailTextContent")
           : node.can_message ? t("memberDetail.updateMetrics.rDetailTextContent2")
@@ -760,8 +828,6 @@ export function createMemberView(ctx: ViewContext, actions: {
         rActions.append(focusInput);
       } else if (node.kind === "external") {
         const hint = el("div", "member-recovery-hint");
-        const live = state.snapshot?.runtime_connected === false ? undefined
-          : node.runtime_live ?? (node.can_continue || node.can_switch_model ? true : undefined);
         if (live === true) {
           setReaderCopy(hint, null, () => node.can_continue
             ? t("memberDetail.updateMetrics.hintTextContent")
@@ -778,50 +844,19 @@ export function createMemberView(ctx: ViewContext, actions: {
           rActions.append(back);
         }
       }
-      for (const taskId of node.task_ids.slice(0, 2)) {
-        const task = findTask(taskId);
-        if (!task || state.standaloneMember !== null) continue;
-        const jump = setReaderCopy(actionButton("", () => selectTask(task), "btn btn-ghost"), null, () => t("memberDetail.updateMetrics.jump", { taskId: shortId(taskId) }));
+      for (const taskId of jumps) {
+        const jump = setReaderCopy(actionButton("", () => selectLatestMetricTask(taskId), "btn btn-ghost"), null, () => t("memberDetail.updateMetrics.jump", { taskId: shortId(taskId) }));
         jump.dataset.metricKey = "jump:" + taskId;
         rActions.append(jump);
       }
       if (rActions.childElementCount > 0) recovery.append(rActions);
       metrics.append(recovery);
     }
-    const meta = el("div", "detail-meta");
-    meta.append(setReaderCopy(chip(""), null, () => KIND_LABEL[node.kind]));
-    const modelName = node.model_name;
-    if (expanded && modelName && node.model_alias && modelName !== node.model_alias && modelName !== node.label) meta.append(chip(modelName));
-    if (node.protocol) meta.append(chip(node.protocol));
-    if (node.read_only) meta.append(setReaderCopy(chip(""), null, () => t("memberDetail.updateMetrics.chip")));
-    if (displayBlockReason(node)) {
-      const reason = () => displayBlockReason(node);
-      const badge = setReaderCopy(chip(""), null, reason);
-      meta.append(setReaderCopy(badge, "title", reason));
-    }
-    if (expanded && node.updated_at) meta.append(setReaderCopy(chip(""), null, () => t("memberDetail.updateMetrics.chip2", { time: formatLogTime(node.updated_at ?? "") })));
-    headMeta.replaceChildren(meta);
-    headMeta.hidden = false;
     appendWorktree(metrics, node);
-    if (node.kind === "external") {
-      const turns = el("div", "member-turns");
-      const { turns_used: used, max_turns: limit } = node;
-      const runtimeConnected = state.snapshot?.runtime_connected !== false;
-      turns.append(setReaderCopy(chip(""), null, () => t("memberDetail.updateMetrics.chip3", { used: used ?? "—", limit: limit ?? "—" })));
-      if (used !== undefined && limit !== undefined && limit > 0) {
-        const progress = el("progress", "member-turn-progress");
-        setReaderCopy(progress, "aria-label", () => t("memberDetail.updateMetrics.setAttribute"));
-        progress.max = limit;
-        progress.value = Math.min(limit, used);
-        turns.append(progress);
-      }
-      turns.append(setReaderCopy(chip(""), null, () => t("memberDetail.updateMetrics.chip4", { totalTurns: runtimeConnected ? node.turn_count ?? "—" : "—" })));
-      headMeta.append(turns);
-      for (const text of continuationExplanation(node, runtimeConnected)) {
-        const explanation = el("div", "settings-note");
-        explanation.textContent = text;
-        metrics.append(explanation);
-      }
+    for (const text of continuation) {
+      const explanation = el("div", "settings-note");
+      explanation.textContent = text;
+      metrics.append(explanation);
     }
     const usageSection = readerSection(() => t("memberDetail.updateMetrics.usageSection"));
     if (node.usage) {
@@ -862,9 +897,7 @@ export function createMemberView(ctx: ViewContext, actions: {
     const taskSection = readerSection(() => expanded ? t("memberDetail.updateMetrics.taskSection") : t("memberDetail.updateMetrics.taskSection2"), () => t("common.itemCount", { count: String(node.task_ids.length) }));
     if (node.task_ids.length > 0) {
       const chips = el("div", "task-chips");
-      const current = node.task_ids.find(id => findTask(id)?.status === "in_progress") ?? node.task_ids[0]!;
-      for (const taskId of expanded ? node.task_ids : [current]) {
-        const task = findTask(taskId);
+      for (const [taskId, task] of tasks) {
         const chipEl = el("button", "task-chip");
         chipEl.type = "button";
         chipEl.dataset.metricKey = "task:" + taskId;
@@ -875,7 +908,7 @@ export function createMemberView(ctx: ViewContext, actions: {
         setReaderCopy(subjectSpan, null, () => task ? task.subject : t("drawer.buildTaskDetail.subjectSpanTextContent", { taskId: shortId(taskId) }));
         chipEl.append(idSpan, subjectSpan);
         chipEl.disabled = !task || state.standaloneMember !== null;
-        chipEl.addEventListener("click", () => { if (task) selectTask(task); });
+        chipEl.addEventListener("click", () => selectLatestMetricTask(taskId));
         chips.append(chipEl);
       }
       taskSection.append(chips);
@@ -883,28 +916,33 @@ export function createMemberView(ctx: ViewContext, actions: {
       taskSection.append(setReaderCopy(note(""), null, () => t("memberDetail.updateMetrics.note4")));
     }
     metrics.append(taskSection);
-    if (!expanded) return;
-    const logSection = readerSection(() => t("memberDetail.updateMetrics.logSection"), () => t("memberDetail.updateMetrics.logSection2"));
-    if (node.logs.length > 0) {
-      const list = el("div", "log-list");
-      for (const log of node.logs) {
-        const row = el("div", "log-row");
-        const time = el("span", "log-time");
-        time.textContent = formatDateTime(Date.parse(log.at), { hour: "2-digit", minute: "2-digit", second: "2-digit" });
-        const dot = el("span", "log-state");
-        dot.dataset.state = log.state;
-        const label = el("span", "log-label");
-        label.textContent = resolveBackendText((log as typeof log & { label_i18n?: unknown }).label_i18n, log.label);
-        const tool = el("span", "log-tool");
-        tool.textContent = log.tool ?? "";
-        row.append(time, dot, label, tool);
-        list.append(row);
+    if (expanded) {
+      const logSection = readerSection(() => t("memberDetail.updateMetrics.logSection"), () => t("memberDetail.updateMetrics.logSection2"));
+      if (logs.length > 0) {
+        const list = el("div", "log-list");
+        for (const [at, activity, labelText, toolName] of logs) {
+          const row = el("div", "log-row");
+          const time = el("span", "log-time");
+          time.textContent = formatDateTime(Date.parse(at), { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+          const dot = el("span", "log-state");
+          dot.dataset.state = activity;
+          const label = el("span", "log-label");
+          label.textContent = labelText;
+          const tool = el("span", "log-tool");
+          tool.textContent = toolName;
+          row.append(time, dot, label, tool);
+          list.append(row);
+        }
+        logSection.append(list);
+      } else {
+        logSection.append(setReaderCopy(note(""), null, () => t("memberDetail.updateMetrics.note5")));
       }
-      logSection.append(list);
-    } else {
-      logSection.append(setReaderCopy(note(""), null, () => t("memberDetail.updateMetrics.note5")));
+      metrics.append(logSection);
     }
-    metrics.append(logSection);
+    if (focusKey) {
+      const target = [...metrics.querySelectorAll("button")].find(b => b.dataset.metricKey === focusKey && !b.disabled);
+      (target ?? toggle).focus({ preventScroll: true });
+    }
   }
 
   function updateMemberTabsUi(hasTranscript: boolean): void {
@@ -997,13 +1035,7 @@ export function createMemberView(ctx: ViewContext, actions: {
     updateMemberTabsUi(hasTranscript);
 
     updateDetailAvatar(node);
-    const active = document.activeElement;
-    const focusKey = sameNode && active instanceof HTMLElement && metrics.contains(active) ? active.dataset.metricKey : null;
-    updateMetrics(node);
-    if (focusKey) {
-      const target = [...metrics.querySelectorAll("button")].find(b => b.dataset.metricKey === focusKey && !b.disabled);
-      (target ?? toggle).focus({ preventScroll: true });
-    }
+    updateMetrics(node, force || !sameNode, sameNode);
     elements.memberActions.hidden = false;
     // Keep the board identity local to this view, never in an element attribute.
     const actionSignature = JSON.stringify([
@@ -1083,7 +1115,7 @@ export function createMemberView(ctx: ViewContext, actions: {
           timeout: 15_000,
         });
         if (result.isError) throw new Error("transcript_unavailable");
-        return result.structuredContent;
+        return payloadOf(result);
       },
     });
     memberTranscript = { id: node.id, token, view };

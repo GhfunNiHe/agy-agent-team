@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -8,6 +8,7 @@ import {
   createModelSettingsRedactor, deleteModelProvider, discoverModelProvider, listModelProviders, resolveModelProviderCredential,
   saveModelProvider, testModelProvider as testConnection, type ProviderContext, type ProviderDraft,
 } from "../src/external/provider-settings.js";
+import { inspectRuntimePolicyFile, loadRuntimePolicySettings, resolveRuntimePolicy, RUNTIME_POLICY_DEFAULTS } from "../src/runtime-policy.js";
 
 const FAKE_LITERAL = "synthetic-Literal!949";
 const FAKE_ENV_KEY = "synthetic-Environment!719";
@@ -51,6 +52,68 @@ function draft(overrides: Partial<ProviderDraft> = {}): ProviderDraft {
 describe("workspace model trust boundary", () => {
   const model = { protocol: "openai-responses", modelId: "fixture", baseUrl: "https://models.example.test/v1", apiKeyEnv: ENV };
   const registry = (context: ProviderContext) => loadModelRegistry(context.workspaceRoot, { globalConfigPath: globalFile(context), env: context.env });
+
+  it("reuses a file-local parse while refreshing ENV, guard decisions and workspace selection", () => {
+    const env = { [ENV]: FAKE_ENV_KEY };
+    const context = fixture(env);
+    const other = { ...fixture(), home: context.home, env };
+    writeFixture(globalFile(context), { models: { Default: model } });
+    const file = workspaceFile(context);
+    const local = (modelId: string) => ({ models: { DEFAULT: { ...model, modelId } } });
+    writeFixture(file, local("alpha"));
+    writeFixture(workspaceFile(other), local("bravo"));
+    const first = registry(context);
+    expect(first.getModel("default").modelId).toBe("alpha");
+    expect(first.redact(FAKE_ENV_KEY)).toBe("[redacted]");
+    env[ENV] = "alternate-fixture-value!";
+    const refreshed = registry(context);
+    expect(refreshed.getModel("default")).toBe(first.getModel("default"));
+    expect(refreshed.getApiKey("default")).toBe(env[ENV]);
+    expect(refreshed.redact(env[ENV]!)).toBe("[redacted]");
+    expect(refreshed.redact(FAKE_ENV_KEY)).toBe(FAKE_ENV_KEY);
+    expect(registry(other).getModel("default").modelId).toBe("bravo");
+
+    const stamp = new Date("2024-03-01T12:00:00Z");
+    utimesSync(file, stamp, stamp);
+    expect(registry(context).getModel("default").modelId).toBe("alpha");
+    const before = statSync(file, { bigint: true });
+    writeFixture(file, local("delta"));
+    utimesSync(file, stamp, stamp);
+    const after = statSync(file, { bigint: true });
+    expect([after.dev, after.ino, after.size, after.mtimeNs]).toEqual([before.dev, before.ino, before.size, before.mtimeNs]);
+    expect(registry(context).getModel("default").modelId).toBe("delta");
+
+    writeFixture(globalFile(context), { models: { Default: { ...model, baseUrl: "https://revoked.example.test/v1" } } });
+    expect(() => registry(context)).toThrow(/cannot override baseUrl/u);
+    writeFixture(globalFile(context), { models: { Default: model } });
+    writeFileSync(file, "{ broken JSON");
+    expect(() => registry(context)).toThrow(/workspace models config is not valid JSON/u);
+    rmSync(file);
+    expect(registry(context).getModel("default").modelId).toBe("fixture");
+    expect(registry(other).getModel("default").modelId).toBe("bravo");
+  });
+
+  it("rejects a previously cached workspace file that gains a hardlink", () => {
+    const context = fixture();
+    const file = workspaceFile(context);
+    writeFixture(file, { models: { Local: { ...model, baseUrl: "http://localhost:4000", apiKeyEnv: undefined } } });
+    expect(registry(context).getModel("local").modelId).toBe("fixture");
+    linkSync(file, join(dirname(file), "hardlink.json"));
+    expect(() => registry(context)).toThrow(/must not be a hardlink/u);
+  });
+
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)("does not reuse a workspace config after read permission is revoked", () => {
+    const context = fixture();
+    const file = workspaceFile(context);
+    writeFixture(file, { models: { Local: { ...model, baseUrl: "http://localhost:4000", apiKeyEnv: undefined } } });
+    expect(registry(context).getModel("local").modelId).toBe("fixture");
+    chmodSync(file, 0o000);
+    try {
+      expect(() => registry(context)).toThrow(/could not be opened/u);
+    } finally {
+      chmodSync(file, 0o600);
+    }
+  });
 
   it.each([
     { baseUrl: "https://other.example.test/v1" },
@@ -173,6 +236,49 @@ describe("workspace model trust boundary", () => {
     // A literal-only global provider configures the origin but binds no ENV name.
     writeFixture(globalFile(context), { providers: { proxy: { ...proxy, apiKeyEnv: undefined, apiKey: FAKE_LITERAL } } });
     expect(() => registry(context)).toThrow(/does not bind/u);
+  });
+});
+
+describe("runtime policy file reuse", () => {
+  it("recomputes provider, alias and overrides and isolates returned and workspace state", () => {
+    const context = fixture();
+    const other = { ...fixture(), home: context.home };
+    const global = join(dirname(globalFile(context)), "runtime-policy.json");
+    const local = join(dirname(workspaceFile(context)), "runtime-policy.json");
+    const otherFile = join(dirname(workspaceFile(other)), "runtime-policy.json");
+    writeFixture(global, { defaultMaxTurns: 70, modelPolicies: { "openai-responses": { defaultMaxTurns: 71 } } });
+    writeFixture(local, { modelPolicies: { "alias-a": { defaultMaxTurns: 81 }, "alias-b": { defaultMaxTurns: 82 } } });
+    writeFixture(otherFile, { defaultMaxTurns: 91 });
+
+    const resolve = (provider?: string, modelAlias?: string, defaultMaxTurns?: number) => resolveRuntimePolicy({
+      ...context, provider, modelAlias, overrides: defaultMaxTurns === undefined ? undefined : { defaultMaxTurns },
+    }).defaultMaxTurns;
+    expect(resolve("openai-responses", "alias-a")).toBe(81);
+    expect(resolve("openai-responses", "alias-b")).toBe(82);
+    expect(resolve("openai-responses", undefined, 101)).toBe(101);
+    expect(resolve("openai-responses")).toBe(71);
+    expect(resolve("anthropic")).toBe(70);
+    expect(resolveRuntimePolicy(other).defaultMaxTurns).toBe(91);
+
+    const view = loadRuntimePolicySettings("workspace", context.workspaceRoot, context.home);
+    view.workspacePatch.modelPolicies!["alias-a"]!.defaultMaxTurns = 400;
+    const inspect = () => inspectRuntimePolicyFile("workspace", context.workspaceRoot, context.home);
+    inspect().data!.modelPolicies!["alias-a"]!.defaultMaxTurns = 500;
+    expect(resolve(undefined, "alias-a")).toBe(81);
+
+    writeFixture(local, { defaultMaxTurns: 98 });
+    expect(resolve()).toBe(98);
+    writeFileSync(local, "{ broken JSON");
+    expect(inspect()).toEqual({ exists: true, valid: false, error: "Unable to read runtime-policy.json safely." });
+    expect(resolve()).toBe(70);
+    writeFixture(local, { defaultMaxTurns: 0 });
+    expect(inspect()).toMatchObject({ exists: true, valid: false });
+    rmSync(local);
+    expect(inspect()).toEqual({ exists: false, valid: true });
+    expect(resolve()).toBe(70);
+    rmSync(global);
+    expect(resolve()).toBe(RUNTIME_POLICY_DEFAULTS.defaultMaxTurns);
+    expect(resolveRuntimePolicy(other).defaultMaxTurns).toBe(91);
   });
 });
 

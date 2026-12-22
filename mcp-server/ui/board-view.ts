@@ -47,6 +47,7 @@ interface BoardState {
    * capped subset, and the board says so instead of silently showing a short list.
    */
   taskCount?: number;
+  avatarRevision?: number;
 }
 
 function resolveOwner(task: UiTask, nodes: readonly UiNode[], linked: readonly UiNode[]): UiNode | undefined {
@@ -95,6 +96,12 @@ function priority(task: UiTask): number {
   return 5;
 }
 
+function taskPaintFields(task: UiTask) {
+  return [task.id, task.subject, task.status, task.owner, task.ready, task.write_scopes.length > 0,
+    task.status_reason, task.has_overlap, task.has_scope_conflict, task.review_status,
+    task.review_model, task.review_rounds, task.max_review_rounds];
+}
+
 function idLabel(id: string): string {
   const display = id.replace(/^task-(?=[0-9]+$)/u, "");
   return "#" + (display.length > 12 ? display.slice(0, 10) + "…" : display);
@@ -104,7 +111,26 @@ function setText(target: HTMLElement, text: string): void {
   if (target.textContent !== text) target.textContent = text;
 }
 
-function syncChildren(parent: HTMLElement, children: readonly HTMLElement[]): void {
+function syncChildren(parent: HTMLElement, children: readonly HTMLElement[], changedRows?: ReadonlySet<HTMLElement>): void {
+  if (changedRows?.size) {
+    const wanted = new Set<Element>(children);
+    for (let child = parent.firstElementChild; child;) {
+      const next = child.nextElementSibling;
+      if (!wanted.has(child)) child.remove();
+      child = next;
+    }
+    // A status change can move one row past hundreds of stable siblings. Move
+    // the changed row instead of reattaching each sibling before it.
+    let after: HTMLElement | null = null;
+    for (let i = children.length - 1; i >= 0; --i) {
+      const child = children[i]!;
+      if (changedRows.has(child) && (!after || after.parentElement === parent)
+        && (child.parentElement !== parent || child.nextElementSibling !== after)) {
+        parent.insertBefore(child, after);
+      }
+      after = child;
+    }
+  }
   // Keep rows and their controls attached when unchanged across snapshot polls.
   let next = parent.firstElementChild;
   for (const child of children) {
@@ -166,7 +192,8 @@ export function createTaskBoardView(options: BoardOptions) {
     item.append(main, meta);
 
     const row = {
-      task, member: undefined as UiNode | undefined, memberId: null as string | null, avatarKey: "", avatarAsset: undefined as AvatarAsset | undefined,
+      task, member: undefined as UiNode | undefined, memberId: null as string | null, paintKey: "",
+      avatarKey: "", avatarAsset: undefined as AvatarAsset | undefined,
       item, main, subject, meta, owner, avatar, name, fallbackOwner, blocked, overlap, review, ctxBadge, ctxAction,
     };
     main.addEventListener("click", () => options.onTask(row.task));
@@ -210,6 +237,8 @@ export function createTaskBoardView(options: BoardOptions) {
   let state: BoardState = { tasks: [], nodes: [], focusedMemberId: null, focusedTaskId: null };
   let filter: Filter = "all";
   let preferKanban = true;
+  let lastPaint = "";
+  let lastAssets: (AvatarAsset | undefined)[] = [];
   let disposed = false;
   const controls = new AbortController();
   const onClick = (target: HTMLButtonElement, callback: () => void) => {
@@ -242,20 +271,15 @@ export function createTaskBoardView(options: BoardOptions) {
   onClick(layoutToggle, () => {
     if (layoutToggle.hidden) return;
     preferKanban = !preferKanban;
-    flipLayout(board, ".task-card", resize);
+    flipLayout(board, ".task-card", () => resize(true));
   });
   onClick(clearFocus, () => options.onClearFocus());
 
   function updateRow(
     row: ReturnType<typeof createRow>, task: UiTask, member: UiNode | undefined, focus: UiNode | undefined,
-    taskStatus: ReadonlyMap<string, TaskStatus>,
+    blockers: readonly string[], turn: string, asset: AvatarAsset | undefined,
   ): void {
-    row.task = task;
-    row.member = member;
-    row.memberId = member?.id ?? null;
     const { item, main, subject, meta, owner, avatar, name, fallbackOwner, blocked, overlap, review, ctxBadge, ctxAction } = row;
-    const blockers = task.status === "completed" || (task.status === "pending" && task.ready)
-      ? [] : task.blocked_by.filter((id) => taskStatus.get(id) !== "completed");
     const statusBadge = task.status === "blocked" || task.status === "interrupted";
     const memberMatch = !!focus && member?.id === focus.id;
     const selected = state.focusedTaskId === task.id;
@@ -274,8 +298,7 @@ export function createTaskBoardView(options: BoardOptions) {
       if (ownerControl) meta.prepend(ownerControl);
     }
     if (member) {
-      const asset = options.avatarFor(member);
-      const avatarKey = JSON.stringify([member.id, member.label, member.state, member.accent]);
+      const avatarKey = JSON.stringify([getLocale(), state.avatarRevision, member.id, member.label, member.state, member.accent]);
       if (row.avatarKey !== avatarKey || row.avatarAsset !== asset) {
         row.avatarKey = avatarKey;
         row.avatarAsset = asset;
@@ -285,9 +308,13 @@ export function createTaskBoardView(options: BoardOptions) {
       owner.title = t("board.focus.owner", { member: member.label });
       owner.setAttribute("aria-label", owner.title);
       owner.setAttribute("aria-pressed", String(memberMatch));
-    } else if (task.owner) {
-      setText(fallbackOwner, task.owner);
-      fallbackOwner.title = task.owner;
+    } else {
+      row.avatarKey = "";
+      row.avatarAsset = undefined;
+      if (task.owner) {
+        setText(fallbackOwner, task.owner);
+        fallbackOwner.title = task.owner;
+      }
     }
     blocked.hidden = blockers.length === 0 && !statusBadge;
     setText(blocked, statusBadge ? TASK_STATUS_LABEL[task.status] : blockers.length ? t("board.blockers.count", { count: blockers.length }) : "");
@@ -335,7 +362,6 @@ export function createTaskBoardView(options: BoardOptions) {
     } else if (task.status === "in_progress") {
       ctxAction.hidden = true;
       delete ctxAction.dataset.kind;
-      const turn = member ? extractTurnBadge(member) : "";
       const phase = member ? STATE_LABEL[member.state] : t("board.status.inProgress");
       const badgeText = turn ? t("board.task.phase", { turn, phase }) : phase;
       ctxBadge.hidden = !badgeText;
@@ -350,7 +376,36 @@ export function createTaskBoardView(options: BoardOptions) {
       .filter(Boolean).join(" · "));
   }
 
-  function paint(animate = false): void {
+  function paint(animate = false, force = animate): void {
+    const compact = board.closest("[data-compact=true]") !== null;
+    // Project the fields the board actually paints. Polls reconstruct the DTOs,
+    // and runtime-only changes (for example log timestamps) need not touch rows.
+    const locale = getLocale();
+    const taskFields = state.tasks.map(taskPaintFields);
+    const turns = new Map(state.nodes.map(node => [node, extractTurnBadge(node)]));
+    const signature = JSON.stringify([
+      state.focusedMemberId, state.focusedTaskId, state.taskCount,
+      filter, board.dataset.layout, compact, locale, state.avatarRevision,
+      state.tasks.map((task, index) => [taskFields[index], task.blocked_by]),
+      state.nodes.map(node => [node.id, node.label, node.kind, node.state, node.accent, node.task_ids, turns.get(node)]),
+    ]);
+    const assets = state.nodes.map(node => options.avatarFor(node));
+    if (!force && signature === lastPaint && assets.every((asset, index) => asset === lastAssets[index])) {
+      // Event handlers still receive the latest snapshot objects, including data
+      // that is not visible in the board (for example diff write scopes).
+      const nodesById = new Map(state.nodes.map(node => [node.id, node]));
+      for (const task of state.tasks) {
+        const row = rows.get(task.id);
+        if (row) {
+          row.task = task;
+          row.member = row.memberId === null ? undefined : nodesById.get(row.memberId);
+        }
+      }
+      return;
+    }
+    lastPaint = signature;
+    lastAssets = assets;
+    const avatars = new Map(state.nodes.map((node, index) => [node, assets[index]]));
     const active = document.activeElement;
     const boardHadFocus = active instanceof HTMLElement &&
       (board.contains(active) || layoutToggle === active || clearFocus === active);
@@ -366,15 +421,34 @@ export function createTaskBoardView(options: BoardOptions) {
       }
     }
     const entries = [];
+    const changedRows = new Set<HTMLElement>();
     const kanban = board.dataset.layout === "kanban";
-    for (const task of state.tasks) {
+    for (const [index, task] of state.tasks.entries()) {
       const status = bucketOf(task.status);
       counts[status] += 1;
-      if (filter !== "all" && status !== filter) continue;
-      const member = resolveOwner(task, state.nodes, ownersByTask.get(task.id) ?? []);
       let row = rows.get(task.id);
+      const visible = filter === "all" || status === filter;
+      if (!visible && !row) continue;
+      const member = resolveOwner(task, state.nodes, ownersByTask.get(task.id) ?? []);
       if (!row) { row = createRow(task); rows.set(task.id, row); }
-      updateRow(row, task, member, focus, taskStatus);
+      row.task = task;
+      row.member = member;
+      row.memberId = member?.id ?? null;
+      if (!visible) continue;
+      const blockers = task.status === "completed" || (task.status === "pending" && task.ready)
+        ? [] : task.blocked_by.filter((id) => taskStatus.get(id) !== "completed");
+      const turn = task.status === "in_progress" && member ? turns.get(member) ?? "" : "";
+      const asset = member && avatars.get(member);
+      const paintKey = JSON.stringify([
+        taskFields[index], blockers, member && [member.id, member.label, member.state, member.accent, turn],
+        state.focusedTaskId === task.id, Boolean(focus), Boolean(focus && member?.id === focus.id),
+        filter, locale, state.avatarRevision,
+      ]);
+      if (force || row.paintKey !== paintKey || row.avatarAsset !== asset) {
+        updateRow(row, task, member, focus, blockers, turn, asset);
+        row.paintKey = paintKey;
+        if (!force) changedRows.add(row.item);
+      }
       entries.push({ task, item: row.item, rank: priority(task) + (focus && member?.id !== focus.id ? 4 : 0) });
     }
     entries.sort((left, right) => left.rank - right.rank);
@@ -387,7 +461,6 @@ export function createTaskBoardView(options: BoardOptions) {
     for (const [status, view] of filterViews) {
       view.control.setAttribute("aria-pressed", String(filter === status));
       const key = FILTER_KEYS[status];
-      const compact = board.closest("[data-compact=true]") !== null;
       setText(view.label, compact ? tCompact(key) : t(key));
       view.control.title = compact ? t(key) : "";
       setText(view.count, "(" + counts[status] + ")");
@@ -407,12 +480,12 @@ export function createTaskBoardView(options: BoardOptions) {
         setText(column.empty, t("board.empty.column"));
         setText(column.count, String(counts[status]));
         column.empty.hidden = counts[status] > 0;
-        syncChildren(column.items, entries.filter((entry) => bucketOf(entry.task.status) === status).map(({ item }) => item));
+        syncChildren(column.items, entries.filter((entry) => bucketOf(entry.task.status) === status).map(({ item }) => item), changedRows);
         visibleColumns.push(column.root);
       }
       syncChildren(board, [truncated, ...visibleColumns]);
     } else {
-      syncChildren(flow, entries.map(({ item }) => item));
+      syncChildren(flow, entries.map(({ item }) => item), changedRows);
       setText(empty, filter === "all" ? t("board.empty.shared") : t("board.empty.filtered", { status: t(FILTER_KEYS[filter]) }));
       syncChildren(board, [truncated, ...(entries.length ? [flow] : [empty])]);
     }
@@ -423,41 +496,41 @@ export function createTaskBoardView(options: BoardOptions) {
     }
   }
 
-  function resize(): void {
+  function resize(force = false): void {
     if (disposed) return;
     // Read the same fractional content-box breakpoint CSS uses. The stage reserves
     // its scrollbar gutter so this decision never changes its own input width.
     const wide = getComputedStyle(board).getPropertyValue("--kanban-ready").trim() === "1";
     const layout = wide && preferKanban ? "kanban" : "list";
     const focusedToggle = layoutToggle === document.activeElement && !wide;
-    layoutToggle.hidden = !wide;
+    if (layoutToggle.hidden !== !wide) layoutToggle.hidden = !wide;
     const isKanban = layout === "kanban";
-    layoutToggle.setAttribute("aria-pressed", String(isKanban));
-    layoutToggle.textContent = isKanban ? t("board.layout.kanban") : t("board.layout.list");
+    const pressed = String(isKanban);
+    if (layoutToggle.getAttribute("aria-pressed") !== pressed) layoutToggle.setAttribute("aria-pressed", pressed);
+    setText(layoutToggle, isKanban ? t("board.layout.kanban") : t("board.layout.list"));
     const toggleHint = isKanban ? t("board.layout.switchToList") : t("board.layout.switchToKanban");
-    layoutToggle.setAttribute("aria-label", toggleHint);
-    layoutToggle.title = toggleHint;
-    if (board.dataset.layout !== layout) {
-      board.dataset.layout = layout;
-      paint();
-    }
+    if (layoutToggle.getAttribute("aria-label") !== toggleHint) layoutToggle.setAttribute("aria-label", toggleHint);
+    if (layoutToggle.title !== toggleHint) layoutToggle.title = toggleHint;
+    const layoutChanged = board.dataset.layout !== layout;
+    if (layoutChanged) board.dataset.layout = layout;
+    if (layoutChanged || force) paint(false, true);
     if (focusedToggle) filterViews.get(filter)?.control.focus({ preventScroll: true });
-    alignPill();
+    if (!layoutChanged && !force) alignPill();
   }
 
-  const observer = typeof ResizeObserver === "function" ? new ResizeObserver(resize) : undefined;
+  const observer = typeof ResizeObserver === "function" ? new ResizeObserver(() => resize()) : undefined;
   observer?.observe(board, { box: "border-box" });
   observer?.observe(filters);
   resize();
 
   return {
-    refreshLocale() { resize(); paint(); },
+    refreshLocale() { resize(true); },
     render(next: BoardState): void {
       if (disposed) return;
       state = next;
       paint();
     },
-    resize,
+    resize() { resize(true); },
     reveal(id: string): void {
       if (disposed) return;
       const task = state.tasks.find((task) => task.id === id);

@@ -218,16 +218,16 @@ await withReadingFixture(async ({ frame, wait, visible, setView, set, click, key
   }
   await resize(1100);
   await shot("member-sidebar");
-  const avatarSelectors = ["#member-mini .avatar-art", ".detail-member-avatar .avatar-art"];
-  await wait(() => frame(selectors => selectors.every(q => shown($(q))), avatarSelectors), "both member avatars");
-  await frame(selectors => { d.defaultView.previousArt = selectors.map(q => [$(q), $(q).firstElementChild]); }, avatarSelectors);
+  const avatarSelector = "#member-mini .avatar-art";
+  await wait(() => frame(q => shown($(q)), avatarSelector), "member header avatar");
+  await frame(q => { d.defaultView.previousArt = [$(q), $(q).firstElementChild]; }, avatarSelector);
   for (const inputTokens of [73, 95]) {
     await writeActivity({ inputTokens });
     await wait(() => frame(n => $(".member-metrics .token-value")?.textContent.startsWith(String(n)), inputTokens), `usage ${inputTokens}`);
-    assert(await frame(selectors => selectors.every((q, i) => {
-      const [art, sprite] = d.defaultView.previousArt[i];
+    assert(await frame(q => {
+      const [art, sprite] = d.defaultView.previousArt;
       return art === $(q) && sprite !== null && sprite === art.firstElementChild;
-    }), avatarSelectors), "poll preserved avatar and artwork nodes");
+    }, avatarSelector), "poll preserved avatar and artwork nodes");
     await checkDraft(message, memberDraft);
   }
   await toggle(member);

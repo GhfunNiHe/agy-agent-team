@@ -197,9 +197,9 @@ describe("actual member continuation evidence", () => {
         ...await importOriginal<typeof import("../src/runtime-control.js")>(), startRuntimeControlServer: start,
       }));
       await import("../src/index.js");
-      expect(start).toHaveBeenCalledOnce();
+      await vi.waitFor(() => expect(start).toHaveBeenCalledOnce());
       await start.mock.results[0]!.value;
-      expect(connect).toHaveBeenCalledOnce();
+      await vi.waitFor(() => expect(connect).toHaveBeenCalledOnce());
 
       const snapshot = await bridge.handleTool("team_ui_get_snapshot", { workspace_root: workspaceRoot, board_id: boardId });
       expect(snapshot.runtime_connected).toBe(true);
@@ -261,6 +261,9 @@ describe("actual member continuation evidence", () => {
           .toMatchObject({ exhausted: expect.arrayContaining(gate.budget_exhausted) });
       }
     } finally {
+      // Drain startup imports even if the wait for a startup call failed, so a
+      // late continuation cannot add listeners or open the handle after cleanup.
+      await vi.dynamicImportSettled();
       for (const [i, [target, event]] of listeners.entries()) {
         for (const listener of target.rawListeners(event)) {
           if (!original[i]!.includes(listener)) target.removeListener(event, listener as () => void);

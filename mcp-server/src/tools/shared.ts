@@ -8,30 +8,33 @@ export const boardFields = {
 };
 export const externalMemberId = z.string().min(5).max(68).describe('Spawned ext:<name>.');
 
-export function describeTool(name: string, description: string, schema: z.ZodObject, readOnly = false): Tool {
+function describeToolInput(schema: z.ZodObject): Tool['inputSchema'] {
   const { $schema: _dialect, ...inputSchema } = z.toJSONSchema(schema, { io: 'input' });
+  return ToolSchema.shape.inputSchema.parse(inputSchema);
+}
+
+export function describeTool(name: string, description: string, schema: z.ZodObject, readOnly = false): Tool {
   return {
-    name, description, inputSchema: ToolSchema.shape.inputSchema.parse(inputSchema),
+    name, description, inputSchema: describeToolInput(schema),
     annotations: { readOnlyHint: readOnly },
   };
 }
 
-export function validateExternal<T>(
-  schema: z.ZodType<T>,
-  args: unknown,
-  hintForIssues?: (issues: readonly z.core.$ZodIssue[]) => string | undefined,
-): T {
-  const parsed = schema.safeParse(args);
-  if (!parsed.success) {
-    // Issue messages can quote arbitrary user input (e.g. unknown JSON keys).
-    const hint = hintForIssues?.(parsed.error.issues);
-    throw new TeamError('TEAM_INVALID_ARGUMENT', 'Invalid external teammate arguments.', {
-      issues: parsed.error.issues.map(({ path, code }) => ({ path: path.map(String), code })),
-      ...(hint === undefined ? {} : { hint }),
-    });
-  }
-  return parsed.data;
+/** Names and annotations are cheap; routing never needs to read the wire schema. */
+export function deferTool(
+  name: string, description: string, schema: z.ZodObject, readOnly = false, meta?: Tool['_meta'],
+): Tool {
+  let input: Tool['inputSchema'] | undefined;
+  return {
+    name, description,
+    get inputSchema() { return input ??= describeToolInput(schema); },
+    set inputSchema(replacement) { input = replacement; },
+    annotations: { readOnlyHint: readOnly },
+    ...(meta === undefined ? {} : { _meta: meta }),
+  };
 }
+
+export { validateExternal } from './validate.js';
 
 interface BoardErrorEnvelope {
   error: { code: string; message: string; details: Record<string, unknown> };

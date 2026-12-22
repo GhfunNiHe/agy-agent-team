@@ -12,8 +12,9 @@
  * directory before any module can resolve a per-user path, so no test can ever
  * touch the real `~/.gemini/config/config.json` or `recent-boards.json`. The one
  * MCP stdio case launches the built server with the same isolated home and a temp
- * working directory. Provider streams are scripted in-process; nothing opens a
- * socket, downloads a package or needs a credential.
+ * working directory. Provider streams are scripted in-process; the cleanup
+ * regression uses only the real loopback runtime-control channel. No external
+ * service or credential is needed.
  */
 import { execFile } from 'node:child_process';
 import {
@@ -24,13 +25,14 @@ import {
   readdirSync,
   realpathSync,
   rmSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { ListRootsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
@@ -40,11 +42,13 @@ import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
 import type { AssistantMessage, TranscriptContext, Usage } from '@earendil-works/pi-ai';
 import type { StreamFn } from '@earendil-works/pi-agent-core';
 
-import { readBoardActivity, updateBoardActivity } from '../src/activity.js';
+import { ACTIVITY_COMPLETED_MS, ACTIVITY_FILE_NAME, readBoardActivity, updateBoardActivity } from '../src/activity.js';
 import { EXTERNAL_MODEL_PROVIDER_ID } from '../src/external/model-factory.js';
 import { ExternalRuntime } from '../src/external/runtime.js';
 import type { MemberSnapshot } from '../src/external/runtime.js';
 import { TranscriptStore } from '../src/external/transcripts.js';
+import { TaskProjection } from '../src/projection.js';
+import { startRuntimeControlServer } from '../src/runtime-control.js';
 import { TaskBoard } from '../src/task-board.js';
 import type { CompactTaskView } from '../src/types.js';
 import {
@@ -437,6 +441,64 @@ describe('board archive and cleanup', () => {
     const unknown = await failureOf(() => archiveBoard(workspace, STATE_DIR, 'missing-board', true));
     expect(unknown.code).toBe('TEAM_INVALID_ARGUMENT');
   });
+
+  it('only replays hidden archived journals when explicitly included', async () => {
+    const workspace = makeTemp('archive-precheck-');
+    const fixtures = [
+      ['archived', '{"archived":true}', '2026-01-03T00:00:00Z'],
+      ['false-marker', '{"archived":false}', '2026-01-01T00:00:00Z'],
+      ['corrupt-marker', '{', '2026-01-02T00:00:00Z'],
+      ['no-marker', undefined, '2026-01-01T00:00:00Z'],
+    ] as const;
+    const archivedDir = join(workspace, STATE_DIR, 'archived');
+    for (const [boardId, marker, updated] of fixtures) {
+      const board = openBoard(workspace, boardId);
+      await board.createTask({ subject: boardId, description: 'scan fixture', caller: 'lead' });
+      await board.close();
+      const directory = join(workspace, STATE_DIR, boardId);
+      utimesSync(join(directory, 'journal.jsonl'), new Date(updated), new Date(updated));
+      if (marker !== undefined) writeFileSync(join(directory, 'archive.json'), marker);
+    }
+    await updateBoardActivity({ workspaceRoot: workspace, stateDir: STATE_DIR, boardId: 'archived' }, (document) => {
+      document.lead_conversation_id = CONVERSATION_ID;
+    });
+    expect(existsSync(join(archivedDir, ACTIVITY_FILE_NAME))).toBe(true);
+
+    const replay = vi.spyOn(TaskProjection.prototype, 'applyLine');
+    try {
+      const visible = await scanWorkspaceBoards(workspace, STATE_DIR, signal());
+      expect(visible.map(({ board_id, task_count, archived }) => [board_id, task_count, archived])).toEqual([
+        ['corrupt-marker', 1, undefined], ['false-marker', 1, undefined], ['no-marker', 1, undefined],
+      ]);
+      expect(pickPreferredBoard(visible)?.board_id).toBe('corrupt-marker');
+      expect(replay.mock.calls).toHaveLength(3);
+      expect(replay.mock.calls.every(([line]) => !line.includes('"subject":"archived"'))).toBe(true);
+
+      replay.mockClear();
+      const all = await scanWorkspaceBoards(workspace, STATE_DIR, signal(), { includeArchived: true });
+      expect(all.map(({ board_id }) => board_id)).toEqual(['archived', 'corrupt-marker', 'false-marker', 'no-marker']);
+      expect(all[0]).toMatchObject({ archived: true, task_count: 1, lead_conversation_id: CONVERSATION_ID });
+      // The visible, unchanged journals were summarized by the first scan.
+      expect(replay.mock.calls).toHaveLength(1);
+      expect(replay.mock.calls[0]?.[0]).toContain('"subject":"archived"');
+    } finally {
+      replay.mockRestore();
+    }
+  });
+
+  it('does not count hidden boards toward the 256-board menu limit', async () => {
+    const workspace = makeTemp('archive-limit-');
+    for (let index = 0; index <= 256; index++) {
+      const directory = join(workspace, STATE_DIR, `board-${index}`);
+      mkdirSync(directory, { recursive: true });
+      writeFileSync(join(directory, 'journal.jsonl'), '');
+      if (index === 0) writeFileSync(join(directory, 'archive.json'), '{"archived":true}');
+    }
+    const visible = await scanWorkspaceBoards(workspace, STATE_DIR, signal());
+    expect(visible).toHaveLength(256);
+    expect(visible.map(({ board_id }) => board_id)).not.toContain('board-0');
+    expect(await scanWorkspaceBoards(workspace, STATE_DIR, signal(), { includeArchived: true })).toHaveLength(256);
+  }, 15_000);
 
   it('archives completed inactive boards and skips unfinished or active ones', async () => {
     const workspace = makeTemp('cleanup-ws-');
@@ -1077,6 +1139,81 @@ function compactView(value: CompactTaskView | { deleted: true }): CompactTaskVie
   if ((value as { deleted?: unknown }).deleted === true) throw new Error('expected a live task, not a delete receipt');
   return value as CompactTaskView;
 }
+
+describe('MCP Apps board cleanup', () => {
+  it('keeps accepted boards with live peers, raw idle members or corrupt activity', async () => {
+    const workspace = makeTemp('mcp-cleanup-');
+    const peerStates = new Map<string, string>([['running-board', 'running'], ['idle-board', 'idle'], ['blocked-board', 'blocked']]);
+    const protectedIds = [...peerStates.keys(), 'corrupt-board', 'damaged-member', 'raw-idle'];
+    const archivedIds = ['finished', 'old-completed'];
+    for (const boardId of [...protectedIds, ...archivedIds]) {
+      const board = openBoard(workspace, boardId);
+      const task = await board.createTask({ subject: 'Finished work', description: 'Accepted before cleanup.', caller: 'lead' });
+      const claimed = await board.updateTask({
+        taskId: task.id, expectedRevision: task.revision, action: 'claim', caller: 'lead', callerRole: 'lead',
+      });
+      await board.updateTask({
+        taskId: claimed.id, expectedRevision: claimed.revision, action: 'complete', caller: 'lead', callerRole: 'lead', output: 'checks passed',
+      });
+      await board.close();
+    }
+    writeFileSync(join(workspace, STATE_DIR, 'corrupt-board', ACTIVITY_FILE_NAME), '{');
+    writeFileSync(join(workspace, STATE_DIR, 'damaged-member', ACTIVITY_FILE_NAME), JSON.stringify({
+      members: [{ kind: 'external', state: 'coding' }],
+    }));
+    const oldAt = new Date(Date.now() - 2 * ACTIVITY_COMPLETED_MS).toISOString();
+    for (const boardId of ['old-completed', 'raw-idle']) {
+      const completed = boardId === 'old-completed';
+      await updateBoardActivity({ workspaceRoot: workspace, stateDir: STATE_DIR, boardId }, (document) => {
+        document.members.push({
+          member_id: completed ? 'ext:worker' : 'native-worker',
+          label: 'Worker',
+          kind: completed ? 'external' : 'native',
+          role: 'worker',
+          state: completed ? 'completed' : 'idle',
+          state_at: oldAt,
+          updated_at: oldAt,
+          logs: [],
+        });
+      });
+    }
+    for (const boardId of peerStates.keys()) {
+      expect(existsSync(join(workspace, STATE_DIR, boardId, ACTIVITY_FILE_NAME))).toBe(false);
+    }
+
+    // The Apps tool runs in the child MCP process. Only this parent process's
+    // real loopback descriptor reports the live members; there is no activity fallback.
+    const peer = await startRuntimeControlServer({
+      home, workspaceRoot: workspace, stateDir: STATE_DIR, version: '1.0.0',
+      handler: async () => ({}),
+      describe: (query) => {
+        const boardId = query.boardId;
+        const status = boardId === undefined ? undefined : peerStates.get(boardId);
+        if (boardId === undefined || status === undefined) return undefined;
+        return { board_id: boardId, workspace_root: workspace, members: [{ member_id: 'ext:peer', status }] };
+      },
+    });
+    try {
+      const client = await connectMcp(home, { roots: [workspace], uiHost: true });
+      const opened = await client.callTool({
+        name: 'team_ui_open', arguments: { workspace_root: workspace, board_id: 'finished' },
+      });
+      expect(opened.isError).not.toBe(true);
+      const viewToken = opened._meta?.view_token;
+      expect(typeof viewToken).toBe('string');
+      const result = await client.callTool({ name: 'team_ui_boards_cleanup', arguments: { view_token: viewToken } });
+      expect(result.isError).not.toBe(true);
+      const cleanup = structured(result);
+      expect(cleanup).toMatchObject({ archived: expect.arrayContaining(archivedIds), skipped: expect.arrayContaining(protectedIds) });
+      expect(cleanup.archived).toHaveLength(archivedIds.length);
+      expect(cleanup.skipped).toHaveLength(protectedIds.length);
+      for (const boardId of archivedIds) expect(existsSync(join(workspace, STATE_DIR, boardId, 'archive.json'))).toBe(true);
+      for (const boardId of protectedIds) expect(existsSync(join(workspace, STATE_DIR, boardId, 'archive.json'))).toBe(false);
+    } finally {
+      await peer.close();
+    }
+  });
+});
 
 describe('MCP settings tools default to the global scope', () => {
   it('reads and writes global settings when scope is omitted', async () => {

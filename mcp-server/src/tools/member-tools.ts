@@ -8,7 +8,7 @@ import { MAX_MODEL_ALIAS_LENGTH, TURN_REASONING_EFFORTS, WORKSPACE_TOOL_NAMES } 
 import { readWakeConsumerHealth, type WakeConsumerHealth, type WakeEvent } from '../wake-queue.js';
 import { rememberBoard, unarchiveBoardIfArchived } from '../ui/board-recovery.js';
 import { TeamError } from '../types.js';
-import { boardFields, describeTool, externalMemberId, validateExternal } from './shared.js';
+import { boardFields, deferTool, externalMemberId, validateExternal } from './shared.js';
 import type { ToolContext } from './context.js';
 
 const externalSpawnArgs = z.strictObject({
@@ -63,14 +63,14 @@ const EXTERNAL_WAIT_DESCRIPTION = [
 ].join(' ');
 
 export const externalTools = [
-  describeTool('team_external_list_models', 'List model aliases without credentials.', externalListModelsArgs, true),
-  describeTool('team_external_spawn', 'Start a background member with approved model and tools only.', externalSpawnArgs),
-  describeTool('team_external_message', 'Steer or wake a member. Supply message or continue_turns, not both.', externalMessageArgs),
-  describeTool('team_external_status', 'Read member status, usage and summary.', externalStatusArgs, true),
-  describeTool('team_external_wait', EXTERNAL_WAIT_DESCRIPTION, externalWaitArgs, true),
-  describeTool('team_external_kill', 'Abort a member; clean its worktree if safe.', externalKillArgs),
+  deferTool('team_external_list_models', 'List model aliases without credentials.', externalListModelsArgs, true),
+  deferTool('team_external_spawn', 'Start a background member with approved model and tools only.', externalSpawnArgs),
+  deferTool('team_external_message', 'Steer or wake a member. Supply message or continue_turns, not both.', externalMessageArgs),
+  deferTool('team_external_status', 'Read member status, usage and summary.', externalStatusArgs, true),
+  deferTool('team_external_wait', EXTERNAL_WAIT_DESCRIPTION, externalWaitArgs, true),
+  deferTool('team_external_kill', 'Abort a member; clean its worktree if safe.', externalKillArgs),
 ];
-export const nativeBindTool = describeTool('team_native_bind', 'Lead: bind a native conversation to its board identity for hooks.', nativeBindArgs);
+export const nativeBindTool = deferTool('team_native_bind', 'Lead: bind a native conversation to its board identity for hooks.', nativeBindArgs);
 
 /**
  * Sidecar wake state for one board. Being configured and bound to a Lead is

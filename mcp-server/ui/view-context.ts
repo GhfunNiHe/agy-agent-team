@@ -92,6 +92,51 @@ interface ToolCallReply {
   _meta?: Record<string, unknown>;
 }
 
+type SnapshotLookup<T> = { ref: readonly T[] } & (
+  | { immutable: true; byId: Map<string, T> }
+  | { immutable: false }
+);
+
+type SnapshotLookups = { nodes?: SnapshotLookup<UiNode>; tasks?: SnapshotLookup<UiTask> };
+const snapshotLookups = new WeakMap<UiSnapshotView, SnapshotLookups>();
+
+function lookupFor(snapshot: UiSnapshotView): SnapshotLookups {
+  let cache = snapshotLookups.get(snapshot);
+  if (!cache) snapshotLookups.set(snapshot, cache = {});
+  return cache;
+}
+
+function indexItems<T extends { id: string }>(ref: readonly T[]): SnapshotLookup<T> {
+  const mutable = { ref, immutable: false } as const;
+  if (!Object.isFrozen(ref)) return mutable;
+
+  const byId = new Map<string, T>();
+  const { length } = ref;
+  for (let i = 0; i < length; i += 1) {
+    // Freeze alone can leave accessors or inherited values that are still
+    // changeable. Prove that each slot and ID is an own, locked data property.
+    const slot = Object.getOwnPropertyDescriptor(ref, i);
+    if (slot?.writable !== false || slot.configurable !== false) return mutable;
+    const item = slot.value as T;
+    const desc = Object.getOwnPropertyDescriptor(item, "id");
+    if (desc?.writable !== false || desc.configurable !== false || typeof desc.value !== "string") return mutable;
+    if (!byId.has(desc.value)) byId.set(desc.value, item);
+  }
+  return { ref, immutable: true, byId };
+}
+
+function findIndexed<T extends { id: string }>(
+  ref: readonly T[], id: string, index: SnapshotLookup<T> | undefined, store: (next: SnapshotLookup<T>) => void,
+): T | null {
+  if (index?.ref !== ref) {
+    index = indexItems(ref);
+    store(index);
+  }
+  if (index.immutable) return index.byId.get(id) ?? null;
+  for (const item of ref) if (item.id === id) return item;
+  return null;
+}
+
 /** The coordinator creates one context per mounted board. Views receive their cross-view actions separately. */
 export function createViewContext() {
   const state = {
@@ -347,16 +392,16 @@ export function createViewContext() {
     if (!id) return null;
     const snapshot = state.snapshot;
     if (!snapshot) return null;
-    for (const node of snapshot.nodes) if (node.id === id) return node;
-    return null;
+    const cache = lookupFor(snapshot);
+    return findIndexed(snapshot.nodes, id, cache.nodes, index => { cache.nodes = index; });
   }
 
   function findTask(id: string | null): UiTask | null {
     if (!id) return null;
     const snapshot = state.snapshot;
     if (!snapshot) return null;
-    for (const task of snapshot.tasks) if (task.id === id) return task;
-    return null;
+    const cache = lookupFor(snapshot);
+    return findIndexed(snapshot.tasks, id, cache.tasks, index => { cache.tasks = index; });
   }
 
   return { state, elements, app, callServerTool, sendHostMessage, announce, showToast, avatarFor, findNode, findTask };

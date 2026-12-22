@@ -372,9 +372,37 @@ function checkReviewHistory(value: unknown): ReviewHistoryEntry[] {
   return rows;
 }
 
+// Validated tasks and plans contain only acyclic JSON values and never change
+// in place. Freeze the new value once before sharing it with readers and forks.
+function freezeProjectionValue<T>(value: T): T {
+  if (value !== null && typeof value === "object") {
+    for (const child of Object.values(value)) freezeProjectionValue(child);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+function readonlyTaskMap(map: Map<string, TeamTask>): ReadonlyMap<string, TeamTask> {
+  const view: ReadonlyMap<string, TeamTask> = {
+    get size() { return map.size; },
+    get: map.get.bind(map),
+    has: map.has.bind(map),
+    entries: map.entries.bind(map),
+    keys: map.keys.bind(map),
+    values: map.values.bind(map),
+    [Symbol.iterator]: map[Symbol.iterator].bind(map),
+    forEach(callback, thisArg) {
+      map.forEach((task, id) => callback.call(thisArg, task, id, view));
+    },
+  };
+  return Object.freeze(view);
+}
+
 export class TaskProjection {
   readonly boardId: string;
-  private readonly taskMap = new Map<string, TeamTask>();
+  private taskMap = new Map<string, TeamTask>();
+  private taskMapShared = false;
+  private taskMapView: ReadonlyMap<string, TeamTask> | undefined;
   private readonly transitions: TaskTransition[] = [];
   private nextTaskNumberValue = 1;
   private linesAppliedValue = 0;
@@ -386,11 +414,13 @@ export class TaskProjection {
   }
 
   get tasks(): ReadonlyMap<string, TeamTask> {
-    return this.taskMap;
+    this.taskMapShared = true;
+    return this.taskMapView ??= readonlyTaskMap(this.taskMap);
   }
 
-  get taskTransitions(): readonly TaskTransition[] {
-    return this.transitions;
+  /** A detached, caller-owned timeline, including independently mutable events. */
+  get taskTransitions(): TaskTransition[] {
+    return this.transitions.map((event) => ({ ...event }));
   }
 
   get plan(): TeamPlan | null {
@@ -409,43 +439,19 @@ export class TaskProjection {
     return this.corruptionValue;
   }
 
-  /** Deep-clone current projection state for dry-run validation before disk append. */
+  /** Fork for dry-run validation. Only the first task change copies the map. */
   clone(): TaskProjection {
     const copy = new TaskProjection(this.boardId);
-    for (const [id, task] of this.taskMap) {
-      copy.taskMap.set(id, {
-        ...task,
-        blockedBy: [...task.blockedBy],
-        writeScopes: [...task.writeScopes],
-        ...(task.handoff === undefined ? {} : { handoff: { ...task.handoff } }),
-        ...(task.artifact_paths === undefined ? {} : { artifact_paths: [...task.artifact_paths] }),
-        ...(task.artifactSources === undefined ? {} : { artifactSources: task.artifactSources.map((source) => ({ ...source })) }),
-        ...(task.artifactHistory === undefined ? {} : {
-          artifactHistory: task.artifactHistory.map((entry) => ({
-            ...entry,
-            artifact_paths: [...entry.artifact_paths],
-            ...(entry.sources === undefined ? {} : { sources: entry.sources.map((source) => ({ ...source })) }),
-          })),
-        }),
-        ...(task.reviewHistory === undefined ? {} : { reviewHistory: task.reviewHistory.map((entry) => ({ ...entry })) }),
-      });
-    }
-    for (const transition of this.transitions) {
-      copy.transitions.push({ ...transition });
-    }
+    this.taskMapShared = true;
+    copy.taskMap = this.taskMap;
+    copy.taskMapShared = true;
+    copy.taskMapView = this.taskMapView;
+    // Only the private arrays mutate; events are detached when exposed.
+    copy.transitions.push(...this.transitions);
     copy.nextTaskNumberValue = this.nextTaskNumberValue;
     copy.linesAppliedValue = this.linesAppliedValue;
     copy.corruptionValue = this.corruptionValue === null ? null : { ...this.corruptionValue };
-    copy.planValue = this.planValue === null
-      ? null
-      : {
-          ...this.planValue,
-          tasks: this.planValue.tasks.map((item) => ({
-            ...item,
-            blockedBy: [...item.blockedBy],
-            writeScopes: [...item.writeScopes],
-          })),
-        };
+    copy.planValue = this.planValue;
     return copy;
   }
 
@@ -817,13 +823,18 @@ export class TaskProjection {
 
   private commit(task: TeamTask, previous: TeamTask | undefined, graphChanged: boolean): void {
     void graphChanged;
-    this.taskMap.set(task.id, task);
+    if (this.taskMapShared) {
+      this.taskMap = new Map(this.taskMap);
+      this.taskMapShared = false;
+      this.taskMapView = undefined;
+    }
+    this.taskMap.set(task.id, freezeProjectionValue(task));
     if (previous === undefined) this.nextTaskNumberValue += 1;
   }
 
   private commitPlan(plan: TeamPlan, tasks: readonly TeamTask[]): void {
     for (const task of tasks) this.commit(task, undefined, true);
-    this.planValue = plan;
+    this.planValue = freezeProjectionValue(plan);
   }
 
   private checkPlanKey(value: unknown, field: string): string {

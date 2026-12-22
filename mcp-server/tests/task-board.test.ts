@@ -1,12 +1,13 @@
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { MAX_DESCRIPTION_LENGTH, MAX_SUBJECT_LENGTH } from '../src/task-view';
+import { MAX_DESCRIPTION_LENGTH, MAX_SUBJECT_LENGTH, createTaskViewIndex, toCompactTaskView, toIndexedCompactTaskView } from '../src/task-view';
 import { TaskBoard } from '../src/task-board';
 import { DEFAULT_VERIFY_MAX_FAILURES, DEFAULT_VERIFY_TIMEOUT_SECONDS, TeamError } from '../src/types';
-import type { CompactTaskView } from '../src/types';
+import type { CompactTaskView, TeamTask } from '../src/types';
 
 type BoardOptions = ConstructorParameters<typeof TaskBoard>[0];
 
@@ -937,6 +938,88 @@ describe('write scopes', () => {
     });
     const afterCompletion = await board.getTask({ taskId: rival.id });
     expect(afterCompletion.write_scope_overlaps).toBeUndefined();
+  });
+});
+
+describe('shared task-view index', () => {
+  it('matches every field of the per-task path on 256 tasks with dense overlaps', () => {
+    const at = '2026-01-01T00:00:00.000Z';
+    const statuses = ['deleted', 'interrupted', 'blocked', 'pending', 'in_progress',
+      'in_progress', 'in_progress', 'in_progress'] as const;
+    const tasks = Array.from({ length: 256 }, (_, index): TeamTask => {
+      const n = index + 1;
+      const status = n <= 2 ? 'completed' : statuses[n % statuses.length]!;
+      const writeScopes = n % 16 === 6 ? ['src/sharedness'] : n % 16 === 7 ? []
+        : n === 3 ? ['src/shared', 'src/shared/parser.ts']
+          : n % 2 === 0 ? ['src/shared', 'src/shared/lexer.ts', 'notes']
+            : ['src/shared/parser.ts', 'Src/Shared', 'src/shared/parser.ts', 'SRC/shared', 'src/sharedness'];
+      const blockedBy = n === 3 ? ['task-1'] : n === 11 ? ['task-2']
+        : n === 19 ? ['task-8'] : n === 27 ? ['task-1', 'task-257'] : [];
+      return {
+        id: `task-${n}`,
+        subject: `Task ${n}`,
+        description: `Details for task ${n}`,
+        revision: n,
+        status,
+        ownerId: status === 'in_progress' ? `worker-${n}` : null,
+        ownerName: status === 'in_progress' && n % 2 !== 0 ? `Worker ${n}` : null,
+        blockedBy,
+        writeScopes,
+        createdAt: at,
+        updatedAt: at,
+        ...(n === 2 ? { reviewModel: 'reviewer' } : {}),
+      };
+    });
+    const visible = tasks.filter((task) => task.status !== 'deleted');
+    // Deliberately out of numeric order: overlap warning ordering must not depend on insertion.
+    const allTasks = [...tasks].reverse();
+    const legacyStart = performance.now();
+    const legacy = visible.map((task) => toCompactTaskView(task, allTasks));
+    const legacyMs = performance.now() - legacyStart;
+    const indexedStart = performance.now();
+    const index = createTaskViewIndex(allTasks);
+    const indexed = visible.map((task) => toIndexedCompactTaskView(task, index));
+    const indexedMs = performance.now() - indexedStart;
+
+    expect(indexed).toStrictEqual(legacy);
+    const view = (n: number) => indexed.find((task) => task.id === `task-${n}`);
+    expect(view(3)?.ready).toBe(true);
+    expect(view(11)?.ready).toBe(false); // Completed, but not accepted.
+    expect(view(19)?.ready).toBe(false); // Deleted blocker.
+    expect(view(27)?.ready).toBe(false); // Missing blocker.
+    const warnings = view(3)?.write_scope_overlaps;
+    expect(warnings).toHaveLength(96);
+    expect(warnings?.slice(0, 2)).toStrictEqual([
+      { taskId: 'task-4', owner: 'worker-4', overlappingScopes: ['src/shared', 'src/shared/lexer.ts'] },
+      { taskId: 'task-5', owner: 'Worker 5', overlappingScopes: ['src/shared/parser.ts', 'Src/Shared', 'SRC/shared'] },
+    ]);
+    expect(warnings?.map((warning) => warning.taskId)).not.toContain('task-6'); // Not a slash-delimited match.
+    expect(view(5)?.write_scope_overlaps?.map((warning) => warning.taskId)).not.toContain('task-5');
+    expect(indexed.filter((task) => task.status !== 'pending' && task.status !== 'in_progress')
+      .every((task) => task.write_scope_overlaps === undefined)).toBe(true);
+    console.info(`256-task compact views: legacy ${legacyMs.toFixed(2)} ms; shared index (including build) ${indexedMs.toFixed(2)} ms`);
+  });
+
+  it('uses the whole board as overlap candidates for filtered list pages and snapshots', async () => {
+    const { board } = createWorkspaceBoard();
+    const createScoped = (subject: string, writeScopes: string[]) => board.createTask({ subject, description: subject, writeScopes });
+    const first = await claimTask(board, await createScoped('first', ['src/shared/foo.ts', 'src']), 'alice');
+    const second = await claimTask(board, await createScoped('second', ['src/shared/foo.ts']), 'bob');
+    const pending = await createScoped('pending', ['SRC/shared']);
+    const removed = await createScoped('removed', ['src']);
+    await board.updateTask({
+      taskId: removed.id, expectedRevision: removed.revision, action: 'delete', caller: 'lead', callerRole: 'lead',
+    });
+    const expected = [
+      { taskId: first.id, owner: 'alice', overlappingScopes: ['src/shared/foo.ts', 'src'] },
+      { taskId: second.id, owner: 'bob', overlappingScopes: ['src/shared/foo.ts'] },
+    ];
+
+    const page = await board.listTasks({ status: 'pending', limit: 1 });
+    expect(page).toMatchObject({ total: 1, next_cursor: null, tasks: [{ id: pending.id, write_scope_overlaps: expected }] });
+    const snapshot = await board.readSnapshot();
+    expect(snapshot.tasks.map((task) => task.id)).toStrictEqual([first.id, second.id, pending.id]);
+    expect(snapshot.tasks[2]?.write_scope_overlaps).toStrictEqual(expected);
   });
 });
 

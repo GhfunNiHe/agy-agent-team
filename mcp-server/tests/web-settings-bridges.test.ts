@@ -67,7 +67,8 @@ describe('Web settings bridge credential authorization (no transport)', () => {
         if (entry === 'Sidecar') return sidecar.handleTool(name, { ...rootArgs, scope: 'global', ...args });
         const result = await dispatchUiTool(name, { view_token: token, scope: 'global', ...args }, signal);
         expect(result.isError).not.toBe(true);
-        expect(JSON.stringify(result.content)).not.toContain(DRAFT.id);
+        expect(result.content).toEqual([{ type: 'text', text: JSON.stringify(result.structuredContent) }]);
+        expect(JSON.stringify(result)).not.toContain(SECRET);
         return result.structuredContent;
       };
       for (const [suffix, args] of [['test', { draft: DRAFT }], ['save', { change: { provider: DRAFT } }]] as const) {

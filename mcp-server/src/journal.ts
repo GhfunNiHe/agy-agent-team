@@ -1,13 +1,33 @@
+import { createHash, type Hash } from "node:crypto";
 import * as nodeFs from "node:fs";
 import * as path from "node:path";
 import lockfile from "proper-lockfile";
 import { normalizeBoardId, TeamError, type TaskTransition, type TeamPlan, type TeamTask } from "./types.js";
 import { TaskProjection } from "./projection.js";
 
+export const TASK_JOURNAL_FILE_NAME = "journal.jsonl";
+
+/** Shared by task transactions and archive cleanup. Never creates the journal itself. */
+export function acquireTaskJournalLock(
+  journalPath: string, options: Pick<lockfile.LockOptions, "fs" | "onCompromised" | "retries"> = {},
+): Promise<() => Promise<void>> {
+  return lockfile.lock(journalPath, {
+    realpath: false,
+    stale: 10_000,
+    retries: { retries: 10, factor: 1.2, minTimeout: 20, maxTimeout: 200 },
+    ...options,
+  });
+}
+
 export interface JournalFileStat {
   size: number;
   mtimeMs: number;
+  mtimeNs?: bigint;
+  ctimeNs?: bigint;
+  dev?: number;
   ino?: number;
+  /** Windows file IDs can exceed Number.MAX_SAFE_INTEGER. */
+  inoBigInt?: bigint;
   /** Optional entry type so callers can reject symlinks without following them. */
   kind?: "file" | "directory" | "symlink" | "other";
 }
@@ -20,8 +40,8 @@ export interface JournalFs {
   exists(filePath: string): boolean;
   mkdirp(dirPath: string): void;
   ensureFile(filePath: string): void;
-  /** Read decoded UTF-8 from a byte offset. */
-  readFrom(filePath: string, position: number, length: number): string;
+  /** Read decoded UTF-8 from a byte offset; native optimistic reads pin `observed` to the descriptor. */
+  readFrom(filePath: string, position: number, length: number, observed?: JournalFileStat): string;
   appendAll(filePath: string, data: string): void;
   fsync(filePath: string): void;
 }
@@ -39,15 +59,22 @@ export interface NodeJournalFsOptions {
   readSync?: JournalReadSync;
 }
 
+function journalFileStat(stat: nodeFs.BigIntStats): JournalFileStat {
+  return {
+    size: Number(stat.size),
+    mtimeMs: Number(stat.mtimeNs) / 1_000_000,
+    mtimeNs: stat.mtimeNs,
+    ctimeNs: stat.ctimeNs,
+    dev: Number(stat.dev),
+    ino: Number(stat.ino),
+    inoBigInt: stat.ino,
+    kind: stat.isSymbolicLink() ? "symlink" : stat.isDirectory() ? "directory" : stat.isFile() ? "file" : "other",
+  };
+}
+
 function lstatJournalPath(filePath: string): JournalFileStat | null {
   try {
-    const stat = nodeFs.lstatSync(filePath);
-    return {
-      size: stat.size,
-      mtimeMs: stat.mtimeMs,
-      ino: stat.ino,
-      kind: stat.isSymbolicLink() ? "symlink" : stat.isDirectory() ? "directory" : stat.isFile() ? "file" : "other",
-    };
+    return journalFileStat(nodeFs.lstatSync(filePath, { bigint: true }));
   } catch (error) {
     if ((error as { code?: string }).code === "ENOENT") return null;
     throw error;
@@ -60,13 +87,7 @@ export function createNodeJournalFs(options: NodeJournalFsOptions = {}): Journal
   );
   return {
     stat(filePath) {
-      const stat = nodeFs.statSync(filePath);
-      return {
-        size: stat.size,
-        mtimeMs: stat.mtimeMs,
-        ino: stat.ino,
-        kind: stat.isSymbolicLink() ? "symlink" : stat.isDirectory() ? "directory" : stat.isFile() ? "file" : "other",
-      };
+      return journalFileStat(nodeFs.statSync(filePath, { bigint: true }));
     },
     lstat: lstatJournalPath,
     exists(filePath) {
@@ -84,9 +105,16 @@ export function createNodeJournalFs(options: NodeJournalFsOptions = {}): Journal
       const fd = nodeFs.openSync(filePath, "a");
       nodeFs.closeSync(fd);
     },
-    readFrom(filePath, position, length) {
-      const fd = nodeFs.openSync(filePath, "r");
+    readFrom(filePath, position, length, observed) {
+      const fd = nodeFs.openSync(filePath, observed === undefined ? "r" :
+        nodeFs.constants.O_RDONLY | (nodeFs.constants.O_NOFOLLOW ?? 0) | (nodeFs.constants.O_NONBLOCK ?? 0));
       try {
+        const verifyObservation = () => {
+          if (observed !== undefined && !sameObservation(observed, journalFileStat(nodeFs.fstatSync(fd, { bigint: true })))) {
+            throw new Error("journal changed during optimistic read");
+          }
+        };
+        verifyObservation();
         const buffer = Buffer.alloc(length);
         let offset = 0;
         while (offset < length) {
@@ -94,6 +122,7 @@ export function createNodeJournalFs(options: NodeJournalFsOptions = {}): Journal
           if (read <= 0) break;
           offset += read;
         }
+        verifyObservation();
         return buffer.subarray(0, offset).toString("utf8");
       } finally {
         nodeFs.closeSync(fd);
@@ -133,7 +162,20 @@ export interface JournalTransaction {
   append(entry: string): void;
 }
 
-type JournalPresence = "present" | "missing" | "lock-only";
+interface JournalReadView {
+  readonly tasks: ReadonlyMap<string, TeamTask>;
+  readonly plan: TeamPlan | null;
+  /** A detached array and events; the callback may return or mutate them. */
+  readonly taskTransitions: TaskTransition[];
+}
+
+type JournalInspection =
+  | { presence: "present"; journal: JournalFileStat; locked: boolean }
+  | { presence: "missing"; lockParentExists: boolean }
+  | { presence: "lock-only" };
+
+// Cover coarse filesystem timestamps as well as near-simultaneous rewrites.
+const TIMESTAMP_SETTLE_MS = 2_000;
 
 export class TaskJournal {
   readonly workspaceRoot: string;
@@ -147,6 +189,10 @@ export class TaskJournal {
   private prepared = false;
   private corruptionState: { line?: number; reason: string } | null = null;
   private lastStat: JournalFileStat | null = null;
+  private lastStatReusable = false;
+  // Native files only. Keep the replay fingerprint incremental, and compare
+  // bytes under the lock if an equal-length observation could alias a rewrite.
+  private fingerprint: Hash | null;
   private queue: Promise<void> = Promise.resolve();
 
   constructor(options: TaskJournalOptions) {
@@ -163,8 +209,9 @@ export class TaskJournal {
     if (!fromRoot || fromRoot === ".." || fromRoot.startsWith(`..${path.sep}`) || path.isAbsolute(fromRoot)) {
       throw new TeamError("TEAM_INVALID_ARGUMENT", "state_dir must stay inside workspace_root", { field: "state_dir" });
     }
-    this.journalPath = path.join(this.stateDir, this.boardId, "journal.jsonl");
+    this.journalPath = path.join(this.stateDir, this.boardId, TASK_JOURNAL_FILE_NAME);
     this.fs = options.fs ?? createNodeJournalFs();
+    this.fingerprint = options.fs === undefined ? createHash("sha256") : null;
     this.projection = new TaskProjection(this.boardId);
   }
 
@@ -178,27 +225,67 @@ export class TaskJournal {
   }
 
   /** Read the projection without ever preparing or recreating the journal. */
-  read<T>(callback: (view: Pick<JournalTransaction, "tasks" | "plan">) => T | Promise<T>): Promise<T> {
+  read<T>(callback: (view: JournalReadView) => T | Promise<T>): Promise<T> {
     return this.enqueue(async () => {
       const lstat = this.fs.lstat?.bind(this.fs) ?? lstatJournalPath;
-      let presence = this.assertSafePaths(lstat);
-      if (this.prepared && presence !== "present") this.corrupt("journal file disappeared");
+      let inspection = this.assertSafePaths(lstat);
       // A first writer may have created the journal between the journal and lock checks.
-      if (presence === "lock-only" && this.assertSafePaths(lstat) === "present") {
-        presence = "present";
+      if (inspection?.presence === "lock-only") {
+        if (this.prepared) this.corrupt("journal file disappeared");
+        const retry = this.assertSafePaths(lstat);
+        if (retry?.presence === "present") inspection = retry;
       }
-      const project = () => callback({ tasks: this.projection.tasks, plan: this.projection.plan });
-      if (presence !== "present") {
-        if (presence === "missing") return project();
+      const project = () => callback({
+        tasks: this.projection.tasks,
+        plan: this.projection.plan,
+        taskTransitions: this.projection.taskTransitions,
+      });
+      if (inspection?.presence === "present") {
+        // Even an existing zero-byte journal must not be treated as new if it later disappears.
+        this.prepared = true;
+        if (!inspection.locked && this.tryReadUnlocked(inspection.journal, lstat)) return project();
+      } else if (!this.prepared) {
+        if (inspection?.presence === "missing") return project();
         throw new TeamError("TEAM_TASK_PERSISTENCE_UNCONFIRMED", "journal lock exists without a journal", {
           path: this.journalPath,
           phase: "lock",
         });
       }
-      // Even an existing zero-byte journal must not be treated as new if it later disappears.
-      this.prepared = true;
       return this.runLocked(project, lstat);
     });
+  }
+
+  private tryReadUnlocked(observed: JournalFileStat, lstat: NonNullable<JournalFs["lstat"]>): boolean {
+    const previous = this.lastStat;
+    if (!hasFileIdentity(observed) || (previous !== null
+      && (!hasFileIdentity(previous) || !sameJournalFile(previous, observed)))) return false;
+    const settled = timestampSettled(observed);
+    if (observed.size === this.offset) {
+      // Custom stat/read seams remain authoritative for equal-length reads.
+      return settled && this.lastStatReusable && previous !== null && sameObservation(previous, observed);
+    }
+    if (observed.size < this.offset) return false;
+
+    try {
+      // Cross-check an injected stat seam, too. The default reads additionally
+      // verify the open descriptor before and after reading the bytes.
+      if (!sameObservation(observed, this.fs.stat(this.journalPath))) return false;
+      const length = observed.size - this.offset;
+      const tail = this.fs.readFrom(this.journalPath, this.offset, length, observed);
+      if (Buffer.byteLength(tail, "utf8") !== length || !tail.endsWith("\n")) return false;
+      const dryRun = this.projection.clone();
+      for (const entry of tail.slice(0, -1).split("\n")) dryRun.applyLine(entry);
+      const after = this.assertSafePaths(lstat);
+      if (after?.presence !== "present" || after.locked || !sameObservation(observed, after.journal)) return false;
+      this.fingerprint?.update(tail, "utf8");
+      this.projection = dryRun;
+      this.offset = observed.size;
+      this.rememberStat(observed, settled);
+      return true;
+    } catch {
+      // Only locked replay may decide whether a speculative failure is corruption.
+      return false;
+    }
   }
 
   private enqueue<T>(run: () => Promise<T>): Promise<T> {
@@ -261,14 +348,22 @@ export class TaskJournal {
   }
 
   private async runLocked<T>(callback: () => T | Promise<T>, lstat?: JournalFs["lstat"]): Promise<T> {
+    if (lstat !== undefined) {
+      // Speculation may have raced a path replacement. Recheck before using
+      // proper-lockfile, not only after it has touched the lock path.
+      const inspection = this.assertSafePaths(lstat);
+      if (inspection?.presence === "missing" && !inspection.lockParentExists) {
+        this.corrupt("journal file disappeared");
+      }
+    }
     let release: (() => Promise<void>) | undefined;
     try {
-      release = await lockfile.lock(this.journalPath, {
-        realpath: false,
-        stale: 10_000,
-        retries: { retries: 10, factor: 1.2, minTimeout: 20, maxTimeout: 200 },
-      });
+      release = await acquireTaskJournalLock(this.journalPath);
     } catch (error) {
+      if (lstat !== undefined && (error as { code?: string }).code === "ENOENT"
+        && this.assertSafePaths(lstat)?.presence === "missing") {
+        this.corrupt("journal file disappeared");
+      }
       throw new TeamError("TEAM_TASK_PERSISTENCE_UNCONFIRMED", "journal lock could not be acquired", {
         path: this.journalPath,
         phase: "lock",
@@ -278,8 +373,9 @@ export class TaskJournal {
 
     let transactionError: unknown;
     try {
-      this.assertSafePaths(lstat);
-      this.refreshLocked();
+      const inspection = this.assertSafePaths(lstat);
+      if (lstat !== undefined && inspection?.presence !== "present") this.corrupt("journal file disappeared");
+      this.refreshLocked(lstat !== undefined);
       return await callback();
     } catch (error) {
       transactionError = error;
@@ -299,7 +395,7 @@ export class TaskJournal {
     }
   }
 
-  private assertSafePaths(lstat = this.fs.lstat?.bind(this.fs)): JournalPresence | undefined {
+  private assertSafePaths(lstat = this.fs.lstat?.bind(this.fs)): JournalInspection | undefined {
     this.throwIfCorrupt();
     if (lstat === undefined) return;
     const reject = (target: string, reason: string): never => {
@@ -315,7 +411,7 @@ export class TaskJournal {
       for (const segment of path.relative(this.workspaceRoot, boardDir).split(path.sep)) {
         current = path.join(current, segment);
         const entry = lstat(current);
-        if (entry === null) return "missing";
+        if (entry === null) return { presence: "missing", lockParentExists: false };
         if (entry.kind !== undefined && entry.kind !== "directory") {
           reject(current, "journal directory components must be real directories");
         }
@@ -329,7 +425,8 @@ export class TaskJournal {
       if (lock?.kind !== undefined && lock.kind !== "directory") {
         reject(lockPath, "journal lock must be a real directory");
       }
-      return journal !== null ? "present" : lock !== null ? "lock-only" : "missing";
+      if (journal !== null) return { presence: "present", journal, locked: lock !== null };
+      return lock !== null ? { presence: "lock-only" } : { presence: "missing", lockParentExists: true };
     } catch (error) {
       if (error instanceof TeamError) throw error;
       throw new TeamError("TEAM_TASK_PERSISTENCE_UNCONFIRMED", "journal path could not be checked", {
@@ -362,7 +459,7 @@ export class TaskJournal {
   }
 
   /** Replay journal growth under the cross-process lock. */
-  private refreshLocked(): void {
+  private refreshLocked(reading = false): void {
     this.throwIfCorrupt();
 
     let stat: JournalFileStat;
@@ -381,6 +478,7 @@ export class TaskJournal {
     }
 
     const previous = this.lastStat;
+    const settled = timestampSettled(stat);
     if (previous !== null && !sameJournalFile(previous, stat)) {
       this.corrupt("journal file was replaced");
     }
@@ -389,24 +487,25 @@ export class TaskJournal {
     }
     if (stat.size === this.offset) {
       // A same-length change cannot be an append; it is external tampering.
-      if (previous !== null && stat.mtimeMs !== previous.mtimeMs) {
+      if (previous !== null && (stat.mtimeMs !== previous.mtimeMs
+        || (stat.mtimeNs !== undefined && previous.mtimeNs !== undefined && stat.mtimeNs !== previous.mtimeNs))) {
         this.corrupt("journal changed without growing");
       }
-      this.lastStat = stat;
+      if (previous !== null && this.fingerprint !== null) {
+        if (stat.ctimeNs !== previous.ctimeNs || (reading && (!this.lastStatReusable || !settled))) {
+          this.verifyFingerprint();
+        } else if (!this.lastStatReusable) {
+          // A write transaction keeps the existing baseline; only a verified
+          // read can promote a recent observation to the fast path.
+          return;
+        }
+      }
+      this.rememberStat(stat, settled);
       return;
     }
 
     const length = stat.size - this.offset;
-    let tail: string;
-    try {
-      tail = this.fs.readFrom(this.journalPath, this.offset, length);
-    } catch (error) {
-      throw new TeamError("TEAM_TASK_PERSISTENCE_UNCONFIRMED", "journal could not be read", {
-        path: this.journalPath,
-        phase: "read",
-        cause: error instanceof Error ? error.message : String(error),
-      });
-    }
+    const tail = this.readLocked(this.offset, length);
     if (Buffer.byteLength(tail, "utf8") !== length) {
       this.corrupt("journal read was short");
     }
@@ -420,8 +519,34 @@ export class TaskJournal {
     } catch {
       this.throwProjectionCorruption("journal replay failed");
     }
+    this.fingerprint?.update(tail, "utf8");
     this.offset = stat.size;
+    this.rememberStat(stat, settled);
+  }
+
+  private readLocked(position: number, length: number): string {
+    try {
+      return this.fs.readFrom(this.journalPath, position, length);
+    } catch (error) {
+      throw new TeamError("TEAM_TASK_PERSISTENCE_UNCONFIRMED", "journal could not be read", {
+        path: this.journalPath,
+        phase: "read",
+        cause: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  private verifyFingerprint(): void {
+    if (this.fingerprint === null || this.offset === 0) return;
+    const contents = this.readLocked(0, this.offset);
+    if (Buffer.byteLength(contents, "utf8") !== this.offset) this.corrupt("journal read was short");
+    const current = createHash("sha256").update(contents, "utf8").digest("hex");
+    if (current !== this.fingerprint.copy().digest("hex")) this.corrupt("journal changed without growing");
+  }
+
+  private rememberStat(stat: JournalFileStat, settled = timestampSettled(stat)): void {
     this.lastStat = stat;
+    this.lastStatReusable = this.fingerprint !== null && hasFileIdentity(stat) && settled;
   }
 
   private appendLocked(entries: readonly string[]): void {
@@ -484,9 +609,10 @@ export class TaskJournal {
     }
 
     // Publish the validated batch only after append, fsync and size verification.
+    this.fingerprint?.update(payload, "utf8");
     this.projection = dryRun;
     this.offset = expectedOffset;
-    this.lastStat = afterStat;
+    this.rememberStat(afterStat);
   }
 
   private corruptionError(): TeamError | null {
@@ -525,7 +651,23 @@ export class TaskJournal {
 }
 
 function sameJournalFile(previous: JournalFileStat, current: JournalFileStat): boolean {
-  if (previous.ino === undefined || current.ino === undefined) return true;
-  if (previous.ino === 0 || current.ino === 0) return true;
-  return previous.ino === current.ino;
+  if (previous.dev !== undefined && current.dev !== undefined && previous.dev !== current.dev) return false;
+  if (previous.inoBigInt && current.inoBigInt && previous.inoBigInt !== current.inoBigInt) return false;
+  return !previous.ino || !current.ino || previous.ino === current.ino;
+}
+
+function hasFileIdentity(stat: JournalFileStat): boolean {
+  return stat.kind === "file" && Number.isSafeInteger(stat.size) && stat.size >= 0
+    && stat.dev !== undefined && !!stat.inoBigInt && stat.mtimeNs !== undefined && stat.ctimeNs !== undefined;
+}
+
+function sameObservation(previous: JournalFileStat, current: JournalFileStat): boolean {
+  return hasFileIdentity(previous) && hasFileIdentity(current) && sameJournalFile(previous, current)
+    && previous.size === current.size && previous.mtimeMs === current.mtimeMs
+    && previous.mtimeNs === current.mtimeNs && previous.ctimeNs === current.ctimeNs;
+}
+
+function timestampSettled(stat: JournalFileStat): boolean {
+  return stat.ctimeNs !== undefined && Date.now() - Math.max(stat.mtimeMs, Number(stat.ctimeNs) / 1_000_000)
+    >= TIMESTAMP_SETTLE_MS;
 }

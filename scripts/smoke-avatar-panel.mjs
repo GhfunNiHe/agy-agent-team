@@ -28,18 +28,18 @@ const fixturePack = "fixture-original";
 const capacityPack = "fixture-eight";
 const dollPack = "chibi-doll";
 let dollName, copy;
-// Pinned from antigravity-chibi-doll-pack.zip; the smoke test does not require the download.
+// Pinned to the shipped, quantized chibi-doll PNGs.
 const dollDigests = {
-  claude: "a8ded1412d1cbbe5bc5390667bb6ed2d85d6fcb3dd6eb2fff8dd1e3169daab1a",
-  gemini: "b25998f3f6eeb0a33f4fd6254ec18040d575ed3cb3f53fbec281260e1dba8718",
-  openai: "14d36ff826387a972c363635a5ea116e73fd0a10f5048a52c9f976071d516b54",
-  grok: "43f750f16dc9f7a3276bcc3eec54bc1d798f2eb26a3e4c6b81be13ade558750d",
-  llama: "f59b09a6ccf476588fc5d9e993375941c544beea9d84c1ed87c4f979170f9f80",
-  zai: "4e84c5a035d3864485cfffcb07102fa1b705f7340ac509dac6687d2e08a4e923",
-  qwen: "6e7f890fc295a850e50a405fb8072f793fc8e0d363f68d68883f2a48ad1c3cc1",
-  minimax: "3e0504f0158d81b5185af61d397c4750856b1f103300c524d189b344c0ca3572",
-  deepseek: "9434b48dbbba7eeedbf28e0aa0be58101d6f3e6a8b97c09493cdd8a4e12b4234",
-  kimi: "b43af5a1f9815fbd9e74e6a86c207ab0e55cfe0a57c70005204370d4405979ca",
+  claude: "26bb4324a0757a8b3ea42be01f78b36134f53a25ad47fe5770337df0a14f0e75",
+  gemini: "a86ac3e0ed69f28cd6797865b933875cb97c1e2184db4e3022269b7faba65d88",
+  openai: "ee177d10f723ae3cd912eff6025d394509b0645b27ff667ba1016413cfbcee0c",
+  grok: "8364a25ede31b5ed494f5e61f007957032e013590f141e58b49b27b2a75a83c4",
+  llama: "0739c70e47fb43ee2a26de74776a0dfbf427fea774b1ade13de6c950cc8b0cca",
+  zai: "4d8fde29d84d23c5953790726708d57d2c3f667ec845db362c2b7a0624f7ac01",
+  qwen: "8396218021ee2be919bbc2dc253e17f0ec6b262c079aa879a0d74442363d471a",
+  minimax: "ca276ff7819ecf65e89574915b39062ebba16ff249e99ba76be32420b0581937",
+  deepseek: "33470ef4375b2ea3921c4fafc857d8930b9de947f17dfe0311621a69cd6d0b79",
+  kimi: "1185c5ce5ca47399d85b4dcc7c7e7abf4e8d5da316dc60301321f897a4ffbe80",
 };
 const dollManifestDigest = "06725bdeaa0c87f29db1821edad6b4820557f48359a95ffc15b636207498fa24";
 const capacitySize = 320;
@@ -370,7 +370,7 @@ const avatarInfo = (selector) => frame((selector) => {
   const container = d.defaultView.getComputedStyle(a);
   const art = d.defaultView.getComputedStyle(a.querySelector(".avatar-art"));
   const bubble = a.querySelector(".state-bubble");
-  return { ...a.dataset, src: image.getAttribute("src"), width: Number.parseFloat(container.width),
+  return { ...a.dataset, src: image.getAttribute("src"), width: Number.parseFloat(container.width), height: Number.parseFloat(container.height),
     background: container.backgroundColor, border: [container.borderTopWidth, container.borderRightWidth,
       container.borderBottomWidth, container.borderLeftWidth].join(" "), filter: art.filter,
     imageWidth: image.naturalWidth, imageHeight: image.naturalHeight, label: bubble?.getAttribute("aria-label") ?? null,
@@ -568,34 +568,56 @@ async function checkActivityAndPortrait() {
   assert.deepEqual(indicators, [["node-strip-dot", true]], "Compact error state must have exactly one visible dot");
   await click("#topology-compact-btn");
   await click(selectorFor(leadId));
-  const detail = "#member-shell #detail-member-art";
-  assert.equal((await expectAvatar(detail, imageUri(baseSprite))).width, 96);
+  const detail = "#member-shell #member-mini";
+  const toggle = "#member-shell .detail-portrait-toggle";
+  const assertMiniSize = ({ width, height }) => assert.deepEqual([width, height], [36, 36]);
+  const pressed = () => frame((toggle) => $(toggle)?.getAttribute("aria-pressed"), toggle);
+  assertMiniSize(await expectAvatar(detail, imageUri(baseSprite), (art) => art.original === undefined));
+  assert.equal(await frame((toggle) => $(toggle)?.getAttribute("aria-controls"), toggle), "member-mini");
+  assert.equal(await pressed(), "false");
   assert.deepEqual(originalExposures, [], "Original PNG should not arrive with topology, previews, or opening the drawer");
-  const toggle = ".detail-portrait-toggle";
   await click(toggle);
   const originalDetail = await expectAvatar(detail, imageUri(original), (art) => art.original === "true");
   assert.equal(originalDetail.rendering, "auto");
-  assert.equal(originalDetail.width, 96);
-  assert.equal(await frame((toggle) => $(toggle)?.getAttribute("aria-pressed"), toggle), "true");
+  assert.equal(originalDetail.fit, "contain");
+  assertMiniSize(originalDetail);
+  assert.equal(await pressed(), "true");
   assert.deepEqual(originalExposures, ["team_ui_avatar_portrait_get"]);
   await expectNode(leadId, imageUri(baseSprite));
   await click(toggle);
-  await expectAvatar(detail, imageUri(baseSprite), (art) => art.original === undefined);
+  assertMiniSize(await expectAvatar(detail, imageUri(baseSprite), (art) => art.original === undefined));
+  assert.equal(await pressed(), "false");
+  assert.deepEqual(originalExposures, ["team_ui_avatar_portrait_get"], "Switching back should not fetch the original again");
   await click("#member-back");
   await wait(() => frame(() => $("#member-shell").hidden && !$("#app").inert), "member closed");
   const staging = `${activityPath}.fixture`;
   await writeJson(staging, activity);
   await rename(staging, activityPath);
   await expectNode(leadId, imageUri(baseSprite), (art) => art.state === "idle");
-  console.log("All nine activity states, 64px sprites and state halos at 620px, reduced motion, and lazy 96px originals passed.");
+  console.log("All nine activity states, 64px sprites and state halos at 620px, reduced motion, and lazy originals in the 36px member header passed.");
 }
 
-function assertAvatarPages(pack, name, since, expectedKeys) {
+function assertAvatarPages(pack, name, since, expectedKeys, { singlePage }) {
   const pages = avatarPages.slice(since).filter((page) => page.pack === pack && page.name === name);
   const byCursor = new Map(pages.map((page) => [page.cursor, page]));
   const label = `${pack} ${name}`;
   const first = byCursor.get(0);
-  assert(first?.nextCursor > 0, `${label} did not offer a continuation`);
+  assert(first, `${label} did not fetch its first page`);
+  if (singlePage) {
+    const pageCount = byCursor.size;
+    assert.equal(pageCount, 1, `${label} should fit on one page`);
+    // Reloading may issue a new first-page request; each response must be complete.
+    for (const page of pages) {
+      assert.equal(page.nextCursor, undefined, `${label} offered an unexpected continuation`);
+      assert(page.bytes <= avatarPageLimit, `${label} returned ${page.bytes} bytes`);
+      for (const key of expectedKeys) assert(page.keys.includes(key), `${label} first page did not deliver ${key}`);
+      // The topology response may also include fallback avatars outside the pack.
+      if (name === "team_ui_avatar_pack_get") assert.equal(page.keys.length, expectedKeys.length, `${label} delivered unexpected preview entries`);
+    }
+    return pageCount;
+  }
+
+  assert(first.nextCursor > 0, `${label} did not offer a continuation`);
   assert(expectedKeys.some((key) => !first.keys.includes(key)), `${label} loaded every avatar on its first page`);
   if (pack === capacityPack) {
     // Topology prioritizes explicit bindings; the preview follows manifest order.
@@ -615,6 +637,7 @@ function assertAvatarPages(pack, name, since, expectedKeys) {
     cursor = page.nextCursor;
     pageCount++;
   }
+  assert(pageCount > 1, `${label} should use multiple pages`);
   for (const key of expectedKeys) assert(keys.has(key), `${label} did not deliver ${key}`);
   if (name === "team_ui_avatar_pack_get") assert.equal(keys.size, expectedKeys.length, `${label} delivered unexpected preview entries`);
   return pageCount;
@@ -1213,7 +1236,7 @@ async function checkOriginalDolls(externalId, tasks) {
   const art = Object.fromEntries(await Promise.all(keys.map(async (key) => {
     const { src, label } = manifest.avatars[key];
     const [source, dist] = await Promise.all([readFile(join(srcRoot, src)), readFile(join(distRoot, src))]);
-    assert.equal(digest(source), dollDigests[key], `${src} changed from the supplied archive`);
+    assert.equal(digest(source), dollDigests[key], `${src} changed from the pinned quantized asset`);
     assert.deepEqual(dist, source, `${src} changed when packaged`);
     return [key, { src: imageUri(source), label }];
   })));
@@ -1236,15 +1259,15 @@ async function checkOriginalDolls(externalId, tasks) {
   }
   const thumbnailKeys = await frame(() => Array.from(d.querySelectorAll(".as-thumbnail"), (button) => button.dataset.avatarKey));
   assert.deepEqual(thumbnailKeys.sort(), [...keys].sort());
-  const previewPages = assertAvatarPages(dollPack, "team_ui_avatar_pack_get", beforePreview, keys);
+  const previewPages = assertAvatarPages(dollPack, "team_ui_avatar_pack_get", beforePreview, keys, { singlePage: true });
   await click("#settings-back");
   await Promise.all([expectNode(leadId, art.gemini.src), expectNode(reviewerId, art.gemini.src),
     expectNode(namedWorkerId, art.gemini.src), expectNode(workerId, art.gemini.src), expectNode(externalId, art.deepseek.src),
     expectAvatar(`${taskSelector(tasks.worker.id)} .task-owner-avatar`, art.gemini.src)]);
-  const topologyPages = assertAvatarPages(dollPack, "team_ui_get_avatars", 0, keys);
+  const topologyPages = assertAvatarPages(dollPack, "team_ui_get_avatars", 0, keys, { singlePage: true });
   assert(await evaluate('document.querySelector("#pane").contentDocument === window.fixtureDocument'));
   assert.equal(calls.filter((name) => name === "team_ui_bootstrap").length, bootstrapCount);
-  console.log(`All ${keys.length} original ${dollName} PNGs match the archive, decode in Edge, use GPT/GLM labels, and map by role on the mounted board (${previewPages} preview / ${topologyPages} topology pages).`);
+  console.log(`All ${keys.length} quantized ${dollName} PNGs match their pinned digests and packaged bytes, decode in Edge, use GPT/GLM labels, and map by role on the mounted board (${previewPages} preview / ${topologyPages} topology pages).`);
 }
 
 async function checkCapacity(externalId) {
@@ -1257,7 +1280,7 @@ async function checkCapacity(externalId) {
   const bootstrapCount = calls.filter((name) => name === "team_ui_bootstrap").length;
   await expectNode(leadId, src, (art) => art.imageWidth === capacitySize && art.width === 64);
   await expectNode(externalId, src, (art) => art.imageWidth === capacitySize);
-  const topologyPages = assertAvatarPages(capacityPack, "team_ui_get_avatars", beforePreview, capacityAvatars.map(({ key }) => key));
+  const topologyPages = assertAvatarPages(capacityPack, "team_ui_get_avatars", beforePreview, capacityAvatars.map(({ key }) => key), { singlePage: false });
   await openAvatarSettings();
   await wait(() => frame((label) => $(label)?.textContent.includes("Eight synthetic avatars"), "#avatar-effective-label"),
     "capacity pack effective label");
@@ -1267,7 +1290,7 @@ async function checkCapacity(externalId) {
   const thumbnailKeys = await frame(() => Array.from(d.querySelectorAll(".as-thumbnail"), (button) => button.dataset.avatarKey));
   assert.deepEqual(thumbnailKeys, capacityAvatars.map(({ key }) => key));
   assert.equal(await frame(() => $("#avatar-pack-preview .as-preview-title")?.textContent), eighth.label);
-  const previewPages = assertAvatarPages(capacityPack, "team_ui_avatar_pack_get", beforePreview, capacityAvatars.map(({ key }) => key));
+  const previewPages = assertAvatarPages(capacityPack, "team_ui_avatar_pack_get", beforePreview, capacityAvatars.map(({ key }) => key), { singlePage: false });
 
   assert.equal(await visible("#avatar-override-notice"), true, "A workspace override should be announced");
   assert.equal(await visible("#avatar-clear-override"), true, "The clear-override action should be offered");
@@ -1288,8 +1311,8 @@ let exerciseError;
 try {
   const { viewToken, externalId, tasks } = await prepare();
   await startBrowser();
+  await wait(() => visible("#settings-btn"), "settings available after bootstrap");
   if (smokeLocale) {
-    await wait(() => visible("#settings-btn"), "settings available after bootstrap");
     await openAvatarSettings();
     await setSmokeLocale({ frame, set, wait });
     await click("#settings-back");

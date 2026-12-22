@@ -442,14 +442,18 @@ export function createDrawerView(ctx: ViewContext, actions: {
     docs.append(scopeSection);
     const artifactSlot = el("div", "task-artifacts");
     docs.append(artifactSlot);
-    function renderArtifacts(values: unknown[]): void {
+    let artifactStamp = JSON.stringify(task.artifact_paths);
+    function renderArtifacts(values: unknown[], clearEmpty = false): void {
       const unique = new Set<string>();
       for (const path of values) {
         if (typeof path !== "string" || !path || path !== path.trim() || /[\p{Cc}\u2028\u2029:]/u.test(path)) continue;
         if (path.split(/[\\/]/u).some(segment => !segment || segment === "." || segment === "..")) continue;
         unique.add(path);
       }
-      if (!unique.size) return;
+      if (!unique.size) {
+        if (clearEmpty && artifactSlot.childElementCount) artifactSlot.replaceChildren();
+        return;
+      }
       const artifacts = readerSection(() => t("drawer.renderArtifacts.artifacts"), () => t("drawer.renderArtifacts.artifacts2"));
       const paths = el("div", "task-chips");
       for (const path of unique) {
@@ -765,9 +769,12 @@ export function createDrawerView(ctx: ViewContext, actions: {
         evidenceStamp = stamp;
         renderEvidence(evidence, next, taskEvidence(next, details), expandDocs, manualReviewController(next));
       }
-      if (!Array.isArray(details?.artifact_paths) && JSON.stringify(artifact_paths) !== JSON.stringify(task.artifact_paths)) {
-        artifactSlot.replaceChildren();
-        if (artifact_paths?.length) renderArtifacts(artifact_paths);
+      if (!Array.isArray(details?.artifact_paths)) {
+        const artifacts = JSON.stringify(artifact_paths);
+        if (artifactStamp !== artifacts) {
+          artifactStamp = artifacts;
+          renderArtifacts(artifact_paths ?? [], true);
+        }
       }
       task = next;
     }
@@ -1156,7 +1163,7 @@ export function createDrawerView(ctx: ViewContext, actions: {
       decisionNote.hidden = message === "";
     }
 
-    function appendTask(task: UiPlanDetailTask, index: number): void {
+    function appendTask(task: UiPlanDetailTask, index: number, target: DocumentFragment | HTMLElement): void {
       const row = el("li", "detail-section");
       row.dataset.planIndex = String(index);
       const subject = el("div", "detail-name");
@@ -1186,7 +1193,7 @@ export function createDrawerView(ctx: ViewContext, actions: {
       return t("drawer.appendTask.note6", { reviewParts: reviewParts.join(" · ") });
       }));
       if (task.task_id !== null) row.append(setReaderCopy(note(""), null, () => t("drawer.appendTask.note7", { taskId: task.task_id ?? "" })));
-      list.append(row);
+      target.append(row);
     }
 
     function fail(version: number, message: string): void {
@@ -1260,7 +1267,11 @@ export function createDrawerView(ctx: ViewContext, actions: {
             descriptionSeen = true;
             intro.append(markdownBlock(page.description, "plan-description"));
           }
-          for (const [index, task] of page.draft_tasks.entries()) appendTask(task, offset + index);
+          const fragment = document.createDocumentFragment?.();
+          // Minimal DOM hosts may not implement fragment insertion.
+          const target = fragment?.nodeType === 11 ? fragment : list;
+          for (const [index, task] of page.draft_tasks.entries()) appendTask(task, offset + index, target);
+          if (target !== list) list.append(target);
           loaded += page.draft_tasks.length;
           if (loaded > total) { fail(version, t("drawer.loadAll.fail3")); return; }
           list.hidden = loaded === 0;
@@ -1435,8 +1446,12 @@ export function createDrawerView(ctx: ViewContext, actions: {
     } else if (task) syncReading?.(task, force);
     if (previous !== drawerKey) {
       if (task) {
-        const source = [...elements.board.querySelectorAll<HTMLElement>(".task-card")]
-          .find(row => row.dataset.taskId === task.id) ?? null;
+        // CSS.escape substitutes NUL with U+FFFD, so only use an exact selector
+        // when it can represent the ID losslessly.
+        const source = typeof CSS !== "undefined" && typeof CSS.escape === "function" && !task.id.includes("\0")
+          ? elements.board.querySelector<HTMLElement>(`.task-card[data-task-id="${CSS.escape(task.id)}"]`)
+          : Array.from(elements.board.querySelectorAll<HTMLElement>(".task-card"))
+            .find(row => row.dataset.taskId === task.id) ?? null;
         // P2-17: the return-focus target follows the newest source card.
         rememberFocus(source?.querySelector<HTMLElement>(".task-main") ?? source);
         openSharedTransition(ctx, elements.drawer, elements.drawerPanel, source);

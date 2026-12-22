@@ -11,8 +11,8 @@ await withSettingsFixture(async ({ frame, wait, tool, first, firstToken, secondT
     await setSmokeLocale({ frame, set, wait });
     await click("#settings-back");
   }
-  const copy = await smokeCopy(frame);
   await wait(() => frame(() => $('#board-trigger-label')?.textContent === 'settings-a' && $('#sync').hidden), 'first snapshot');
+  const copy = await smokeCopy(frame);
   const size = (px, height = 560) => frame(async (px, height) => {
     const w = d.defaultView;
     Object.assign(w.frameElement.style, { width: px + 'px', height: height + 'px' });

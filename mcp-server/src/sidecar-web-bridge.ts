@@ -25,23 +25,23 @@
  * This module is bundled by `scripts/build.mjs` to `dist/sidecar/web-bridge.cjs`;
  * it is also importable as ESM/CJS source for tests.
  */
-import { constants, realpathSync } from "node:fs";
+import { createHmac, randomBytes } from "node:crypto";
+import { closeSync, constants, fstatSync, lstatSync, openSync, realpathSync } from "node:fs";
 import { lstat, open } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, resolve } from "node:path";
 
 import { APPROVAL_MODES } from "./approval.js";
-import { decideUiPlan, readApproval, reviewUiTask, saveApproval, uiPlanDecideArgs, uiTaskReviewArgs } from "./approval-actions.js";
-import { validateExternal } from "./tools/shared.js";
+import { validateExternal } from "./tools/validate.js";
 import { redactCredentialShapes, loadModelRegistry } from "./external/config.js";
 import type { Redactor } from "./external/config.js";
 import { executionDirectory, scanExecutionSnapshots, type ExecutionSnapshot } from "./external/execution-registry.js";
 import { TranscriptStore } from "./external/transcripts.js";
 import { createWebRedactor, type WebConfigChange, type WebDraft } from "./external/web-config.js";
-import { ACTIVITY_FILE_NAME, ACTIVE_ACTIVITY_STATES, NATIVE_BINDINGS_FILE_NAME, readBoardActivity } from "./activity.js";
+import { ACTIVITY_FILE_NAME, NATIVE_BINDINGS_FILE_NAME, readBoardActivity } from "./activity.js";
 import { PLUGIN_VERSION, type UiNode } from "./ui/contract.js";
-import { applyDoctorFix, runTeamDoctor, type DoctorFixActionId } from "./doctor.js";
+import type { DoctorFixActionId } from "./doctor.js";
 import {
   forwardRuntimeControlTool,
   listRuntimeControlDescriptors,
@@ -51,10 +51,11 @@ import {
   type RuntimeControlMemberView,
 } from "./runtime-control.js";
 import { memberCapability, replaceMemberContinuationEvidence, replaceMemberRuntimeEvidence, type MemberCapability } from "./external/member-capabilities.js";
-import { checkWorktreeMergeConflicts, inspectSidecarCheckout, mergeWorktreeIntoWorkspace } from "./worktree-merge.js";
 import {
   loadRuntimePolicySettings,
+  readConfigBytes,
   resolveRuntimePolicy,
+  sameConfigVersion,
   saveRuntimePolicyPatch,
   type RuntimePolicyPatch,
 } from "./runtime-policy.js";
@@ -74,12 +75,11 @@ import {
   rememberBoard,
   sameWorkspace,
   scanWorkspaceBoards,
+  shouldSkipBoardCleanup,
   type AvailableBoard,
 } from "./ui/board-recovery.js";
 import { AVATAR_KEY_PATTERN, AVATAR_PACK_ID_PATTERN, AVATAR_PACK_LIMITS } from "./ui/contract.js";
 import { buildUiSnapshot, readPlanDetail, readTaskListPage } from "./ui/snapshot.js";
-import { readUiPreferences, saveUiPreferences, uiPreferencesGetArgs, uiPreferencesSaveArgs } from "./ui/preferences.js";
-import { getScopedTaskDiff, normalizeDiffFilePath } from "./ui/task-diff.js";
 
 /** Default directory of the Antigravity brain (native transcripts). */
 const DEFAULT_BRAIN_DIR = join(".gemini", "antigravity", "brain");
@@ -97,6 +97,8 @@ const MAX_IMPORT_FILES = 127;
 const MAX_TRANSCRIPT_LINE_BYTES = 16 * 1024;
 /** Upper bound of boards returned by one bootstrap/list call. */
 const MAX_BOARDS = 256;
+const BOARD_CACHE_LIMIT = 64;
+const TRANSCRIPT_CACHE_LIMIT = 32;
 /** Upper bound of workspace roots scanned by one bootstrap call. */
 const MAX_ROOTS = 10;
 /** One never-aborted signal for internal scans. */
@@ -159,6 +161,16 @@ export interface SidecarWebBridge {
   getBoardWatchPaths(workspaceRoot: string, boardId: string): string[];
   /** Closes every cached board journal. */
   close(): Promise<void>;
+}
+
+interface CachedBoard {
+  board: TaskBoard;
+  leases: number;
+}
+
+function pathCacheKey(path: string): string {
+  const absolute = resolve(path);
+  return process.platform === "win32" ? absolute.toLowerCase() : absolute;
 }
 
 interface NativeTailState {
@@ -235,18 +247,11 @@ function clip(text: string, limit: number): string {
 }
 
 function redactText(text: string, redact: Redactor, limit: number): string {
-  let value = text;
+  let value: string;
   try {
-    const redacted = redact(text);
-    if (typeof redacted === "string") value = redacted;
+    value = redact(text);
   } catch {
-    value = text;
-  }
-  try {
-    const shaped = redactCredentialShapes(value);
-    if (typeof shaped === "string") value = shaped;
-  } catch {
-    // Shape redaction is best effort; the configured redactor already ran.
+    return "[redacted]";
   }
   return clip(value.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/gu, " ").trim(), limit);
 }
@@ -296,8 +301,8 @@ function transcriptKindOf(value: unknown): NativeSubagentActivityEntry["kind"] |
   return null;
 }
 
-function firstString(value: unknown, limit: number): string | undefined {
-  return typeof value === "string" && value.length > 0 ? clip(value, limit) : undefined;
+function firstString(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
 /**
@@ -320,14 +325,12 @@ function nativeEntryOf(line: string, redact: Redactor): NativeSubagentActivityEn
   const roleText = source.role ?? parsed.role ?? parsed.type ?? parsed.kind;
   const kind = transcriptKindOf(roleText);
   if (kind === null) return null;
-  const text = firstString(source.text, MAX_NATIVE_TEXT * 4)
-    ?? firstString(source.content, MAX_NATIVE_TEXT * 4)
-    ?? firstString(parsed.text, MAX_NATIVE_TEXT * 4)
-    ?? "";
+  // The line cap already bounds these inputs; crop only after redacting them.
+  const text = firstString(source.text) ?? firstString(source.content) ?? firstString(parsed.text) ?? "";
   const tool = kind === "tool"
-    ? firstString(source.name, 80) ?? firstString(parsed.name, 80) ?? firstString(source.tool, 80)
+    ? firstString(source.name) ?? firstString(parsed.name) ?? firstString(source.tool)
     : undefined;
-  const at = firstString(parsed.timestamp, 40) ?? firstString(parsed.at, 40);
+  const at = firstString(parsed.timestamp) ?? firstString(parsed.at);
   const summary = redactText(text, redact, MAX_NATIVE_TEXT);
   if (summary.length === 0 && tool === undefined) return null;
   const entry: NativeSubagentActivityEntry = { kind, text: summary };
@@ -347,13 +350,20 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
   const approvalHost = { env, home };
   const globalConfigPath = join(home, ".gemini", "config", "agent-team", "models.json");
   const brainDir = options.brainDir ?? join(home, DEFAULT_BRAIN_DIR);
-  const boards = new Map<string, TaskBoard>();
-  const nativeTails = new Map<string, NativeTailState>();
+  const boards = new Map<string, CachedBoard>();
+  // An evicted board with an active borrower remains usable until its last lease ends.
+  const evictedBoards = new Map<string, CachedBoard>();
+  const pendingBoardCloses = new Set<Promise<void>>();
+  let boardLeases = 0;
+  let onBoardsIdle: (() => void) | undefined;
+  let closing: Promise<void> | undefined;
+  const transcripts = new Map<string, TranscriptStore>();
+  const nativeTails = new Map<string, { revision: string; tails: Map<string, NativeTailState> }>();
+  const revisionKey = randomBytes(32);
   // The avatar pack importer binds each in-memory import session to the caller that
   // opened it. This bridge instance is that caller for the whole process, so it uses
   // one fixed owner label instead of an opaque per-view label.
   const viewLabel = "sidecar-web-ui";
-  let redactor: { root: string; redact: Redactor } | null = null;
 
   function signalOf(context: SidecarWebToolContext | undefined): AbortSignal {
     return context?.signal ?? NEVER_ABORTED;
@@ -383,53 +393,120 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
     }
   }
 
-  /** Cached provider-aware redactor of one workspace (shared with the MCP server). */
-  function redactorFor(workspaceRoot: string): Redactor {
-    if (redactor !== null && sameWorkspace(redactor.root, workspaceRoot)) return redactor.redact;
-    let value = (text: string): string => text;
+  /** Resolve current credentials per request; only the config files are cached. */
+  function redactorFor(workspaceRoot: string, modelRedact?: Redactor): Redactor {
+    let configured = modelRedact ?? redactCredentialShapes;
     try {
-      const registry = loadModelRegistry(workspaceRoot, { env, globalConfigPath });
-      value = createWebRedactor({ workspaceRoot, env, home }, registry.redact);
+      if (modelRedact === undefined) configured = loadModelRegistry(workspaceRoot, { env, globalConfigPath }).redact;
+    } catch { /* A broken model config must not disable Web redaction. */ }
+    try {
+      configured = createWebRedactor({ workspaceRoot, env, home }, configured);
+    } catch { /* Keep model redaction if Web cannot be loaded. */ }
+    return (text) => redactCredentialShapes(configured(text));
+  }
+
+  function nativeRedactionRevision(root: string): string | null {
+    const digest = createHmac("sha256", revisionKey);
+    // Custom model/Web rows can name any ENV variable. Keep only a private
+    // process-keyed digest for invalidation; never cache values or call getters.
+    for (const name of Object.getOwnPropertyNames(env)) {
+      const value: unknown = Object.getOwnPropertyDescriptor(env, name)?.value;
+      digest.update(JSON.stringify([name, typeof value === "string" ? value : null]));
+    }
+    let configHome = resolve(home);
+    try {
+      configHome = realpathSync.native(configHome);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return null;
+    }
+    // Web redaction also reads model settings through ConfigFiles (1 MiB),
+    // even when the smaller model registry reader rejects the same file.
+    const maxConfigBytes = 1024 * 1024;
+    const scopes = [
+      [configHome, [".gemini", "config", "agent-team"]],
+      [root, [".agent-team"]],
+    ] as const;
+    // File metadata alone cannot detect equal-size writes on coarse filesystems.
+    // Use bounded bytes from a checked descriptor; never keep the bytes in tails.
+    const statOptions = { bigint: true } as const;
+    try {
+      for (const [base, parents] of scopes) {
+        let directory = base;
+        let missingParent = false;
+        // Match ConfigFiles below the canonical root. The registry can also
+        // read linked global models, but those reads cannot qualify for caching.
+        for (const segment of parents) {
+          directory = join(directory, segment);
+          const parent = lstatSync(directory, { throwIfNoEntry: false });
+          if (parent === undefined) {
+            missingParent = true;
+            break;
+          }
+          if (!parent.isDirectory() || parent.isSymbolicLink()) return null;
+        }
+        for (const name of ["models.json", "web-tools.json"]) {
+          const path = join(directory, name);
+          // Only ENOENT on the initial lookup means absence. An observed
+          // file disappearing during validation makes the revision unknown.
+          const before = missingParent ? undefined : lstatSync(path, { ...statOptions, throwIfNoEntry: false });
+          if (before === undefined) {
+            digest.update("-:");
+            continue;
+          }
+          if (before.isSymbolicLink() || !before.isFile() || before.nlink !== 1n || before.size > maxConfigBytes) return null;
+          if (!sameWorkspace(realpathSync.native(path), path)) return null;
+          const fd = openSync(path, READ_FLAGS);
+          try {
+            const opened = fstatSync(fd, statOptions);
+            if (!sameConfigVersion(before, opened) || !sameWorkspace(realpathSync.native(path), path)) return null;
+            const { bytes } = readConfigBytes(fd, opened);
+            digest.update(`${bytes.length}:`).update(bytes);
+          } finally {
+            closeSync(fd);
+          }
+        }
+      }
     } catch {
-      value = (text: string): string => redactCredentialShapes(text);
+      return null;
     }
-    redactor = { root: workspaceRoot, redact: value };
-    return value;
+    return digest.digest("hex");
   }
 
-  // One store per member: its read cache keeps polling and paging from reparsing
-  // the same file, while the board's state directory still decides the path.
-  const transcriptStores = new Map<string, TranscriptStore>();
-
-  function transcriptStoreFor(board: TaskBoard, memberId: string, redact: Redactor): TranscriptStore {
-    const key = JSON.stringify([board.workspaceRoot, board.stateDir, board.boardId, memberId]);
-    const existing = transcriptStores.get(key);
-    if (existing !== undefined) {
-      transcriptStores.delete(key);
-      transcriptStores.set(key, existing);
-      return existing;
-    }
-    const store = new TranscriptStore(board.workspaceRoot, board.boardId, memberId, redact, board.stateDir);
-    transcriptStores.set(key, store);
-    if (transcriptStores.size > 64) {
-      const oldest = transcriptStores.keys().next().value;
-      if (oldest !== undefined) transcriptStores.delete(oldest);
-    }
-    return store;
+  function closeBoard(board: TaskBoard): void {
+    const pending = board.close().catch(() => undefined);
+    pendingBoardCloses.add(pending);
+    void pending.then(() => pendingBoardCloses.delete(pending));
   }
 
-  function boardFor(workspaceRoot: string, boardId: string): TaskBoard {
+  async function withBoard<T>(workspaceRoot: string, boardId: string, run: (board: TaskBoard) => Promise<T>): Promise<T> {
+    if (closing !== undefined) throw new TeamError("TEAM_CONFLICT", "The Sidecar board cache is closing.");
     const key = JSON.stringify([workspaceRoot, boardId]);
-    const existing = boards.get(key);
-    if (existing !== undefined) return existing;
-    const board = new TaskBoard({ workspaceRoot, boardId, stateDir });
-    boards.set(key, board);
-    return board;
+    const entry = boards.get(key) ?? evictedBoards.get(key)
+      ?? { board: new TaskBoard({ workspaceRoot, boardId, stateDir }), leases: 0 };
+    boards.delete(key);
+    evictedBoards.delete(key);
+    boards.set(key, entry);
+    entry.leases += 1;
+    boardLeases += 1;
+    if (boards.size > BOARD_CACHE_LIMIT) {
+      const [oldestKey, oldest] = boards.entries().next().value!;
+      boards.delete(oldestKey);
+      if (oldest.leases === 0) closeBoard(oldest.board);
+      else evictedBoards.set(oldestKey, oldest);
+    }
+    try {
+      return await run(entry.board);
+    } finally {
+      entry.leases -= 1;
+      if (entry.leases === 0 && evictedBoards.delete(key)) closeBoard(entry.board);
+      boardLeases -= 1;
+      if (boardLeases === 0) onBoardsIdle?.();
+    }
   }
 
   /** Board + workspace of one request; both arguments are mandatory and validated. */
-  function boardOf(args: Record<string, unknown>): TaskBoard {
-    return boardFor(requireRoot(args.workspace_root), requireBoardId(args.board_id));
+  function withRequestBoard<T>(args: Record<string, unknown>, run: (board: TaskBoard) => Promise<T>): Promise<T> {
+    return withBoard(requireRoot(args.workspace_root), requireBoardId(args.board_id), run);
   }
 
   /**
@@ -454,6 +531,8 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
   async function resolveSidecarWorktree(board: TaskBoard, candidate: string, signal: AbortSignal) {
     const { workspaceRoot, boardId } = board;
     const uncertain = () => new TeamError("TEAM_CONFLICT", "无法确认工作树归属，请从已验收的任务重新预检。", { message_i18n: uiI18n("backend.sidecar.error.uncertainWorktreeOwner") });
+    const { inspectSidecarCheckout } = await import("./worktree-merge.js");
+    signal.throwIfAborted();
     const checkout = await inspectSidecarCheckout(workspaceRoot, candidate);
     if (!checkout) throw uncertain();
     const boardDir = join(board.stateDir, boardId);
@@ -716,16 +795,17 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
     if (option === undefined) {
       throw invalid("This board is not available in the selected workspace.", "backend.sidecar.error.boardUnavailable", { board_id: boardId });
     }
-    const board = boardFor(root, boardId);
-    await rememberBoard(board, home);
-    const { workspaces } = await discoverSidecarBoards(context, signal, false);
-    const visible = choices.filter((item) => item.archived !== true || sameWorkspace(item.board_id, boardId));
-    return {
-      board_id: board.boardId,
-      workspace_root: board.workspaceRoot,
-      boards: visible,
-      ...(workspaces.length >= 2 ? { workspaces } : {}),
-    };
+    return withBoard(root, boardId, async (board) => {
+      await rememberBoard(board, home);
+      const { workspaces } = await discoverSidecarBoards(context, signal, false);
+      const visible = choices.filter((item) => item.archived !== true || sameWorkspace(item.board_id, boardId));
+      return {
+        board_id: board.boardId,
+        workspace_root: board.workspaceRoot,
+        boards: visible,
+        ...(workspaces.length >= 2 ? { workspaces } : {}),
+      };
+    });
   }
 
   /** Strips the storage prefix so a snapshot node id and a member record compare equal. */
@@ -809,27 +889,20 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
     delete node.read_only;
   }
   async function snapshotOf(
+    board: TaskBoard,
     args: Record<string, unknown>,
     context: SidecarWebToolContext | undefined,
   ): Promise<Record<string, unknown>> {
-    const board = boardOf(args);
     signalOf(context).throwIfAborted();
     if (args.plan_detail !== undefined) {
       if (args.task_list !== undefined) throw invalid("Request only one snapshot page.", "backend.sidecar.error.snapshotPage");
       return { ...await readPlanDetail(board, args.plan_detail, env) };
     }
     if (args.task_list !== undefined) return readTaskListPage(board, args.task_list, env);
-    const snapshot = await buildUiSnapshot(board, env);
-    let archived = false;
-    let archivedAt: string | undefined;
-    try {
-      const marker = await isBoardArchived(board.workspaceRoot, stateDir, board.boardId);
-      archived = marker.archived === true;
-      archivedAt = marker.archivedAt;
-    } catch {
-      archived = false;
-    }
-    const [native, runtimeCapability] = await Promise.all([
+    const snapshotResult = buildUiSnapshot(board, env);
+    const [snapshot, marker, native, runtimeCapability] = await Promise.all([
+      snapshotResult,
+      isBoardArchived(board.workspaceRoot, stateDir, board.boardId).catch(() => ({ archived: false } as const)),
       readNativeSubagentActivity(board.workspaceRoot, board.boardId),
       probeRuntimeBoardMembers({
         workspaceRoot: board.workspaceRoot,
@@ -838,7 +911,13 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
         home,
         signal: signalOf(context),
       }),
-    ]);
+    ]).catch(async (error: unknown) => {
+      // Keep the journal leased until snapshot construction settles, even if a
+      // parallel probe rejects first. Preserve snapshot errors' prior precedence.
+      await snapshotResult;
+      throw error;
+    });
+    const archivedAt = "archivedAt" in marker ? marker.archivedAt : undefined;
     const policy = resolveRuntimePolicy({ workspaceRoot: board.workspaceRoot, home });
     // A connected observer with no members must not mask a unique live owner.
     const liveMembers = runtimeCapability.members;
@@ -855,17 +934,17 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
       ...snapshot,
       runtime_connected: runtimeCapability.connected,
       continue_turn_increment: policy.continueTurnIncrement,
-      archived,
+      archived: marker.archived === true,
       ...(archivedAt === undefined ? {} : { archived_at: archivedAt }),
       native_activity: native,
     };
   }
 
   async function memberTranscript(
+    board: TaskBoard,
     args: Record<string, unknown>,
     context: SidecarWebToolContext | undefined,
   ): Promise<Record<string, unknown>> {
-    const board = boardOf(args);
     signalOf(context).throwIfAborted();
     const memberId = requiredText(args.member_id, "member_id", 200);
     if (!MEMBER_ID_PATTERN.test(memberId)) throw invalid("member_id is not a valid member id", "backend.sidecar.error.memberId", { field: "member_id" });
@@ -879,15 +958,24 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
     if (beforeIndex !== undefined && afterIndex !== undefined) {
       throw invalid("before_index cannot be combined with after_index", "backend.sidecar.error.indexConflict", { field: "before_index" });
     }
-    // Reading is independent of a live runtime: a completed or historical member
-    // still has its persisted, redacted transcript.
-    const store = transcriptStoreFor(board, memberId, redactorFor(board.workspaceRoot));
-    const page = tail === true ? await store.readTail(limit) : beforeIndex !== undefined ? await store.readBefore(beforeIndex, limit) : await store.read(afterIndex, limit);
+    // Sidecar is a reader only. Cache the parsed raw prefix, not a credential
+    // snapshot; every returned page must use this request's current redactor.
+    const key = JSON.stringify([pathCacheKey(board.workspaceRoot), pathCacheKey(board.stateDir), board.boardId, memberId]);
+    const store = transcripts.get(key)
+      ?? new TranscriptStore(board.workspaceRoot, board.boardId, memberId, redactCredentialShapes, board.stateDir);
+    transcripts.delete(key);
+    transcripts.set(key, store);
+    if (transcripts.size > TRANSCRIPT_CACHE_LIMIT) transcripts.delete(transcripts.keys().next().value!);
+    const redact = redactorFor(board.workspaceRoot);
+    const page = tail === true ? await store.readTail(limit, redact)
+      : beforeIndex !== undefined ? await store.readBefore(beforeIndex, limit, redact)
+      : await store.read(afterIndex, limit, redact);
     return plain(page);
   }
 
-  function approvalOf(workspaceRoot: unknown): Record<string, unknown> {
+  async function approvalOf(workspaceRoot: unknown): Promise<Record<string, unknown>> {
     const root = requireRoot(workspaceRoot);
+    const { readApproval } = await import("./approval-actions.js");
     return { ...readApproval(root, approvalHost), ...wakeSidecarSettings(home) };
   }
 
@@ -994,11 +1082,9 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
         delete payload.workspace_root;
         delete payload.board_id;
         delete payload.view_token;
-        const [{ uiAvatarUploadArgs }, { validateExternal }] = await Promise.all([
-          import("./tools/ui-tools.js"),
-          import("./tools/shared.js"),
-        ]);
-        const upload = validateExternal(uiAvatarUploadArgs.omit({ view_token: true }), payload);
+        const { avatarUploadArgs } = await import("./ui/avatar-upload-schema.js");
+        signal.throwIfAborted();
+        const upload = validateExternal(avatarUploadArgs, payload);
         await avatars.uploadAvatar(root, { ...upload, scope });
         return settings();
       }
@@ -1016,7 +1102,7 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
     try {
       const { isModelAlias } = await import("./external/config.js");
       const registry = loadModelRegistry(root, { env, globalConfigPath });
-      const redact = redactorFor(root);
+      const redact = redactorFor(root, registry.redact);
       const models = registry.listModels().flatMap(({ model_alias: alias, model_id: id }) => {
         if (!isModelAlias(alias) || redact(alias) !== alias) return [];
         return [{ alias, label: redact(id) === id ? id : alias }];
@@ -1086,18 +1172,27 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
     workspaceRoot: string,
     boardId: string,
   ): Promise<NativeSubagentActivity[]> {
-    const results: NativeSubagentActivity[] = [];
-    if (!isWorkspaceAuthorized(workspaceRoot)) return results;
+    if (!isWorkspaceAuthorized(workspaceRoot)) return [];
     try {
-      const root = resolve(workspaceRoot);
+      const root = realpathSync.native(resolve(workspaceRoot));
       const board = normalizeBoardId(boardId);
-      const redact = redactorFor(root);
       const bindings = await readNativeBindings(root, stateDir, board);
+      if (bindings.length === 0) return [];
+      const revision = nativeRedactionRevision(root);
+      const cached = nativeTails.get(root);
+      const current = revision === null ? undefined
+        : cached?.revision === revision ? cached : { revision, tails: new Map<string, NativeTailState>() };
+      if (current === undefined) nativeTails.delete(root);
+      else nativeTails.set(root, current);
+      const redact = redactorFor(root);
+      const results: NativeSubagentActivity[] = [];
       for (const binding of bindings) {
         const key = binding.conversation_id;
-        const state = nativeTails.get(key) ?? { offset: 0, entries: [], available: false, updatedAt: new Date(0).toISOString() };
-        const tail = await tailNativeTranscript(binding.conversation_id, state, redact);
-        nativeTails.set(key, tail);
+        const state = current?.tails.get(key);
+        const tail = await tailNativeTranscript(key, state, redact);
+        // Failed fresh reads stay uncached, so the next attempt also starts with
+        // an empty tail. Another poll may already have advanced the same cursor.
+        if (tail.available && current !== undefined && current.tails.get(key) === state) current.tails.set(key, tail);
         results.push({
           member_id: binding.member_id,
           conversation_id: binding.conversation_id,
@@ -1107,24 +1202,32 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
           entries: tail.entries.slice(-MAX_NATIVE_ENTRIES),
         });
       }
+      // Do not publish if an observable rotation raced the read. Two unknown
+      // revisions permit the fresh result only; they never share a cached tail.
+      if (nativeTails.get(root) !== current) return [];
+      if (nativeRedactionRevision(root) !== revision) {
+        nativeTails.delete(root);
+        return [];
+      }
+      return results;
     } catch {
       // Optional integration: anything unexpected means "no native activity".
+      return [];
     }
-    return results;
   }
 
   /**
    * Optional read-only incremental tail of one native conversation.
    *
-   * A missing file, a permission error, a symlink, a non-conversation id or a
-   * changed JSONL shape all resolve to the previous entries with `available:false`
-   * for the first attempt; nothing here ever throws or blocks a poll.
+   * An unreadable file can keep the last good entries only within the same
+   * redaction revision. After invalidation, start from a bounded recent window.
    */
   async function tailNativeTranscript(
     conversationId: string,
-    state: NativeTailState,
+    cached: NativeTailState | undefined,
     redact: Redactor,
   ): Promise<NativeTailState> {
+    let state = cached ?? { offset: 0, entries: [], available: false, updatedAt: new Date(0).toISOString() };
     if (!CONVERSATION_ID_PATTERN.test(conversationId)) return state;
     const directory = join(brainDir, conversationId.toLowerCase(), ".system_generated", "logs");
     const target = join(directory, "transcript.jsonl");
@@ -1153,7 +1256,7 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
       if (!opened.isFile() || opened.nlink !== 1 || opened.dev !== fileStat.dev || opened.ino !== fileStat.ino) {
         return state;
       }
-      const start = state.offset;
+      const start = cached === undefined ? Math.max(0, opened.size - MAX_TAIL_BYTES) : state.offset;
       const length = Math.min(MAX_TAIL_BYTES, opened.size - start);
       if (length <= 0) return { ...state, available: true };
       const buffer = Buffer.alloc(length);
@@ -1164,6 +1267,8 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
         read += bytesRead;
       }
       const chunk = buffer.subarray(0, read);
+      // A fresh tail window can start in the middle of an oversized record.
+      const entryStart = cached === undefined && start > 0 ? chunk.indexOf(0x0a) + 1 : 0;
       const lastNewline = chunk.lastIndexOf(0x0a);
       if (lastNewline < 0) {
         // Skip oversized lines exceeding MAX_TAIL_BYTES so the tail never stalls permanently.
@@ -1172,7 +1277,7 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
         }
         return { ...state, available: true };
       }
-      const complete = chunk.subarray(0, lastNewline + 1).toString("utf8");
+      const complete = chunk.subarray(entryStart, lastNewline + 1).toString("utf8");
       const entries = [...state.entries];
       for (const line of complete.split("\n")) {
         if (line.trim().length === 0) continue;
@@ -1215,9 +1320,9 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
         case "team_ui_select_board":
           return selectBoard(values, context);
         case "team_ui_get_snapshot":
-          return snapshotOf(values, context);
+          return withRequestBoard(values, (board) => snapshotOf(board, values, context));
         case "team_ui_member_transcript":
-          return memberTranscript(values, context);
+          return withRequestBoard(values, (board) => memberTranscript(board, values, context));
         case "team_ui_approval_get":
           return approvalOf(requireRoot(values.workspace_root));
         case "team_ui_approval_save": {
@@ -1227,6 +1332,8 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
           if (typeof mode !== "string" || !APPROVAL_MODES.includes(mode as typeof APPROVAL_MODES[number])) {
             throw invalid("mode must be a supported approval mode", "backend.sidecar.error.approvalMode", { field: "mode" });
           }
+          const { saveApproval } = await import("./approval-actions.js");
+          signalOf(context).throwIfAborted();
           const settings = await saveApproval(root, scope, mode as typeof APPROVAL_MODES[number], approvalHost);
           return { ...settings, ...wakeSidecarSettings(home) };
         }
@@ -1235,49 +1342,54 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
           // Origin and the Sidecar session header have already been checked by
           // the HTTP adapter. An MCP App token is never authority in this bridge.
           const { view_token: _view, workspace_root: _root, board_id: _board, ...payload } = values;
-          const board = boardOf(values);
-          return name === "team_ui_plan_decide"
-            ? decideUiPlan(board, validateExternal(uiPlanDecideArgs, payload), approvalHost)
-            : reviewUiTask(board, validateExternal(uiTaskReviewArgs, payload), approvalHost);
+          return withRequestBoard(values, async (board) => {
+            const actions = await import("./approval-actions.js");
+            signalOf(context).throwIfAborted();
+            return name === "team_ui_plan_decide"
+              ? actions.decideUiPlan(board, validateExternal(actions.uiPlanDecideArgs, payload), approvalHost)
+              : actions.reviewUiTask(board, validateExternal(actions.uiTaskReviewArgs, payload), approvalHost);
+          });
         }
         case "team_ui_sidecar_enable":
           return plain(await enableSidecarConfig(home));
-        case "team_ui_task_diff": {
-          const board = boardOf(values);
-          const taskId = requiredText(values.task_id, "task_id", 64);
-          const file = values.file_path === undefined ? undefined : normalizeDiffFilePath(values.file_path);
-          const ownerMemberId = await ownerMemberIdOf(board, taskId);
-          const withFallback = optionalBoolean(values.include_workspace_fallback, "include_workspace_fallback") === true;
-          // The runtime owns live members and therefore the only truthful member
-          // worktree; forward first, then fall back to the main workspace when no
-          // runtime is connected so the read-only UI still works (P1-07).
-          try {
-            return plain(await forwardRuntimeControlTool(
-              "team_ui_task_diff",
-              { workspace_root: board.workspaceRoot, board_id: board.boardId, task_id: taskId,
-                ...(file === undefined ? {} : { file_path: file }), include_workspace_fallback: withFallback },
-              {
-                workspaceRoot: board.workspaceRoot,
-                boardId: board.boardId,
-                stateDir,
-                ...(ownerMemberId === undefined ? {} : { memberId: ownerMemberId }),
-                home,
-                signal: signalOf(context),
-                timeoutMs: 8_000,
-              },
-            ));
-          } catch (error) {
-            if (!(error instanceof TeamError) || error.code !== "TEAM_RUNTIME_UNAVAILABLE") throw error;
-          }
-          return plain(await getScopedTaskDiff(board, {
-            taskId,
-            file_path: file,
-            includeWorkspaceFallback: withFallback,
-            includeDescription: true,
-            redact: redactorFor(board.workspaceRoot),
-            ...(context?.signal === undefined ? {} : { signal: context.signal }),
-          }));
-        }
+        case "team_ui_task_diff":
+          return withRequestBoard(values, async (board) => {
+            const taskId = requiredText(values.task_id, "task_id", 64);
+            const { getScopedTaskDiff, normalizeDiffFilePath } = await import("./ui/task-diff.js");
+            signalOf(context).throwIfAborted();
+            const file = values.file_path === undefined ? undefined : normalizeDiffFilePath(values.file_path);
+            const ownerMemberId = await ownerMemberIdOf(board, taskId);
+            const withFallback = optionalBoolean(values.include_workspace_fallback, "include_workspace_fallback") === true;
+            // The runtime owns live members and therefore the only truthful member
+            // worktree; forward first, then fall back to the main workspace when no
+            // runtime is connected so the read-only UI still works (P1-07).
+            try {
+              return plain(await forwardRuntimeControlTool(
+                "team_ui_task_diff",
+                { workspace_root: board.workspaceRoot, board_id: board.boardId, task_id: taskId,
+                  ...(file === undefined ? {} : { file_path: file }), include_workspace_fallback: withFallback },
+                {
+                  workspaceRoot: board.workspaceRoot,
+                  boardId: board.boardId,
+                  stateDir,
+                  ...(ownerMemberId === undefined ? {} : { memberId: ownerMemberId }),
+                  home,
+                  signal: signalOf(context),
+                  timeoutMs: 8_000,
+                },
+              ));
+            } catch (error) {
+              if (!(error instanceof TeamError) || error.code !== "TEAM_RUNTIME_UNAVAILABLE") throw error;
+            }
+            return plain(await getScopedTaskDiff(board, {
+              taskId,
+              file_path: file,
+              includeWorkspaceFallback: withFallback,
+              includeDescription: true,
+              redact: redactorFor(board.workspaceRoot),
+              ...(context?.signal === undefined ? {} : { signal: context.signal }),
+            }));
+          });
         case "team_ui_board_archive": {
           const root = requireRoot(values.workspace_root);
           const boardId = requireBoardId(values.board_id);
@@ -1288,21 +1400,8 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
           const root = requireRoot(values.workspace_root);
           const signal = signalOf(context);
           // Check only finished candidates, immediately before archiving, without the board menu cap.
-          return plain(await cleanupCompletedBoards(root, stateDir, signal, undefined, async (boardId, boardDir) => {
-            const activity = await readBoardActivity(root, stateDir, boardId);
-            if (activity === null) {
-              // An absent activity file is normal. A damaged or unreadable one cannot establish inactivity.
-              const absent = await lstat(join(boardDir, ACTIVITY_FILE_NAME)).then(
-                () => false, (error: NodeJS.ErrnoException) => error.code === "ENOENT",
-              );
-              if (!absent) return true;
-            } else if (activity.members.some(member => ACTIVE_ACTIVITY_STATES.includes(member.state)
-              || (member.kind === "external" && member.state !== "completed" && member.state !== "error"))) {
-              return true;
-            }
-            const live = await probeRuntimeBoardMembers({ workspaceRoot: root, boardId, stateDir, home, signal });
-            return live.members.some(member => member.status === "running" || member.status === "idle" || member.status === "blocked");
-          }));
+          return plain(await cleanupCompletedBoards(root, stateDir, signal, undefined, (boardId, boardDir) =>
+            shouldSkipBoardCleanup({ workspaceRoot: root, stateDir, boardId, boardDir, home, signal })));
         }
         case "team_ui_models_list":
         case "team_ui_models_save":
@@ -1320,6 +1419,8 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
           // /api/tool authenticates the Aux Pane session. The view adapter may
           // also attach board context, but preferences never depend on a board.
           const { view_token: _view, workspace_root: _root, board_id: _board, ...payload } = values;
+          const { readUiPreferences, saveUiPreferences, uiPreferencesGetArgs, uiPreferencesSaveArgs } = await import("./ui/preferences.js");
+          signalOf(context).throwIfAborted();
           if (name === "team_ui_preferences_get") {
             validateExternal(uiPreferencesGetArgs, payload);
             return { preferences: readUiPreferences(home) };
@@ -1354,6 +1455,7 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
           const boardId = typeof values.board_id === "string" && values.board_id.trim().length > 0
             ? requireBoardId(values.board_id)
             : undefined;
+          const { runTeamDoctor } = await import("./doctor.js");
           return plain(await runTeamDoctor({
             ...(root === undefined ? {} : { workspaceRoot: root }),
             ...(boardId === undefined ? {} : { boardId }),
@@ -1371,6 +1473,7 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
             ? requireBoardId(values.board_id)
             : undefined;
           const action = requiredText(values.action, "action", 64) as DoctorFixActionId;
+          const { applyDoctorFix } = await import("./doctor.js");
           return plain(await applyDoctorFix(action, {
             ...(root === undefined ? {} : { workspaceRoot: root }),
             ...(boardId === undefined ? {} : { boardId }),
@@ -1389,64 +1492,67 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
         case "team_ui_task_reassign_retry": {
           const root = requireRoot(values.workspace_root);
           const boardId = requireBoardId(values.board_id);
-          const board = boardOf(values);
-          const explicitMemberId = typeof values.member_id === "string" && values.member_id.trim().length > 0
-            ? values.member_id.trim()
-            : undefined;
-          const memberId = explicitMemberId ?? await ownerMemberIdOf(board, values.task_id);
-          return forwardRuntimeControlTool(
-            name,
-            { ...values, workspace_root: root, board_id: boardId },
-            {
-              workspaceRoot: root,
-              boardId,
-              stateDir,
-              ...(memberId === undefined ? {} : { memberId }),
-              home,
-              signal: signalOf(context),
-            },
-          );
+          return withBoard(root, boardId, async (board) => {
+            const explicitMemberId = typeof values.member_id === "string" && values.member_id.trim().length > 0
+              ? values.member_id.trim()
+              : undefined;
+            const memberId = explicitMemberId ?? await ownerMemberIdOf(board, values.task_id);
+            return forwardRuntimeControlTool(
+              name,
+              { ...values, workspace_root: root, board_id: boardId },
+              {
+                workspaceRoot: root,
+                boardId,
+                stateDir,
+                ...(memberId === undefined ? {} : { memberId }),
+                home,
+                signal: signalOf(context),
+              },
+            );
+          });
         }
         case "team_ui_worktree_check":
-        case "team_ui_worktree_merge": {
-          const board = boardOf(values);
-          const { workspaceRoot, boardId } = board;
-          const signal = signalOf(context);
-          const forward = (args: Record<string, unknown>, memberId?: string) => forwardRuntimeControlTool(
-            name, { ...args, workspace_root: workspaceRoot, board_id: boardId },
-            { workspaceRoot, boardId, stateDir, home, signal, ...(memberId ? { memberId } : {}) },
-          );
-          const member = values.member_id === undefined ? undefined : requiredText(values.member_id, "member_id", 128);
-          if (values.task_id !== undefined) {
-            const task = requiredText(values.task_id, "task_id", 64);
-            return forward(values, member ?? await ownerMemberIdOf(board, task));
-          }
-          // The member panel only asks for the live path. Never send a merge or
-          // preflight as a member-only action: the runtime needs the task binding.
-          if (name === "team_ui_worktree_check" && values.path_only === true) return forward(values, member);
-          const candidate = requiredText(values.worktree_path, "worktree_path");
-          const { checkout, binding } = await resolveSidecarWorktree(board, candidate, signal);
-          if (binding) {
-            if (member && member !== binding.member_id) throw invalid("member_id 与工作树归属不一致。", "backend.sidecar.error.memberWorktreeMismatch");
-            return forward({ ...values, ...binding, worktree_path: checkout.path }, binding.member_id);
-          }
-          if (member || values.confirmation_id !== undefined) throw invalid("任务级工作树操作需要明确的任务归属。", "backend.sidecar.error.taskWorktreeBinding");
-          const options = { workspaceRoot, artifactBoardId: boardId, worktreePath: checkout.path, redact: redactorFor(workspaceRoot) };
-          if (name === "team_ui_worktree_check") return plain(await checkWorktreeMergeConflicts(options));
-          return plain(await mergeWorktreeIntoWorkspace({
-            ...options,
-            strategy: values.strategy === "merge" ? "merge" : "squash",
-            confirmed: values.confirmed === true,
-            ...(typeof values.commit_message === "string" ? { commitMessage: values.commit_message } : {}),
-            revalidate: async () => {
-              assertAuthorized(workspaceRoot);
-              const current = await resolveSidecarWorktree(board, checkout.path, signal);
-              if (current.binding || current.checkout.identity !== checkout.identity) {
-                throw new TeamError("TEAM_CONFLICT", "工作树归属发生变化，请重新预检。", { message_i18n: uiI18n("backend.sidecar.error.worktreeOwnerChanged") });
-              }
-            },
-          }));
-        }
+        case "team_ui_worktree_merge":
+          return withRequestBoard(values, async (board) => {
+            const { workspaceRoot, boardId } = board;
+            const signal = signalOf(context);
+            const forward = (args: Record<string, unknown>, memberId?: string) => forwardRuntimeControlTool(
+              name, { ...args, workspace_root: workspaceRoot, board_id: boardId },
+              { workspaceRoot, boardId, stateDir, home, signal, ...(memberId ? { memberId } : {}) },
+            );
+            const member = values.member_id === undefined ? undefined : requiredText(values.member_id, "member_id", 128);
+            if (values.task_id !== undefined) {
+              const task = requiredText(values.task_id, "task_id", 64);
+              return forward(values, member ?? await ownerMemberIdOf(board, task));
+            }
+            // The member panel only asks for the live path. Never send a merge or
+            // preflight as a member-only action: the runtime needs the task binding.
+            if (name === "team_ui_worktree_check" && values.path_only === true) return forward(values, member);
+            const candidate = requiredText(values.worktree_path, "worktree_path");
+            const { checkout, binding } = await resolveSidecarWorktree(board, candidate, signal);
+            if (binding) {
+              if (member && member !== binding.member_id) throw invalid("member_id 与工作树归属不一致。", "backend.sidecar.error.worktreeOwnerMismatch");
+              return forward({ ...values, ...binding, worktree_path: checkout.path }, binding.member_id);
+            }
+            if (member || values.confirmation_id !== undefined) throw invalid("任务级工作树操作需要明确的任务归属。", "backend.sidecar.error.taskWorktreeBinding");
+            const { checkWorktreeMergeConflicts, mergeWorktreeIntoWorkspace } = await import("./worktree-merge.js");
+            signal.throwIfAborted();
+            const options = { workspaceRoot, artifactBoardId: boardId, worktreePath: checkout.path, redact: redactorFor(workspaceRoot) };
+            if (name === "team_ui_worktree_check") return plain(await checkWorktreeMergeConflicts(options));
+            return plain(await mergeWorktreeIntoWorkspace({
+              ...options,
+              strategy: values.strategy === "merge" ? "merge" : "squash",
+              confirmed: values.confirmed === true,
+              ...(typeof values.commit_message === "string" ? { commitMessage: values.commit_message } : {}),
+              revalidate: async () => {
+                assertAuthorized(workspaceRoot);
+                const current = await resolveSidecarWorktree(board, checkout.path, signal);
+                if (current.binding || current.checkout.identity !== checkout.identity) {
+                  throw new TeamError("TEAM_CONFLICT", "工作树归属发生变化，请重新预检。", { message_i18n: uiI18n("backend.sidecar.error.worktreeOwnerChanged") });
+                }
+              },
+            }));
+          });
         default:
           if (name.startsWith("team_ui_avatar_") || name === "team_ui_get_avatars") {
             return avatarTool(name, values, context);
@@ -1465,18 +1571,19 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
       const state = resolveStateDir(root, stateDir);
       return [state, join(state, board)];
     },
-    async close() {
-      const openBoards = [...boards.values()];
-      boards.clear();
-      nativeTails.clear();
-      redactor = null;
-      for (const board of openBoards) {
-        try {
-          await board.close();
-        } catch {
-          // Closing is advisory; a journal that is already gone needs no cleanup.
-        }
-      }
+    close() {
+      closing ??= (async () => {
+        if (boardLeases > 0) await new Promise<void>((resolve) => { onBoardsIdle = resolve; });
+        for (const { board } of boards.values()) closeBoard(board);
+        boards.clear();
+        transcripts.clear();
+        nativeTails.clear();
+        await Promise.all(pendingBoardCloses);
+      })().finally(() => {
+        closing = undefined;
+        onBoardsIdle = undefined;
+      });
+      return closing;
     },
   };
 }

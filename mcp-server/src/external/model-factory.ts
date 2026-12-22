@@ -47,13 +47,14 @@
  *   anthropic-messages    -> @earendil-works/pi-ai/api/anthropic-messages
  *   google-generative-ai  -> @earendil-works/pi-ai/api/google-generative-ai
  *
- * The concrete adapter modules are imported directly (never the `.lazy.js`
- * wrappers): they are plain ESM with no `import.meta` use, so the esbuild CJS
- * bundle of the MCP server inlines them without a dynamic-import shim.
+ * The concrete adapter modules are loaded on the first request for their protocol
+ * (never via the pi-ai `.lazy.js` wrappers). Literal dynamic imports keep them
+ * deferred in the single-file esbuild CJS bundle, with no external chunks.
  */
 
 import type {
   Api,
+  AssistantMessage,
   AssistantMessageEventStream,
   FetchFunction,
   Model,
@@ -62,10 +63,7 @@ import type {
   ThinkingLevel,
   TranscriptContext,
 } from "@earendil-works/pi-ai";
-import { streamSimple as anthropicMessagesStreamSimple } from "@earendil-works/pi-ai/api/anthropic-messages";
-import { streamSimple as googleGenerativeAiStreamSimple } from "@earendil-works/pi-ai/api/google-generative-ai";
-import { streamSimple as openAiCompletionsStreamSimple } from "@earendil-works/pi-ai/api/openai-completions";
-import { streamSimple as openAiResponsesStreamSimple } from "@earendil-works/pi-ai/api/openai-responses";
+import { createAssistantMessageEventStream } from "@earendil-works/pi-ai/utils/event-stream";
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 import {
   isModelAlias,
@@ -162,12 +160,33 @@ interface ExternalAdapter {
   ): AssistantMessageEventStream;
 }
 
-const ADAPTERS: Readonly<Record<ExternalProtocol, ExternalAdapter>> = Object.freeze({
-  "openai-completions": { streamSimple: openAiCompletionsStreamSimple },
-  "openai-responses": { streamSimple: openAiResponsesStreamSimple },
-  "anthropic-messages": { streamSimple: anthropicMessagesStreamSimple },
-  "google-generative-ai": { streamSimple: googleGenerativeAiStreamSimple },
-});
+const loadAdapters: Readonly<Record<ExternalProtocol, () => Promise<ExternalAdapter>>> = {
+  "openai-completions": () => import("@earendil-works/pi-ai/api/openai-completions"),
+  "openai-responses": () => import("@earendil-works/pi-ai/api/openai-responses"),
+  "anthropic-messages": () => import("@earendil-works/pi-ai/api/anthropic-messages"),
+  "google-generative-ai": () => import("@earendil-works/pi-ai/api/google-generative-ai"),
+};
+const adapterLoads: Partial<Record<ExternalProtocol, ExternalAdapter | Promise<ExternalAdapter>>> = {};
+
+function loadAdapter(protocol: ExternalProtocol): ExternalAdapter | Promise<ExternalAdapter> {
+  // Memoize before awaiting so even different models share the first load. An
+  // individual request's cancellation never cancels another request's load.
+  return adapterLoads[protocol] ??= loadAdapters[protocol]().then(adapter => (adapterLoads[protocol] = adapter));
+}
+
+function failedStream(model: Model<Api>, signal: AbortSignal | undefined, message: string): AssistantMessageEventStream {
+  const stream = createAssistantMessageEventStream();
+  const reason = signal?.aborted ? "aborted" : "error";
+  const error: AssistantMessage = {
+    role: "assistant", content: [], api: model.api, provider: model.provider, model: model.id,
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+    stopReason: reason, errorMessage: reason === "aborted" ? "Request was aborted" : message, timestamp: Date.now(),
+  };
+  stream.push({ type: "error", reason, error });
+  stream.end(error);
+  return stream;
+}
 
 /** What the runtime needs to build one pi-agent-core `Agent` (SPEC 5.3). */
 export interface ExternalModelRuntime {
@@ -579,11 +598,12 @@ export function createExternalModel(config: ExternalModelConfig, apiKey: string)
   const endpoint = new URL(resolved.baseUrl);
   const keyless = apiKey === "" && isLoopbackHost(endpoint.hostname);
   const boundApiKey = keyless ? KEYLESS_SDK_MARKER : readApiKey(apiKey, resolved.alias);
-  const adapter = ADAPTERS[resolved.protocol];
   const model = buildModel(resolved);
   const origin = endpoint.origin;
 
   const streamFn: StreamFn = (_requestedModel, context, options) => {
+    const signal = options?.signal;
+    if (signal?.aborted) return failedStream(model, signal, "");
     // The configured endpoint and credential always win. The agent loop passes the
     // model from its own state and an `apiKey` it resolved from the provider id;
     // neither may redirect this member to a different host or a different key.
@@ -606,7 +626,21 @@ export function createExternalModel(config: ExternalModelConfig, apiKey: string)
     } else {
       forwarded.reasoning = reasoning;
     }
-    return adapter.streamSimple(requestModel, context, forwarded);
+    const start = (adapter: ExternalAdapter): AssistantMessageEventStream => {
+      if (signal?.aborted) return failedStream(requestModel, signal, "");
+      // Return the adapter's own stream: events, usage and in-flight aborts
+      // retain their native semantics. Only a setup throw needs a fallback.
+      try {
+        return adapter.streamSimple(requestModel, context, forwarded);
+      } catch {
+        return failedStream(requestModel, signal, "Could not start the external model request.");
+      }
+    };
+    const adapter = loadAdapter(resolved.protocol);
+    // StreamFn accepts both shapes; after the first load retain the synchronous path.
+    return adapter instanceof Promise
+      ? adapter.then(start, () => failedStream(requestModel, signal, "Could not load the external model adapter."))
+      : start(adapter);
   };
 
   return { model, streamFn };
