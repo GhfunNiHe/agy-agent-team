@@ -79,6 +79,13 @@ function connect(url: string, scope: { workspace?: string; board_id?: string; co
 }
 
 type Stream = ReturnType<typeof connect>;
+async function waitForRegistration(...streams: Stream[]) {
+  // HTTP headers acknowledge registration; ready waits for the sample we drive.
+  await vi.waitFor(() => {
+    for (const stream of streams) expect(stream.status).toBe(200);
+  });
+}
+
 async function event(stream: Stream, name: string) {
   await vi.waitFor(() => expect(stream.events.some((entry) => entry.name === name)).toBe(true));
   return stream.events.find((entry) => entry.name === name)!.data;
@@ -159,7 +166,7 @@ describe('shared SSE rounds', () => {
     activity = [{ toJSON: serialized }];
     const second = connect(url, { ...scope, conversation_id: SECOND_CONVERSATION.toUpperCase() });
     const third = connect(url, scope);
-    await Promise.all([event(second, 'ready'), event(third, 'ready')]);
+    await waitForRegistration(second, third);
     expect(resources.watchers.map(({ path }) => path).sort()).toEqual([
       dirname(board), board, config, join(config, 'runtime-control'),
     ].sort());
@@ -167,6 +174,7 @@ describe('shared SSE rounds', () => {
     expect(resources.intervals(HEARTBEAT_MS)).toHaveLength(1);
     const { tick } = resources.intervals(POLL_MS)[0]!;
     tick();
+    await Promise.all([event(second, 'ready'), event(third, 'ready')]);
     await Promise.all([event(first, 'native_activity'), event(second, 'host_theme'), event(third, 'host_theme')]);
     expect(first.events.map(({ name }) => name)).toContain('snapshot_changed');
     for (const stream of [second, third]) {
@@ -197,15 +205,17 @@ describe('shared SSE rounds', () => {
     const resources = observeSseResources();
     const { url } = await start({});
     const first = connect(url);
+    // Finish the auto-started round before joining and manually driving the next one.
+    await Promise.all([event(first, 'ready'), event(first, 'host_theme')]);
     const second = connect(url);
-    await Promise.all([event(first, 'ready'), event(second, 'ready')]);
+    await waitForRegistration(second);
     expect(resources.watchers).toHaveLength(2);
     expect(resources.intervals(POLL_MS)).toHaveLength(1);
     expect(resources.intervals(HEARTBEAT_MS)).toHaveLength(1);
     const poll = resources.intervals(POLL_MS)[0]!;
     const heartbeat = resources.intervals(HEARTBEAT_MS)[0]!;
     poll.tick();
-    await Promise.all([event(first, 'host_theme'), event(second, 'host_theme')]);
+    await Promise.all([event(second, 'ready'), event(second, 'host_theme')]);
     first.abort();
     await vi.waitFor(() => expect(first.ended).toBe(true));
     for (const watcher of resources.watchers) expect(watcher.close).not.toHaveBeenCalled();
@@ -256,12 +266,15 @@ describe('shared SSE rounds', () => {
     const revokedPoll = resources.intervals(POLL_MS)[0]!;
     const second = connect(url, scope);
     const other = connect(url, { workspace: otherWorkspace, board_id: 'example' });
-    await event(second, 'ready');
+    await waitForRegistration(second);
     revokedPoll.tick();
+    await event(second, 'ready');
     await Promise.all([second, other].map((stream) => event(stream, 'host_theme')));
     expect(resources.intervals(POLL_MS)).toHaveLength(2);
     held = new Promise((resolveHeld) => { release = resolveHeld; });
+    const nativeReads = readNativeSubagentActivity.mock.calls.length;
     revokedPoll.tick();
+    await vi.waitFor(() => expect(readNativeSubagentActivity).toHaveBeenCalledTimes(nativeReads + 1));
     expect(readNativeSubagentActivity).toHaveBeenLastCalledWith(workspace, 'example');
     authorized.delete(workspace);
     isWorkspaceAuthorized.mockClear();

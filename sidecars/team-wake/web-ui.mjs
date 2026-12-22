@@ -806,7 +806,8 @@ export function createSidecarWebServer(options = {}) {
         for (const client of group.clients) {
           if (!keepAuthorized(client) || client.joinedRound === round) continue;
           client.round = round;
-          if (client.snapshot !== undefined && snapshot !== client.snapshot && keepAuthorized(client)) {
+          const firstObservation = client.snapshot === undefined;
+          if (!firstObservation && snapshot !== client.snapshot && keepAuthorized(client)) {
             at ??= new Date().toISOString();
             sendEvent(client, "snapshot_changed", {
               workspace_root: workspaceRoot ?? null, board_id: boardId ?? null, at,
@@ -827,6 +828,8 @@ export function createSidecarWebServer(options = {}) {
           client.snapshot = snapshot;
           client.boards = boards;
           client.globalBoards = globalBoards;
+          // Once ready is observable, writes must be compared to this baseline, not absorbed by it.
+          if (firstObservation) sendEvent(client, "ready", { ok: true });
         }
 
         let nativeJson;
@@ -865,7 +868,15 @@ export function createSidecarWebServer(options = {}) {
           client.hostTheme = themeSignature;
         }
       } catch { /* a transient read failure keeps the last good snapshot */ }
-      finally { group.running = false; }
+      finally {
+        group.running = false;
+        // A joiner’s debounce can expire during this check; it still needs a fresh round.
+        for (const client of group.clients) {
+          if (client.joinedRound !== round) continue;
+          schedule();
+          break;
+        }
+      }
     }
 
     function schedule() {
@@ -935,8 +946,6 @@ export function createSidecarWebServer(options = {}) {
     for (const [name, value] of Object.entries(originHeaders(req))) {
       res.setHeader(name, value);
     }
-    res.flushHeaders?.();
-    res.write("event: ready\ndata: {\"ok\":true}\n\n");
 
     // Conversation IDs affect only delivery, not which data is observed.
     const key = JSON.stringify([workspaceRoot, boardId]);
@@ -960,6 +969,7 @@ export function createSidecarWebServer(options = {}) {
     req.once("aborted", close);
     res.once("close", close);
     res.once("error", close);
+    res.flushHeaders?.();
     // Seed each stream from its first shared observation without replaying it.
     if (first) void group.check();
     else group.schedule();
