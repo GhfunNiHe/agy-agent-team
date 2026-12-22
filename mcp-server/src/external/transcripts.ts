@@ -793,47 +793,51 @@ export class TranscriptStore {
   /**
    * Reads one page. Pass next_index from the previous page as afterIndex. An
    * omitted afterIndex starts at the first entry; the page always holds the
-   * entries written so far, never the ones still queued.
+   * entries written so far, never the ones still queued. A per-read redactor
+   * overrides the store default without changing the cached raw entries.
    */
-  async read(afterIndex?: number, limit?: number): Promise<TranscriptPage> {
+  async read(afterIndex?: number, limit?: number, redact?: Redactor): Promise<TranscriptPage> {
     const cursor = normalizeAfterIndex(afterIndex);
     const size = normalizeLimit(limit);
+    const currentRedactor = redact ?? this.redact;
     await this.flush().catch(() => undefined);
-    const all = await this.loadAll();
+    const all = await this.loadAll(currentRedactor);
     const start = lowerBound(all.entries, cursor + 1);
-    return pageOf(all.latest, all.first, cursor, sanitizeWindow(all.entries, this.redact, start, start + size));
+    return pageOf(all.latest, all.first, cursor, sanitizeWindow(all.entries, currentRedactor, start, start + size));
   }
 
   /**
    * Reads the newest window. The first look at a member uses this so the view
    * starts at the tail without walking through earlier pages.
    */
-  async readTail(limit?: number): Promise<TranscriptPage> {
+  async readTail(limit?: number, redact?: Redactor): Promise<TranscriptPage> {
     const size = normalizeLimit(limit);
+    const currentRedactor = redact ?? this.redact;
     await this.flush().catch(() => undefined);
-    const all = await this.loadAll();
-    return tailPageOf(all.latest, all.first, sanitizeWindow(all.entries, this.redact, Math.max(0, all.entries.length - size)));
+    const all = await this.loadAll(currentRedactor);
+    return tailPageOf(all.latest, all.first, sanitizeWindow(all.entries, currentRedactor, Math.max(0, all.entries.length - size)));
   }
 
   /** Reads the window just before beforeIndex; the reader walks backwards page by page. */
-  async readBefore(beforeIndex: number, limit?: number): Promise<TranscriptPage> {
+  async readBefore(beforeIndex: number, limit?: number, redact?: Redactor): Promise<TranscriptPage> {
     const cursor = normalizeBeforeIndex(beforeIndex);
     const size = normalizeLimit(limit);
+    const currentRedactor = redact ?? this.redact;
     await this.flush().catch(() => undefined);
-    const all = await this.loadAll();
+    const all = await this.loadAll(currentRedactor);
     const end = lowerBound(all.entries, cursor);
-    return beforePageOf(all.latest, all.first, cursor, sanitizeWindow(all.entries, this.redact, Math.max(0, end - size), end));
+    return beforePageOf(all.latest, all.first, cursor, sanitizeWindow(all.entries, currentRedactor, Math.max(0, end - size), end));
   }
 
   async nextIndex(): Promise<number> {
     await this.flush();
-    const all = await this.loadAll();
+    const all = await this.loadAll(this.redact);
     return all.latest + 1;
   }
 
   /** Verifies the cached prefix and reparses only when needed. */
-  private async loadAll(): Promise<{ entries: readonly TranscriptEntry[]; first: number; latest: number }> {
-    const entries = await this.readAll();
+  private async loadAll(redact: Redactor): Promise<{ entries: readonly TranscriptEntry[]; first: number; latest: number }> {
+    const entries = await this.readAll(redact);
     return { entries, first: entries[0]?.index ?? -1, latest: entries.at(-1)?.index ?? -1 };
   }
 
@@ -897,32 +901,32 @@ export class TranscriptStore {
     }
   }
 
-  private async resolveDirectories(create = true): Promise<void> {
+  private async resolveDirectories(create = true, redact = this.redact): Promise<void> {
     const expected: readonly { dir: string; expected: string }[] = [
       { dir: this.stateDir, expected: this.stateDir },
       { dir: path.join(this.stateDir, this.boardId), expected: path.join(this.stateDir, this.boardId) },
       { dir: this.directory, expected: this.directory },
     ];
     for (const entry of expected) {
-      if (create) await ensureDirectory(entry.dir, this.redact);
-      else if (!(await nodeFsp.lstat(entry.dir)).isDirectory()) throw unsafeState(this.redact, "invalid transcript directory", entry.dir);
+      if (create) await ensureDirectory(entry.dir, redact);
+      else if (!(await nodeFsp.lstat(entry.dir)).isDirectory()) throw unsafeState(redact, "invalid transcript directory", entry.dir);
       let resolved: string;
       try {
         resolved = await nodeFsp.realpath(entry.dir);
       } catch (error) {
-        throw fsFailure("resolve", entry.dir, error, this.redact);
+        throw fsFailure("resolve", entry.dir, error, redact);
       }
       if (!samePath(path.resolve(resolved), entry.expected)) {
-        throw unsafeState(this.redact, "the transcript directory resolves outside the workspace", entry.dir);
+        throw unsafeState(redact, "the transcript directory resolves outside the workspace", entry.dir);
       }
     }
   }
 
-  private async readAll(): Promise<readonly TranscriptEntry[]> {
-    try { await this.resolveDirectories(false); } catch { return []; }
+  private async readAll(redact: Redactor): Promise<readonly TranscriptEntry[]> {
+    try { await this.resolveDirectories(false, redact); } catch { return []; }
     let handle: FileHandle | undefined;
     try {
-      handle = await openExisting(this.filePath, false, this.redact);
+      handle = await openExisting(this.filePath, false, redact);
       let stat = await handle.stat({ bigint: true });
       // Retry cold if the file changes while we verify the prefix or read the tail.
       for (let attempt = 0; attempt < 3; attempt += 1) {
@@ -939,7 +943,7 @@ export class TranscriptStore {
       throw new Error("Transcript changed repeatedly during read.");
     } catch (error) {
       if (errorCodeOf(error) === "ENOENT" || error instanceof TeamError) return [];
-      throw fsFailure("read", this.filePath, error, this.redact);
+      throw fsFailure("read", this.filePath, error, redact);
     } finally { await handle?.close().catch(() => undefined); }
   }
 

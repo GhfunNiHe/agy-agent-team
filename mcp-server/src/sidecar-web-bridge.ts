@@ -34,7 +34,7 @@ import { basename, isAbsolute, join, resolve } from "node:path";
 
 import { APPROVAL_MODES } from "./approval.js";
 import { decideUiPlan, readApproval, reviewUiTask, saveApproval, uiPlanDecideArgs, uiTaskReviewArgs } from "./approval-actions.js";
-import { validateExternal } from "./tools/shared.js";
+import { validateExternal } from "./tools/validate.js";
 import { redactCredentialShapes, loadModelRegistry } from "./external/config.js";
 import type { Redactor } from "./external/config.js";
 import { executionDirectory, scanExecutionSnapshots, type ExecutionSnapshot } from "./external/execution-registry.js";
@@ -80,6 +80,7 @@ import {
   shouldSkipBoardCleanup,
   type AvailableBoard,
 } from "./ui/board-recovery.js";
+import { avatarUploadArgs } from "./ui/avatar-upload-schema.js";
 import { AVATAR_KEY_PATTERN, AVATAR_PACK_ID_PATTERN, AVATAR_PACK_LIMITS } from "./ui/contract.js";
 import { buildUiSnapshot, readPlanDetail, readTaskListPage } from "./ui/snapshot.js";
 import { readUiPreferences, saveUiPreferences, uiPreferencesGetArgs, uiPreferencesSaveArgs } from "./ui/preferences.js";
@@ -101,6 +102,8 @@ const MAX_IMPORT_FILES = 127;
 const MAX_TRANSCRIPT_LINE_BYTES = 16 * 1024;
 /** Upper bound of boards returned by one bootstrap/list call. */
 const MAX_BOARDS = 256;
+const BOARD_CACHE_LIMIT = 64;
+const TRANSCRIPT_CACHE_LIMIT = 32;
 /** Upper bound of workspace roots scanned by one bootstrap call. */
 const MAX_ROOTS = 10;
 /** One never-aborted signal for internal scans. */
@@ -163,6 +166,16 @@ export interface SidecarWebBridge {
   getBoardWatchPaths(workspaceRoot: string, boardId: string): string[];
   /** Closes every cached board journal. */
   close(): Promise<void>;
+}
+
+interface CachedBoard {
+  board: TaskBoard;
+  leases: number;
+}
+
+function pathCacheKey(path: string): string {
+  const absolute = resolve(path);
+  return process.platform === "win32" ? absolute.toLowerCase() : absolute;
 }
 
 interface NativeTailState {
@@ -342,7 +355,14 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
   const approvalHost = { env, home };
   const globalConfigPath = join(home, ".gemini", "config", "agent-team", "models.json");
   const brainDir = options.brainDir ?? join(home, DEFAULT_BRAIN_DIR);
-  const boards = new Map<string, TaskBoard>();
+  const boards = new Map<string, CachedBoard>();
+  // An evicted board with an active borrower remains usable until its last lease ends.
+  const evictedBoards = new Map<string, CachedBoard>();
+  const pendingBoardCloses = new Set<Promise<void>>();
+  let boardLeases = 0;
+  let onBoardsIdle: (() => void) | undefined;
+  let closing: Promise<void> | undefined;
+  const transcripts = new Map<string, TranscriptStore>();
   const nativeTails = new Map<string, { revision: string; tails: Map<string, NativeTailState> }>();
   const revisionKey = randomBytes(32);
   // The avatar pack importer binds each in-memory import session to the caller that
@@ -457,18 +477,41 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
     return digest.digest("hex");
   }
 
-  function boardFor(workspaceRoot: string, boardId: string): TaskBoard {
+  function closeBoard(board: TaskBoard): void {
+    const pending = board.close().catch(() => undefined);
+    pendingBoardCloses.add(pending);
+    void pending.then(() => pendingBoardCloses.delete(pending));
+  }
+
+  async function withBoard<T>(workspaceRoot: string, boardId: string, run: (board: TaskBoard) => Promise<T>): Promise<T> {
+    if (closing !== undefined) throw new TeamError("TEAM_CONFLICT", "The Sidecar board cache is closing.");
     const key = JSON.stringify([workspaceRoot, boardId]);
-    const existing = boards.get(key);
-    if (existing !== undefined) return existing;
-    const board = new TaskBoard({ workspaceRoot, boardId, stateDir });
-    boards.set(key, board);
-    return board;
+    const entry = boards.get(key) ?? evictedBoards.get(key)
+      ?? { board: new TaskBoard({ workspaceRoot, boardId, stateDir }), leases: 0 };
+    boards.delete(key);
+    evictedBoards.delete(key);
+    boards.set(key, entry);
+    entry.leases += 1;
+    boardLeases += 1;
+    if (boards.size > BOARD_CACHE_LIMIT) {
+      const [oldestKey, oldest] = boards.entries().next().value!;
+      boards.delete(oldestKey);
+      if (oldest.leases === 0) closeBoard(oldest.board);
+      else evictedBoards.set(oldestKey, oldest);
+    }
+    try {
+      return await run(entry.board);
+    } finally {
+      entry.leases -= 1;
+      if (entry.leases === 0 && evictedBoards.delete(key)) closeBoard(entry.board);
+      boardLeases -= 1;
+      if (boardLeases === 0) onBoardsIdle?.();
+    }
   }
 
   /** Board + workspace of one request; both arguments are mandatory and validated. */
-  function boardOf(args: Record<string, unknown>): TaskBoard {
-    return boardFor(requireRoot(args.workspace_root), requireBoardId(args.board_id));
+  function withRequestBoard<T>(args: Record<string, unknown>, run: (board: TaskBoard) => Promise<T>): Promise<T> {
+    return withBoard(requireRoot(args.workspace_root), requireBoardId(args.board_id), run);
   }
 
   /**
@@ -755,16 +798,17 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
     if (option === undefined) {
       throw invalid("This board is not available in the selected workspace.", "backend.sidecar.error.boardUnavailable", { board_id: boardId });
     }
-    const board = boardFor(root, boardId);
-    await rememberBoard(board, home);
-    const { workspaces } = await discoverSidecarBoards(context, signal, false);
-    const visible = choices.filter((item) => item.archived !== true || sameWorkspace(item.board_id, boardId));
-    return {
-      board_id: board.boardId,
-      workspace_root: board.workspaceRoot,
-      boards: visible,
-      ...(workspaces.length >= 2 ? { workspaces } : {}),
-    };
+    return withBoard(root, boardId, async (board) => {
+      await rememberBoard(board, home);
+      const { workspaces } = await discoverSidecarBoards(context, signal, false);
+      const visible = choices.filter((item) => item.archived !== true || sameWorkspace(item.board_id, boardId));
+      return {
+        board_id: board.boardId,
+        workspace_root: board.workspaceRoot,
+        boards: visible,
+        ...(workspaces.length >= 2 ? { workspaces } : {}),
+      };
+    });
   }
 
   /** Strips the storage prefix so a snapshot node id and a member record compare equal. */
@@ -848,27 +892,20 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
     delete node.read_only;
   }
   async function snapshotOf(
+    board: TaskBoard,
     args: Record<string, unknown>,
     context: SidecarWebToolContext | undefined,
   ): Promise<Record<string, unknown>> {
-    const board = boardOf(args);
     signalOf(context).throwIfAborted();
     if (args.plan_detail !== undefined) {
       if (args.task_list !== undefined) throw invalid("Request only one snapshot page.", "backend.sidecar.error.snapshotPage");
       return { ...await readPlanDetail(board, args.plan_detail, env) };
     }
     if (args.task_list !== undefined) return readTaskListPage(board, args.task_list, env);
-    const snapshot = await buildUiSnapshot(board, env);
-    let archived = false;
-    let archivedAt: string | undefined;
-    try {
-      const marker = await isBoardArchived(board.workspaceRoot, stateDir, board.boardId);
-      archived = marker.archived === true;
-      archivedAt = marker.archivedAt;
-    } catch {
-      archived = false;
-    }
-    const [native, runtimeCapability] = await Promise.all([
+    const snapshotResult = buildUiSnapshot(board, env);
+    const [snapshot, marker, native, runtimeCapability] = await Promise.all([
+      snapshotResult,
+      isBoardArchived(board.workspaceRoot, stateDir, board.boardId).catch(() => ({ archived: false } as const)),
       readNativeSubagentActivity(board.workspaceRoot, board.boardId),
       probeRuntimeBoardMembers({
         workspaceRoot: board.workspaceRoot,
@@ -877,7 +914,13 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
         home,
         signal: signalOf(context),
       }),
-    ]);
+    ]).catch(async (error: unknown) => {
+      // Keep the journal leased until snapshot construction settles, even if a
+      // parallel probe rejects first. Preserve snapshot errors' prior precedence.
+      await snapshotResult;
+      throw error;
+    });
+    const archivedAt = "archivedAt" in marker ? marker.archivedAt : undefined;
     const policy = resolveRuntimePolicy({ workspaceRoot: board.workspaceRoot, home });
     // A connected observer with no members must not mask a unique live owner.
     const liveMembers = runtimeCapability.members;
@@ -894,17 +937,17 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
       ...snapshot,
       runtime_connected: runtimeCapability.connected,
       continue_turn_increment: policy.continueTurnIncrement,
-      archived,
+      archived: marker.archived === true,
       ...(archivedAt === undefined ? {} : { archived_at: archivedAt }),
       native_activity: native,
     };
   }
 
   async function memberTranscript(
+    board: TaskBoard,
     args: Record<string, unknown>,
     context: SidecarWebToolContext | undefined,
   ): Promise<Record<string, unknown>> {
-    const board = boardOf(args);
     signalOf(context).throwIfAborted();
     const memberId = requiredText(args.member_id, "member_id", 200);
     if (!MEMBER_ID_PATTERN.test(memberId)) throw invalid("member_id is not a valid member id", "backend.sidecar.error.memberId", { field: "member_id" });
@@ -918,13 +961,18 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
     if (beforeIndex !== undefined && afterIndex !== undefined) {
       throw invalid("before_index cannot be combined with after_index", "backend.sidecar.error.indexConflict", { field: "before_index" });
     }
-    // Sidecar only reads the persisted transcript; the runtime owns its writer.
-    // The store caches already-redacted entries by file identity, so even an
-    // unchanged file needs a fresh reader when the request's credentials change.
-    const store = new TranscriptStore(
-      board.workspaceRoot, board.boardId, memberId, redactorFor(board.workspaceRoot), board.stateDir,
-    );
-    const page = tail === true ? await store.readTail(limit) : beforeIndex !== undefined ? await store.readBefore(beforeIndex, limit) : await store.read(afterIndex, limit);
+    // Sidecar is a reader only. Cache the parsed raw prefix, not a credential
+    // snapshot; every returned page must use this request's current redactor.
+    const key = JSON.stringify([pathCacheKey(board.workspaceRoot), pathCacheKey(board.stateDir), board.boardId, memberId]);
+    const store = transcripts.get(key)
+      ?? new TranscriptStore(board.workspaceRoot, board.boardId, memberId, redactCredentialShapes, board.stateDir);
+    transcripts.delete(key);
+    transcripts.set(key, store);
+    if (transcripts.size > TRANSCRIPT_CACHE_LIMIT) transcripts.delete(transcripts.keys().next().value!);
+    const redact = redactorFor(board.workspaceRoot);
+    const page = tail === true ? await store.readTail(limit, redact)
+      : beforeIndex !== undefined ? await store.readBefore(beforeIndex, limit, redact)
+      : await store.read(afterIndex, limit, redact);
     return plain(page);
   }
 
@@ -1036,11 +1084,7 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
         delete payload.workspace_root;
         delete payload.board_id;
         delete payload.view_token;
-        const [{ uiAvatarUploadArgs }, { validateExternal }] = await Promise.all([
-          import("./tools/ui-tools.js"),
-          import("./tools/shared.js"),
-        ]);
-        const upload = validateExternal(uiAvatarUploadArgs.omit({ view_token: true }), payload);
+        const upload = validateExternal(avatarUploadArgs, payload);
         await avatars.uploadAvatar(root, { ...upload, scope });
         return settings();
       }
@@ -1276,9 +1320,9 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
         case "team_ui_select_board":
           return selectBoard(values, context);
         case "team_ui_get_snapshot":
-          return snapshotOf(values, context);
+          return withRequestBoard(values, (board) => snapshotOf(board, values, context));
         case "team_ui_member_transcript":
-          return memberTranscript(values, context);
+          return withRequestBoard(values, (board) => memberTranscript(board, values, context));
         case "team_ui_approval_get":
           return approvalOf(requireRoot(values.workspace_root));
         case "team_ui_approval_save": {
@@ -1296,49 +1340,48 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
           // Origin and the Sidecar session header have already been checked by
           // the HTTP adapter. An MCP App token is never authority in this bridge.
           const { view_token: _view, workspace_root: _root, board_id: _board, ...payload } = values;
-          const board = boardOf(values);
-          return name === "team_ui_plan_decide"
+          return withRequestBoard(values, async (board) => name === "team_ui_plan_decide"
             ? decideUiPlan(board, validateExternal(uiPlanDecideArgs, payload), approvalHost)
-            : reviewUiTask(board, validateExternal(uiTaskReviewArgs, payload), approvalHost);
+            : reviewUiTask(board, validateExternal(uiTaskReviewArgs, payload), approvalHost));
         }
         case "team_ui_sidecar_enable":
           return plain(await enableSidecarConfig(home));
-        case "team_ui_task_diff": {
-          const board = boardOf(values);
-          const taskId = requiredText(values.task_id, "task_id", 64);
-          const file = values.file_path === undefined ? undefined : normalizeDiffFilePath(values.file_path);
-          const ownerMemberId = await ownerMemberIdOf(board, taskId);
-          const withFallback = optionalBoolean(values.include_workspace_fallback, "include_workspace_fallback") === true;
-          // The runtime owns live members and therefore the only truthful member
-          // worktree; forward first, then fall back to the main workspace when no
-          // runtime is connected so the read-only UI still works (P1-07).
-          try {
-            return plain(await forwardRuntimeControlTool(
-              "team_ui_task_diff",
-              { workspace_root: board.workspaceRoot, board_id: board.boardId, task_id: taskId,
-                ...(file === undefined ? {} : { file_path: file }), include_workspace_fallback: withFallback },
-              {
-                workspaceRoot: board.workspaceRoot,
-                boardId: board.boardId,
-                stateDir,
-                ...(ownerMemberId === undefined ? {} : { memberId: ownerMemberId }),
-                home,
-                signal: signalOf(context),
-                timeoutMs: 8_000,
-              },
-            ));
-          } catch (error) {
-            if (!(error instanceof TeamError) || error.code !== "TEAM_RUNTIME_UNAVAILABLE") throw error;
-          }
-          return plain(await getScopedTaskDiff(board, {
-            taskId,
-            file_path: file,
-            includeWorkspaceFallback: withFallback,
-            includeDescription: true,
-            redact: redactorFor(board.workspaceRoot),
-            ...(context?.signal === undefined ? {} : { signal: context.signal }),
-          }));
-        }
+        case "team_ui_task_diff":
+          return withRequestBoard(values, async (board) => {
+            const taskId = requiredText(values.task_id, "task_id", 64);
+            const file = values.file_path === undefined ? undefined : normalizeDiffFilePath(values.file_path);
+            const ownerMemberId = await ownerMemberIdOf(board, taskId);
+            const withFallback = optionalBoolean(values.include_workspace_fallback, "include_workspace_fallback") === true;
+            // The runtime owns live members and therefore the only truthful member
+            // worktree; forward first, then fall back to the main workspace when no
+            // runtime is connected so the read-only UI still works (P1-07).
+            try {
+              return plain(await forwardRuntimeControlTool(
+                "team_ui_task_diff",
+                { workspace_root: board.workspaceRoot, board_id: board.boardId, task_id: taskId,
+                  ...(file === undefined ? {} : { file_path: file }), include_workspace_fallback: withFallback },
+                {
+                  workspaceRoot: board.workspaceRoot,
+                  boardId: board.boardId,
+                  stateDir,
+                  ...(ownerMemberId === undefined ? {} : { memberId: ownerMemberId }),
+                  home,
+                  signal: signalOf(context),
+                  timeoutMs: 8_000,
+                },
+              ));
+            } catch (error) {
+              if (!(error instanceof TeamError) || error.code !== "TEAM_RUNTIME_UNAVAILABLE") throw error;
+            }
+            return plain(await getScopedTaskDiff(board, {
+              taskId,
+              file_path: file,
+              includeWorkspaceFallback: withFallback,
+              includeDescription: true,
+              redact: redactorFor(board.workspaceRoot),
+              ...(context?.signal === undefined ? {} : { signal: context.signal }),
+            }));
+          });
         case "team_ui_board_archive": {
           const root = requireRoot(values.workspace_root);
           const boardId = requireBoardId(values.board_id);
@@ -1437,64 +1480,65 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
         case "team_ui_task_reassign_retry": {
           const root = requireRoot(values.workspace_root);
           const boardId = requireBoardId(values.board_id);
-          const board = boardOf(values);
-          const explicitMemberId = typeof values.member_id === "string" && values.member_id.trim().length > 0
-            ? values.member_id.trim()
-            : undefined;
-          const memberId = explicitMemberId ?? await ownerMemberIdOf(board, values.task_id);
-          return forwardRuntimeControlTool(
-            name,
-            { ...values, workspace_root: root, board_id: boardId },
-            {
-              workspaceRoot: root,
-              boardId,
-              stateDir,
-              ...(memberId === undefined ? {} : { memberId }),
-              home,
-              signal: signalOf(context),
-            },
-          );
+          return withBoard(root, boardId, async (board) => {
+            const explicitMemberId = typeof values.member_id === "string" && values.member_id.trim().length > 0
+              ? values.member_id.trim()
+              : undefined;
+            const memberId = explicitMemberId ?? await ownerMemberIdOf(board, values.task_id);
+            return forwardRuntimeControlTool(
+              name,
+              { ...values, workspace_root: root, board_id: boardId },
+              {
+                workspaceRoot: root,
+                boardId,
+                stateDir,
+                ...(memberId === undefined ? {} : { memberId }),
+                home,
+                signal: signalOf(context),
+              },
+            );
+          });
         }
         case "team_ui_worktree_check":
-        case "team_ui_worktree_merge": {
-          const board = boardOf(values);
-          const { workspaceRoot, boardId } = board;
-          const signal = signalOf(context);
-          const forward = (args: Record<string, unknown>, memberId?: string) => forwardRuntimeControlTool(
-            name, { ...args, workspace_root: workspaceRoot, board_id: boardId },
-            { workspaceRoot, boardId, stateDir, home, signal, ...(memberId ? { memberId } : {}) },
-          );
-          const member = values.member_id === undefined ? undefined : requiredText(values.member_id, "member_id", 128);
-          if (values.task_id !== undefined) {
-            const task = requiredText(values.task_id, "task_id", 64);
-            return forward(values, member ?? await ownerMemberIdOf(board, task));
-          }
-          // The member panel only asks for the live path. Never send a merge or
-          // preflight as a member-only action: the runtime needs the task binding.
-          if (name === "team_ui_worktree_check" && values.path_only === true) return forward(values, member);
-          const candidate = requiredText(values.worktree_path, "worktree_path");
-          const { checkout, binding } = await resolveSidecarWorktree(board, candidate, signal);
-          if (binding) {
-            if (member && member !== binding.member_id) throw invalid("member_id 与工作树归属不一致。", "backend.sidecar.error.memberWorktreeMismatch");
-            return forward({ ...values, ...binding, worktree_path: checkout.path }, binding.member_id);
-          }
-          if (member || values.confirmation_id !== undefined) throw invalid("任务级工作树操作需要明确的任务归属。", "backend.sidecar.error.taskWorktreeBinding");
-          const options = { workspaceRoot, artifactBoardId: boardId, worktreePath: checkout.path, redact: redactorFor(workspaceRoot) };
-          if (name === "team_ui_worktree_check") return plain(await checkWorktreeMergeConflicts(options));
-          return plain(await mergeWorktreeIntoWorkspace({
-            ...options,
-            strategy: values.strategy === "merge" ? "merge" : "squash",
-            confirmed: values.confirmed === true,
-            ...(typeof values.commit_message === "string" ? { commitMessage: values.commit_message } : {}),
-            revalidate: async () => {
-              assertAuthorized(workspaceRoot);
-              const current = await resolveSidecarWorktree(board, checkout.path, signal);
-              if (current.binding || current.checkout.identity !== checkout.identity) {
-                throw new TeamError("TEAM_CONFLICT", "工作树归属发生变化，请重新预检。", { message_i18n: uiI18n("backend.sidecar.error.worktreeOwnerChanged") });
-              }
-            },
-          }));
-        }
+        case "team_ui_worktree_merge":
+          return withRequestBoard(values, async (board) => {
+            const { workspaceRoot, boardId } = board;
+            const signal = signalOf(context);
+            const forward = (args: Record<string, unknown>, memberId?: string) => forwardRuntimeControlTool(
+              name, { ...args, workspace_root: workspaceRoot, board_id: boardId },
+              { workspaceRoot, boardId, stateDir, home, signal, ...(memberId ? { memberId } : {}) },
+            );
+            const member = values.member_id === undefined ? undefined : requiredText(values.member_id, "member_id", 128);
+            if (values.task_id !== undefined) {
+              const task = requiredText(values.task_id, "task_id", 64);
+              return forward(values, member ?? await ownerMemberIdOf(board, task));
+            }
+            // The member panel only asks for the live path. Never send a merge or
+            // preflight as a member-only action: the runtime needs the task binding.
+            if (name === "team_ui_worktree_check" && values.path_only === true) return forward(values, member);
+            const candidate = requiredText(values.worktree_path, "worktree_path");
+            const { checkout, binding } = await resolveSidecarWorktree(board, candidate, signal);
+            if (binding) {
+              if (member && member !== binding.member_id) throw invalid("member_id 与工作树归属不一致。", "backend.sidecar.error.worktreeOwnerMismatch");
+              return forward({ ...values, ...binding, worktree_path: checkout.path }, binding.member_id);
+            }
+            if (member || values.confirmation_id !== undefined) throw invalid("任务级工作树操作需要明确的任务归属。", "backend.sidecar.error.taskWorktreeBinding");
+            const options = { workspaceRoot, artifactBoardId: boardId, worktreePath: checkout.path, redact: redactorFor(workspaceRoot) };
+            if (name === "team_ui_worktree_check") return plain(await checkWorktreeMergeConflicts(options));
+            return plain(await mergeWorktreeIntoWorkspace({
+              ...options,
+              strategy: values.strategy === "merge" ? "merge" : "squash",
+              confirmed: values.confirmed === true,
+              ...(typeof values.commit_message === "string" ? { commitMessage: values.commit_message } : {}),
+              revalidate: async () => {
+                assertAuthorized(workspaceRoot);
+                const current = await resolveSidecarWorktree(board, checkout.path, signal);
+                if (current.binding || current.checkout.identity !== checkout.identity) {
+                  throw new TeamError("TEAM_CONFLICT", "工作树归属发生变化，请重新预检。", { message_i18n: uiI18n("backend.sidecar.error.worktreeOwnerChanged") });
+                }
+              },
+            }));
+          });
         default:
           if (name.startsWith("team_ui_avatar_") || name === "team_ui_get_avatars") {
             return avatarTool(name, values, context);
@@ -1513,17 +1557,19 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
       const state = resolveStateDir(root, stateDir);
       return [state, join(state, board)];
     },
-    async close() {
-      const openBoards = [...boards.values()];
-      boards.clear();
-      nativeTails.clear();
-      for (const board of openBoards) {
-        try {
-          await board.close();
-        } catch {
-          // Closing is advisory; a journal that is already gone needs no cleanup.
-        }
-      }
+    close() {
+      closing ??= (async () => {
+        if (boardLeases > 0) await new Promise<void>((resolve) => { onBoardsIdle = resolve; });
+        for (const { board } of boards.values()) closeBoard(board);
+        boards.clear();
+        transcripts.clear();
+        nativeTails.clear();
+        await Promise.all(pendingBoardCloses);
+      })().finally(() => {
+        closing = undefined;
+        onBoardsIdle = undefined;
+      });
+      return closing;
     },
   };
 }

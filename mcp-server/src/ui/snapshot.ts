@@ -119,6 +119,7 @@ interface PlanSummary {
 
 interface NormalizedTask {
   id: string;
+  sortNumber: number;
   revision: number;
   subject: string;
   status: "pending" | "in_progress" | "completed" | "blocked" | "interrupted";
@@ -206,7 +207,7 @@ interface NodeSeed {
   costUsd: number | null;
   /** Trusted member id from the activity record; used to resolve a binding. */
   rawId: string | null;
-  taskIds: string[];
+  tasks: NormalizedTask[];
   logs: UiLog[];
 }
 
@@ -276,12 +277,16 @@ export function clipBySize(value: string, maxChars: number, maxBytes: number): s
   return value;
 }
 
-function safeRedact(value: string, redact: Redactor): string {
+function tryRedact(value: string, redact: Redactor): string | undefined {
   try {
     const safe: unknown = redact(value);
     if (typeof safe === "string") return safe;
   } catch { /* The configured redactor is best effort. */ }
-  return conservativeRedact(value);
+  return undefined;
+}
+
+function safeRedact(value: string, redact: Redactor): string {
+  return tryRedact(value, redact) ?? conservativeRedact(value);
 }
 
 /** Preserve Markdown line breaks, tabs and indentation. Redact before taking a prefix. */
@@ -302,41 +307,42 @@ const CONSERVATIVE_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
   [/((?:api[-_ ]?key|access[-_ ]?token|secret|password|token)\s*[:=]\s*)[^\s,;]+/giu, "$1[redacted]"],
 ];
 
+// Every conservative rule requires one of these literals (the assignment
+// alternatives all end in key, token, secret or password). Keep /iu here:
+// Unicode case folding also applies to the original Bearer/assignment rules.
+const CONSERVATIVE_CANDIDATE = /sk-|AIza|gh[pousr]_|bearer\s|(?:key|token|secret|password)\s*[:=]/iu;
+
 export function conservativeRedact(text: string): string {
+  // The shortest possible match is "token=x". Most display strings need no
+  // replacement, so avoid six scans without skipping configured literal keys.
+  if (text.length < 7 || !CONSERVATIVE_CANDIDATE.test(text)) return text;
   let output = text;
   for (const [pattern, replacement] of CONSERVATIVE_PATTERNS) {
-    pattern.lastIndex = 0;
     output = output.replace(pattern, replacement);
   }
   return output;
 }
 
 /**
- * Loads the configured credential-aware redactor. A broken or missing model
- * registry must not fail the visual board, so the conservative fallback is used
- * and every free-text field is additionally passed through it.
+ * The model/Web shapes aren't supersets: e.g. word boundaries on sk-/Bearer,
+ * no Google/GitHub patterns, and different assignment separators, thresholds
+ * and value alphabets. Keep the ordered conservative rules for candidates.
  */
 function resolveRedactor(workspaceRoot: string, env: NodeJS.ProcessEnv | undefined): Redactor {
-  let configured: Redactor | null = null;
+  let model: Redactor | undefined;
   try {
-    const registry = loadModelRegistry(workspaceRoot, { env: env ?? process.env });
-    if (typeof registry.redact === "function") configured = registry.redact;
-  } catch {
-    configured = null;
-  }
-  try { configured = createWebRedactor({ workspaceRoot, env }, configured ?? conservativeRedact); } catch { /* retain model redaction */ }
-  return (text: string): string => {
-    let redacted: unknown = text;
-    if (configured !== null) {
-      try {
-        redacted = configured(text);
-      } catch {
-        redacted = text;
-      }
-    }
-    const safe = typeof redacted === "string" ? redacted : text;
-    return conservativeRedact(safe);
-  };
+    const { redact } = loadModelRegistry(workspaceRoot, { env: env ?? process.env });
+    if (typeof redact === "function") model = redact;
+  } catch { /* Model configuration is optional. */ }
+  // Web replaces its literals, calls this continuation, then checks for
+  // remaining model settings secrets (including encoded copies). Preserve
+  // that order so the registry can remove literal keys without losing context.
+  const modelSafe: Redactor = model === undefined ? (value) => value : (value) => tryRedact(value, model) ?? value;
+  let web: Redactor | undefined;
+  try { web = createWebRedactor({ workspaceRoot, env }, modelSafe); }
+  catch { /* Web configuration is optional. */ }
+  if (web === undefined && model === undefined) return conservativeRedact;
+  return (text) => conservativeRedact((web === undefined ? undefined : tryRedact(text, web)) ?? modelSafe(text));
 }
 
 function redactText(
@@ -371,18 +377,18 @@ function isoOrNull(value: unknown): string | null {
   return Number.isFinite(time) ? new Date(time).toISOString() : null;
 }
 
-/** Picks the newest valid ISO timestamp; ties keep the first value. */
-function latestIso(...values: ReadonlyArray<string | null | undefined>): string | null {
-  let latest: string | null = null;
-  let latestTime = Number.NEGATIVE_INFINITY;
-  for (const value of values) {
-    if (value === null || value === undefined) continue;
-    const time = Date.parse(value);
-    if (!Number.isFinite(time) || time <= latestTime) continue;
-    latest = value;
-    latestTime = time;
-  }
-  return latest;
+// Normalized four-digit UTC years sort lexically. Wider ISO years carry a
+// leading sign, so compare those numerically to preserve the same ordering.
+function compareIso(left: string, right: string): number {
+  return left.length === 24 && right.length === 24
+    ? compareText(left, right)
+    : Date.parse(left) - Date.parse(right);
+}
+
+/** Picks the newest normalized ISO timestamp; ties keep the first value. */
+function latestIso(left: string | null, right: string | null): string | null {
+  if (left === null) return right;
+  return right !== null && compareIso(left, right) < 0 ? right : left;
 }
 
 function isRecentTimestamp(timestamp: string | null, now: number, windowMs: number): boolean {
@@ -411,16 +417,9 @@ function validTaskId(value: unknown): string | null {
 }
 
 function taskNumber(id: string): number {
-  const match = /^task-([0-9]+)$/u.exec(id);
-  if (match === null) return Number.MAX_SAFE_INTEGER;
-  const digits = match[1];
-  if (digits === undefined) return Number.MAX_SAFE_INTEGER;
-  const number = Number.parseInt(digits, 10);
+  // normalizeTask already checked the full task ID syntax.
+  const number = Number(id.slice(5));
   return Number.isSafeInteger(number) ? number : Number.MAX_SAFE_INTEGER;
-}
-
-function compareTaskIds(left: string, right: string): number {
-  return taskNumber(left) - taskNumber(right) || compareText(left, right);
 }
 
 function normalizeTaskIdArray(value: unknown): string[] {
@@ -521,6 +520,7 @@ function normalizeTask(value: unknown): NormalizedTask | null {
   }
   return {
     id,
+    sortNumber: taskNumber(id),
     revision,
     subject,
     status: held ? "blocked" : status,
@@ -622,7 +622,7 @@ function normalizeBoardSnapshot(value: unknown, board: TaskBoard): BoardData | n
 }
 
 function compareNormalizedTasks(left: NormalizedTask, right: NormalizedTask): number {
-  return taskNumber(left.id) - taskNumber(right.id) || compareText(left.id, right.id);
+  return left.sortNumber - right.sortNumber || compareText(left.id, right.id);
 }
 
 async function readBoardPages(board: TaskBoard): Promise<BoardData> {
@@ -688,11 +688,7 @@ function safeToolName(value: unknown): string | null {
 }
 
 function compareLogs(left: UiLog, right: UiLog): number {
-  const leftTime = Date.parse(left.at);
-  const rightTime = Date.parse(right.at);
-  const safeLeft = Number.isFinite(leftTime) ? leftTime : 0;
-  const safeRight = Number.isFinite(rightTime) ? rightTime : 0;
-  return safeLeft - safeRight || compareText(left.at, right.at);
+  return compareIso(left.at, right.at);
 }
 
 function normalizeLogs(
@@ -941,7 +937,7 @@ function createLeadSeed(): NodeSeed {
     usage: null,
     costUsd: null,
     rawId: null,
-    taskIds: [],
+    tasks: [],
     logs: [],
   };
 }
@@ -957,7 +953,7 @@ function mergeActivity(seed: NodeSeed, member: ActivityMember): void {
   seed.usage = member.usage;
   seed.usageByModel = member.usageByModel;
   seed.costUsd = member.costUsd;
-  seed.logs = member.logs.slice();
+  seed.logs = member.logs;
 }
 
 function aliasKey(value: string): string {
@@ -1132,12 +1128,11 @@ type LocalizedSnapshot = Omit<UiSnapshot, "events" | "nodes" | "totals"> & {
 
 function pushEvent(
   entries: LocalizedEvent[],
-  at: string | null,
+  timestamp: string | null,
   label: string,
   id: string,
   metadata: Pick<LocalizedEvent, "task_id" | "member_id" | "kind" | "label_i18n"> = {},
 ): void {
-  const timestamp = isoOrNull(at);
   const boundedLabel = clipIfNeeded(label, MAX_EVENT_LABEL_CHARS, MAX_EVENT_LABEL_BYTES);
   if (timestamp === null || boundedLabel.length === 0) return;
   entries.push({ id, at: timestamp, label: boundedLabel, ...metadata });
@@ -1175,7 +1170,7 @@ function collectEvents(
       if (type === "complete" && tasks.get(task_id)?.evidence.accepted === false) continue;
       const author = typeof owner === "string" ? byAliasSeed.get(aliasKey(owner)) : undefined;
       const { label, ...i18n } = taskEventLabel(task_id, type, redact);
-      pushEvent(entries, at, label,
+      pushEvent(entries, isoOrNull(at), label,
         "task-event:" + task_id + ":" + revision, { ...i18n, task_id, member_id: author?.id,
           kind: type === "complete" || type === "claim" ? type : undefined });
     }
@@ -1229,8 +1224,8 @@ function collectEvents(
   }
 
   // Stable sort preserves journal order for revisions at the same time.
-  entries.sort((left, right) => Date.parse(left.at) - Date.parse(right.at));
-  return entries.slice(-MAX_EVENTS);
+  entries.sort((left, right) => compareIso(left.at, right.at));
+  return entries.length > MAX_EVENTS ? entries.slice(-MAX_EVENTS) : entries;
 }
 
 function taskLogState(task: NormalizedTask): ActivityState {
@@ -1294,8 +1289,8 @@ function taskFallbackLogs(
   timestamp: string,
   redact: Redactor,
 ): LocalizedLog[] {
-  const sorted = [...tasks].sort(compareNormalizedTasks);
-  const selected = sorted.slice(Math.max(0, sorted.length - MAX_LOGS_PER_NODE));
+  // Assignment visits the already sorted, unique board tasks.
+  const selected = tasks.length > MAX_LOGS_PER_NODE ? tasks.slice(-MAX_LOGS_PER_NODE) : tasks;
   return selected.map((task) => {
     const label = "Task " + task.id + " · " + taskStatusText(task.status);
     return {
@@ -1337,16 +1332,11 @@ function finalizeLogs(
   boardUpdatedAt: string | null,
   redact: Redactor,
 ): LocalizedLog[] {
-  let logs = seed.logs.slice();
-  if (logs.length === 0) {
-    if (seed.kind === "lead" && plan !== null) {
-      logs.push(planLog(plan, boardUpdatedAt));
-    } else if (tasks.length > 0) {
-      logs = taskFallbackLogs(tasks, boardUpdatedAt ?? EPOCH_ISO, redact);
-    }
-  }
-  logs.sort(compareLogs);
-  return logs.length > MAX_LOGS_PER_NODE ? logs.slice(logs.length - MAX_LOGS_PER_NODE) : logs;
+  // Activity logs are already normalized, sorted and capped. fitSnapshot
+  // reassigns node logs instead of mutating the activity-derived arrays.
+  if (seed.logs.length > 0) return seed.logs;
+  if (seed.kind === "lead" && plan !== null) return [planLog(plan, boardUpdatedAt)];
+  return taskFallbackLogs(tasks, boardUpdatedAt ?? EPOCH_ISO, redact).sort(compareLogs);
 }
 
 function finalizeSeedState(
@@ -1387,12 +1377,15 @@ function computeOverlaps(tasks: readonly NormalizedTask[]): TaskPair[] {
   const pairs: TaskPair[] = [];
   for (let leftIndex = 0; leftIndex < tasks.length; leftIndex += 1) {
     const left = tasks[leftIndex];
-    if (left === undefined || left.owner === null) continue;
+    // An authoritative empty overlap list already rules out every pair with
+    // this task on the left; the legacy scope fallback only applies to null.
+    if (left === undefined || left.owner === null || left.status !== "in_progress"
+      || left.overlapTaskIds?.size === 0) continue;
+    const leftOwner = aliasKey(left.owner);
     for (let rightIndex = leftIndex + 1; rightIndex < tasks.length; rightIndex += 1) {
       const right = tasks[rightIndex];
-      if (right === undefined || right.owner === null) continue;
-      if (left.status !== "in_progress" || right.status !== "in_progress") continue;
-      if (aliasKey(left.owner) === aliasKey(right.owner)) continue;
+      if (right === undefined || right.owner === null || right.status !== "in_progress"
+        || leftOwner === aliasKey(right.owner)) continue;
       const overlap = left.overlapTaskIds?.has(right.id)
         ?? right.overlapTaskIds?.has(left.id)
         ?? left.scopeKeys.some((scope) => right.scopeKeys.some((other) => scopesOverlap(scope, other)));
@@ -1453,8 +1446,55 @@ function summarizeTaskStates(
   };
 }
 
-function snapshotBytes(snapshot: UiSnapshot): number {
-  return Buffer.byteLength(JSON.stringify(snapshot), "utf8");
+// The projection is plain JSON data. Six bytes per UTF-16 code unit covers
+// every UTF-8 character, JSON escape and well-formed lone-surrogate escape.
+// 32 covers the longest decimal/exponent rendering of an IEEE-754 Number
+// (including its sign), and also the "null" rendering of non-finite values.
+function jsonByteUpperBound(value: unknown, remaining: number): number {
+  if (value === null || value === undefined) return 4;
+  if (typeof value === "string") return 2 + value.length * 6;
+  if (typeof value === "number") return 32;
+  if (typeof value === "boolean") return 5;
+  if (typeof value !== "object" || "toJSON" in value) return Infinity;
+  if (Array.isArray(value)) {
+    let bytes = 2 + Math.max(0, value.length - 1);
+    for (const item of value) {
+      bytes += jsonByteUpperBound(item, remaining - bytes);
+      if (bytes > remaining) break;
+    }
+    return bytes;
+  }
+  if (Object.getPrototypeOf(value) !== Object.prototype) return Infinity;
+  const record = value as Record<string, unknown>;
+  let bytes = 2;
+  for (const key in record) {
+    if (!Object.hasOwn(record, key) || record[key] === undefined) continue;
+    // Includes quotes, colon and a comma (also counted for the first key).
+    bytes += 4 + key.length * 6 + jsonByteUpperBound(record[key], remaining - bytes);
+    if (bytes > remaining) break;
+  }
+  return bytes;
+}
+
+function snapshotBytes(value: unknown): number {
+  return Buffer.byteLength(JSON.stringify(value), "utf8");
+}
+
+/** Exact wire size, reserializing only the top-level sections a stage changed. */
+function snapshotByteCounter(snapshot: UiSnapshot) {
+  const { tasks, nodes, edges, events, plan, totals, ...header } = snapshot;
+  let bytes = snapshotBytes(header);
+  const sizes = { tasks: 0, nodes: 0, edges: 0, events: 0, plan: 0, totals: 0 };
+  return (...changed: (keyof typeof sizes)[]): boolean => {
+    for (const key of changed) {
+      const value = snapshot[key];
+      // The header is nonempty. Add one comma, two quotes and one colon.
+      const size = value === undefined ? 0 : key.length + 4 + snapshotBytes(value);
+      bytes += size - sizes[key];
+      sizes[key] = size;
+    }
+    return bytes <= MAX_SNAPSHOT_BYTES;
+  };
 }
 
 function legacyReworks(task: NormalizedTask): number {
@@ -1463,15 +1503,18 @@ function legacyReworks(task: NormalizedTask): number {
   return Math.max(0, rounds - 1);
 }
 
-function trimTaskLists(task: UiTask, scopes: number, dependencies: number): void {
-  if (task.write_scopes.length > scopes) {
+function trimTaskLists(task: UiTask, scopes: number, dependencies: number): boolean {
+  const trimScopes = task.write_scopes.length > scopes;
+  const trimDependencies = task.blocked_by.length > dependencies;
+  if (trimScopes) {
     task.write_scopes_total ??= task.write_scopes.length;
     task.write_scopes = task.write_scopes.slice(0, scopes);
   }
-  if (task.blocked_by.length > dependencies) {
+  if (trimDependencies) {
     task.blocked_by_total ??= task.blocked_by.length;
     task.blocked_by = task.blocked_by.slice(0, dependencies);
   }
+  return trimScopes || trimDependencies;
 }
 
 /** Paging never uses truncated snapshot previews. Every returned row includes the full settings. */
@@ -1540,78 +1583,121 @@ export async function readTaskListPage(board: TaskBoard, request: unknown, env?:
 
 /** Last-resort shaping that keeps the transport payload below the host cap. */
 function fitSnapshot(snapshot: UiSnapshot): UiSnapshot {
-  let bytes = snapshotBytes(snapshot);
-  if (bytes <= MAX_SNAPSHOT_BYTES) return snapshot;
+  if (jsonByteUpperBound(snapshot, MAX_SNAPSHOT_BYTES) <= MAX_SNAPSHOT_BYTES) return snapshot;
+  const fits = snapshotByteCounter(snapshot);
+  if (fits("tasks", "nodes", "edges", "events", "plan", "totals")) return snapshot;
 
   // Keep all task IDs selectable. Spill long per-task lists to a revision-bound read
   // before sacrificing delivery evidence or topology. Never claim a prefix is the total.
+  let tasksChanged = false;
   for (const task of snapshot.tasks) {
-    trimTaskLists(task, 8, 32);
-    if (task.review_history?.length) task.review_history = task.review_history.slice(-1);
+    tasksChanged = trimTaskLists(task, 8, 32) || tasksChanged;
+    const history = task.review_history;
+    if (history !== undefined && history.length > 1) {
+      task.review_history = history.slice(-1);
+      tasksChanged = true;
+    }
   }
-  if (snapshotBytes(snapshot) <= MAX_SNAPSHOT_BYTES) return snapshot;
+  if (tasksChanged && fits("tasks")) return snapshot;
+  tasksChanged = false;
   for (const task of snapshot.tasks) {
+    if (task.output === undefined && task.review_output === undefined && task.review_history === undefined
+      && task.verify_summary === undefined && task.verify_cmd === undefined) continue;
     delete task.output;
     delete task.review_output;
     delete task.review_history;
     delete task.verify_summary;
     delete task.verify_cmd;
+    tasksChanged = true;
   }
+  let planChanged = false;
   if (snapshot.plan?.draft_tasks) {
-    let stripped = false;
     for (const task of snapshot.plan.draft_tasks) {
       for (const field of ["write_scopes", "blocked_by", "verify_cmd", "review_model", "max_review_rounds"] as const) {
         if (task[field] === undefined) continue;
         delete task[field];
-        stripped = true;
+        planChanged = true;
       }
     }
-    if (stripped) snapshot.plan.draft_truncated = true;
+    if (planChanged) snapshot.plan.draft_truncated = true;
   }
-  bytes = snapshotBytes(snapshot);
-  if (bytes <= MAX_SNAPSHOT_BYTES) return snapshot;
+  if (fits(...(tasksChanged ? ["tasks"] as const : []), ...(planChanged ? ["plan"] as const : []))) return snapshot;
 
   // Preserve at least one complete, copyable path per task before dropping lists.
+  tasksChanged = false;
   for (const task of snapshot.tasks) {
-    if (task.artifact_paths) task.artifact_paths = task.artifact_paths.slice(0, 1);
+    if (task.artifact_paths && task.artifact_paths.length > 1) {
+      task.artifact_paths = task.artifact_paths.slice(0, 1);
+      tasksChanged = true;
+    }
   }
-  if (snapshotBytes(snapshot) <= MAX_SNAPSHOT_BYTES) return snapshot;
-  for (const task of snapshot.tasks) delete task.artifact_paths;
+  if (tasksChanged && fits("tasks")) return snapshot;
+  tasksChanged = false;
+  for (const task of snapshot.tasks) {
+    if (task.artifact_paths === undefined) continue;
+    delete task.artifact_paths;
+    tasksChanged = true;
+  }
 
-  for (const node of snapshot.nodes) node.logs = node.logs.slice(-3);
-  bytes = snapshotBytes(snapshot);
-  if (bytes <= MAX_SNAPSHOT_BYTES) return snapshot;
+  const trimLogs = (limit: number): boolean => {
+    let changed = false;
+    for (const node of snapshot.nodes) {
+      if (node.logs.length <= limit) continue;
+      node.logs = limit === 0 ? [] : node.logs.slice(-limit);
+      changed = true;
+    }
+    return changed;
+  };
+  if (fits(...(tasksChanged ? ["tasks"] as const : []), ...(trimLogs(3) ? ["nodes"] as const : []))) return snapshot;
+  if (trimLogs(0) && fits("nodes")) return snapshot;
 
-  for (const node of snapshot.nodes) node.logs = [];
-  bytes = snapshotBytes(snapshot);
-  if (bytes <= MAX_SNAPSHOT_BYTES) return snapshot;
-
-  for (const task of snapshot.tasks) trimTaskLists(task, 2, 8);
-  bytes = snapshotBytes(snapshot);
-  if (bytes <= MAX_SNAPSHOT_BYTES) return snapshot;
+  const trimLists = (scopes: number, dependencies: number): boolean => {
+    let changed = false;
+    for (const task of snapshot.tasks) changed = trimTaskLists(task, scopes, dependencies) || changed;
+    return changed;
+  };
+  if (trimLists(2, 8) && fits("tasks")) return snapshot;
 
   // The timeline is lost before any node or task disappears: it repeats labels
   // that still live on the nodes, and a partial board would point at nothing.
-  snapshot.events = [];
-  bytes = snapshotBytes(snapshot);
-  if (bytes <= MAX_SNAPSHOT_BYTES) return snapshot;
+  if (snapshot.events.length > 0) {
+    snapshot.events = [];
+    if (fits("events")) return snapshot;
+  }
 
-  const keptNodes = snapshot.nodes.slice(0, 64);
-  const keptIds = new Set(keptNodes.map((node) => node.id));
-  snapshot.nodes = keptNodes;
-  snapshot.edges = snapshot.edges.filter(
-    (edge) => keptIds.has(edge.from) && keptIds.has(edge.to),
-  );
-  bytes = snapshotBytes(snapshot);
-  if (bytes <= MAX_SNAPSHOT_BYTES) return snapshot;
+  if (snapshot.nodes.length > 64) {
+    snapshot.nodes = snapshot.nodes.slice(0, 64);
+    const keptIds = new Set(snapshot.nodes.map((node) => node.id));
+    snapshot.edges = snapshot.edges.filter((edge) => keptIds.has(edge.from) && keptIds.has(edge.to));
+    if (fits("nodes", "edges")) return snapshot;
+  }
 
-  for (const task of snapshot.tasks) trimTaskLists(task, 1, 1);
-  if (snapshotBytes(snapshot) <= MAX_SNAPSHOT_BYTES) return snapshot;
-  snapshot.tasks = snapshot.tasks.slice(Math.max(0, snapshot.tasks.length - 128));
-  bytes = snapshotBytes(snapshot);
-  if (bytes <= MAX_SNAPSHOT_BYTES) return snapshot;
+  if (trimLists(1, 1) && fits("tasks")) return snapshot;
+  if (snapshot.tasks.length > 128) {
+    snapshot.tasks = snapshot.tasks.slice(-128);
+    if (fits("tasks")) return snapshot;
+  }
 
   snapshot.edges = [];
+  if (fits("edges")) return snapshot;
+
+  // Keep the legacy order above. Independently bounded sections can still
+  // exceed the combined limit (e.g. many escaped aliases in the cost table).
+  if (snapshot.totals?.by_model !== undefined) {
+    delete snapshot.totals.by_model;
+    if (fits("totals")) return snapshot;
+  }
+  if (snapshot.plan?.draft_tasks !== undefined) {
+    delete snapshot.plan.draft_tasks;
+    snapshot.plan.draft_truncated = true;
+    if (fits("plan")) return snapshot;
+  }
+  while (snapshot.tasks.length > 0) {
+    snapshot.tasks = snapshot.tasks.slice(Math.ceil(snapshot.tasks.length / 2));
+    if (fits("tasks")) return snapshot;
+  }
+  // Retain the bounded board header and summaries even for extreme wire data.
+  snapshot.nodes = [];
   return snapshot;
 }
 
@@ -1666,29 +1752,28 @@ export async function buildUiSnapshot(
   const redact = resolveRedactor(board.workspaceRoot, env ?? process.env);
   const now = Date.now();
 
-  const boardData = await readBoardData(board);
-  let activity: ActivityData | null = null;
-  try {
-    activity = await readActivity(board, redact);
-  } catch {
-    activity = null;
-  }
-  const nativeConversations = await readNativeConversationIds(board);
+  const [boardData, activity, nativeConversations] = await Promise.all([
+    readBoardData(board),
+    readActivity(board, redact).catch(() => null),
+    readNativeConversationIds(board),
+  ]);
 
   const tasksById = new Map<string, NormalizedTask>();
-  for (const task of boardData.tasks) tasksById.set(task.id, task);
+  const liveCandidates = new Map<string, number>();
+  const completedIds = new Set<string>();
+  for (const task of boardData.tasks) {
+    tasksById.set(task.id, task);
+    if (task.evidence.review_eligibility === "unknown" && task.reviewStatus === "in_review") {
+      liveCandidates.set(task.id, task.revision);
+    }
+    if (task.status === "completed") completedIds.add(task.id);
+  }
   // Positive liveness can explain an otherwise unknown hold, never grant a
   // verdict. Absent, stale or damaged execution evidence leaves it unknown.
-  const liveCandidates = new Map(boardData.tasks
-    .filter((task) => task.evidence.review_eligibility === "unknown" && task.reviewStatus === "in_review")
-    .map((task) => [task.id, task.revision]));
   for (const id of await activeReviewTaskIds(board, liveCandidates, env)) {
     const task = tasksById.get(id);
     if (task) task.evidence.review_eligibility = "active";
   }
-  const completedIds = new Set(
-    boardData.tasks.filter((task) => task.status === "completed").map((task) => task.id),
-  );
   for (const task of boardData.tasks) {
     if (task.readyAvailable) continue;
     task.ready = task.status === "pending"
@@ -1735,8 +1820,8 @@ export async function buildUiSnapshot(
         usageByModel: member.usageByModel,
         costUsd: member.costUsd,
         rawId: member.rawId,
-        taskIds: [],
-        logs: member.logs.slice(),
+        tasks: [],
+        logs: member.logs,
       };
       seeds.push(seed);
       register(seed, member.rawId);
@@ -1770,7 +1855,7 @@ export async function buildUiSnapshot(
         usage: null,
         costUsd: null,
         rawId: null,
-        taskIds: [],
+        tasks: [],
         logs: [],
       };
       seeds.push(seed);
@@ -1778,7 +1863,7 @@ export async function buildUiSnapshot(
       register(seed, stripOwnerPrefix(task.owner));
       register(seed, seed.id);
     }
-    if (!seed.taskIds.includes(task.id)) seed.taskIds.push(task.id);
+    seed.tasks.push(task);
     taskOwnerNode.set(task.id, seed.id);
   }
 
@@ -1787,8 +1872,7 @@ export async function buildUiSnapshot(
   const visibleIds = new Set(visibleSeeds.map((seed) => seed.id));
 
   const nodes: LocalizedNode[] = visibleSeeds.map((seed) => {
-    const taskIds = seed.taskIds.slice().sort(compareTaskIds);
-    const tasks = taskIds.map((id) => tasksById.get(id)).filter((task): task is NormalizedTask => task !== undefined);
+    const tasks = seed.tasks;
     const updatedAt = seed.updatedAt ?? (tasks.length > 0 ? boardData.updatedAt : null);
     const avatarKey = nodeAvatarKey(seed);
     const node: UiNode = {
@@ -1797,7 +1881,7 @@ export async function buildUiSnapshot(
       kind: seed.kind,
       state: finalizeSeedState(seed, tasks, boardData.plan, boardData.updatedAt, now),
       avatar_key: avatarKey,
-      task_ids: taskIds,
+      task_ids: tasks.map((task) => task.id),
       // The timeline reads activity logs directly. These fallbacks belong to the node detail.
       logs: finalizeLogs(seed, tasks, boardData.plan, boardData.updatedAt, redact),
       can_message: false,
@@ -1962,7 +2046,7 @@ export async function buildUiSnapshot(
       revision: task.revision,
       owner,
       ready: task.ready,
-      blocked_by: task.blockedBy.slice(),
+      blocked_by: task.blockedBy,
       write_scopes: writeScopes,
       ...(task.blockedByTotal > task.blockedBy.length ? { blocked_by_total: task.blockedByTotal } : {}),
       ...(task.writeScopesTotal > writeScopes.length ? { write_scopes_total: task.writeScopesTotal } : {}),

@@ -1528,7 +1528,7 @@ export class TaskBoard {
         board_id: this.boardId,
         tasks,
         plan: tx.plan === null ? null : toPlanView(tx.plan),
-        events: tx.taskTransitions.map((event) => ({ ...event })),
+        events: tx.taskTransitions,
         updated_at: updatedAt,
       };
     });

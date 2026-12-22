@@ -21,8 +21,9 @@ import {
   saveRuntimePolicyPatch,
   type RuntimePolicyPatch,
 } from '../runtime-policy.js';
+import { avatarUploadArgs, uiAvatarPng } from '../ui/avatar-upload-schema.js';
 import {
-  ACTIVITY_STATES, AVATAR_BINDING_KEY_PATTERN, AVATAR_KEY_PATTERN, AVATAR_PACK_ID_PATTERN, AVATAR_PACK_LIMITS,
+  AVATAR_BINDING_KEY_PATTERN, AVATAR_KEY_PATTERN, AVATAR_PACK_ID_PATTERN, AVATAR_PACK_LIMITS,
   PLUGIN_VERSION, UI_MIME_TYPE, UI_NAME, UI_RESOURCE_URI, type AvatarSettings, type UiNode,
 } from '../ui/contract.js';
 import { boardFields, describeTool, externalMemberId, toolResult, validateExternal } from './shared.js';
@@ -80,16 +81,7 @@ const uiAvatarBindingArgs = uiScopeArgs.extend({
   bindings: z.record(z.string().max(AVATAR_PACK_LIMITS.bindingKeyChars).regex(AVATAR_BINDING_KEY_PATTERN), uiAvatarKey.nullable())
     .refine((bindings) => Object.keys(bindings).length <= AVATAR_PACK_LIMITS.bindingPatchEntries),
 });
-const uiAvatarPng = z.string().min(4).max(AVATAR_PACK_LIMITS.pngBase64Chars).regex(/^[A-Za-z0-9+/]+={0,2}$/u);
-export const uiAvatarUploadArgs = uiScopeArgs.extend({
-  pack_id: uiAvatarPackId, pack_name: z.string().min(1).max(128).optional(), avatar_key: uiAvatarKey,
-  label: z.string().min(1).max(128), accent: z.string().regex(/^#[0-9a-f]{6}$/iu),
-  display_mode: z.enum(['portrait', 'sprite']), rendering: z.enum(['smooth', 'pixelated']),
-  png: uiAvatarPng, pixelate: z.boolean().optional(),
-  sprites: z.partialRecord(z.enum(ACTIVITY_STATES), z.strictObject({
-    png: uiAvatarPng, frames: z.int().min(2).max(16), fps: z.number().min(1).max(30),
-  })).optional(),
-});
+export const uiAvatarUploadArgs = uiBoundArgs.extend(avatarUploadArgs.shape);
 const uiAvatarPortraitArgs = uiBoundArgs.extend({ pack_id: uiAvatarPackId, avatar_key: uiAvatarKey });
 const uiAvatarPackDeleteArgs = uiScopeArgs.extend({ pack_id: uiAvatarPackId });
 const uiAvatarImportBeginArgs = uiScopeArgs.extend({
