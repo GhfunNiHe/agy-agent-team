@@ -7,14 +7,8 @@ import { z } from 'zod/v4';
 import { realpathSync } from 'node:fs';
 import * as path from 'node:path';
 import { MAX_MODEL_ALIAS_LENGTH, WORKSPACE_TOOL_NAMES } from '../external/config.js';
-import { getScopedTaskDiff } from '../ui/task-diff.js';
-import {
-  checkWorktreeMergeConflicts,
-  gcStaleWorktrees,
-  mergeWorktreeIntoWorkspace,
-  type WorktreeTaskBinding,
-} from '../worktree-merge.js';
-import { describeTool, externalMemberId, validateExternal } from './shared.js';
+import type { WorktreeTaskBinding } from '../worktree-merge.js';
+import { deferTool, externalMemberId, validateExternal } from './shared.js';
 import { uiBoundArgs, uiTaskId, uiResult } from './ui-common.js';
 
 const uiMemberActionArgs = z.strictObject({
@@ -65,12 +59,12 @@ const uiWorktreeGcArgs = z.strictObject({
 });
 
 export const controlTools = [
-  describeTool('team_ui_member_action', 'Message, continue or stop a live member.', uiBoundArgs.extend(uiMemberActionArgs.shape)),
-  describeTool('team_ui_task_reassign_retry', 'Hand the task to a new member on the requested model. Keep the previous owner if it still has other work.', uiBoundArgs.extend(uiReassignRetryArgs.shape)),
-  describeTool('team_ui_member_switch_model', 'Switch a live member’s model for future turns.', uiBoundArgs.extend(uiMemberSwitchModelArgs.shape)),
-  describeTool('team_ui_worktree_check', 'Check merge conflicts or show the runtime worktree for a member.', uiBoundArgs.extend(uiWorktreeQueryArgs.shape), true),
-  describeTool('team_ui_worktree_merge', 'Merge a clean worktree after confirmation. Keeps branches.', uiBoundArgs.extend(uiWorktreeMergeArgs.shape)),
-  describeTool('team_ui_worktree_gc', 'Remove only merged, clean, inactive plugin worktrees.', uiBoundArgs.extend(uiWorktreeGcArgs.shape)),
+  deferTool('team_ui_member_action', 'Message, continue or stop a live member.', uiBoundArgs.extend(uiMemberActionArgs.shape)),
+  deferTool('team_ui_task_reassign_retry', 'Hand the task to a new member on the requested model. Keep the previous owner if it still has other work.', uiBoundArgs.extend(uiReassignRetryArgs.shape)),
+  deferTool('team_ui_member_switch_model', 'Switch a live member’s model for future turns.', uiBoundArgs.extend(uiMemberSwitchModelArgs.shape)),
+  deferTool('team_ui_worktree_check', 'Check merge conflicts or show the runtime worktree for a member.', uiBoundArgs.extend(uiWorktreeQueryArgs.shape), true),
+  deferTool('team_ui_worktree_merge', 'Merge a clean worktree after confirmation. Keeps branches.', uiBoundArgs.extend(uiWorktreeMergeArgs.shape)),
+  deferTool('team_ui_worktree_gc', 'Remove only merged, clean, inactive plugin worktrees.', uiBoundArgs.extend(uiWorktreeGcArgs.shape)),
 ];
 
 interface ControlResult {
@@ -359,12 +353,16 @@ export function registerUiControls(context: ToolContext, requireView: (token: st
           const worktree_path = path ? (await verifyRedactorFor(board.workspaceRoot))(path) : null;
           return { body: { worktree_path }, text: { has_worktree: Boolean(worktree_path) } };
         }
+        const { checkWorktreeMergeConflicts } = await import('../worktree-merge.js');
+        assertActive(signal);
         const result = await checkWorktreeMergeConflicts(await worktreeOptions(board, args));
         return { body: { ...result }, text: { can_merge: result.can_merge, conflicts: result.conflict_files.length } };
       }
       case 'team_ui_worktree_merge': {
         const args = validateExternal(uiWorktreeMergeArgs, rawArgs);
         const options = await worktreeOptions(board, args);
+        const { mergeWorktreeIntoWorkspace } = await import('../worktree-merge.js');
+        assertActive(signal);
         const result = await mergeWorktreeIntoWorkspace({
           ...options,
           strategy: args.strategy,
@@ -387,6 +385,7 @@ export function registerUiControls(context: ToolContext, requireView: (token: st
           include_workspace_fallback: z.boolean().optional(),
         }), rawArgs);
         const redact = await verifyRedactorFor(board.workspaceRoot);
+        const { getScopedTaskDiff } = await import('../ui/task-diff.js');
         assertActive(signal);
         const result = await getScopedTaskDiff(board, {
           taskId: args.task_id,
@@ -411,6 +410,7 @@ export function registerUiControls(context: ToolContext, requireView: (token: st
         const args = validateExternal(uiWorktreeGcArgs, rawArgs);
         const redact = await verifyRedactorFor(board.workspaceRoot);
         const runtime = await context.currentRuntime;
+        const { gcStaleWorktrees } = await import('../worktree-merge.js');
         assertActive(signal);
         const result = await gcStaleWorktrees({
           workspaceRoot: board.workspaceRoot,

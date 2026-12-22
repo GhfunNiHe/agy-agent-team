@@ -65,6 +65,7 @@ export const BOARD_ARCHIVE_FILE = "archive.json";
 const RECENT_FILE = "recent-boards.json";
 const RECENT_LIMIT = 10;
 const MAX_BOARD_OPTIONS = 256;
+const BOARD_SCAN_CONCURRENCY = 4;
 const MAX_JOURNAL_BYTES = 32 * 1024 * 1024;
 const MAX_ARCHIVE_BYTES = 4 * 1024;
 const FILE_FLAGS = constants.O_RDONLY | (process.platform === "win32" ? 0 : constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -469,12 +470,16 @@ function parseBoardActivitySummary(text: string, mtime: Date): BoardActivitySumm
   }
 }
 
-async function readJournalChunks(handle: FileHandle, size: number, consume: (bytes: Buffer) => void): Promise<void> {
+async function readJournalChunks(
+  handle: FileHandle, size: number, consume: (bytes: Buffer) => void, signal?: AbortSignal,
+): Promise<void> {
+  signal?.throwIfAborted();
   if (size === 0) return;
   const buffer = Buffer.allocUnsafe(Math.min(JOURNAL_READ_CHUNK_BYTES, size));
   let offset = 0;
   while (offset < size) {
     const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, size - offset), offset);
+    signal?.throwIfAborted();
     if (bytesRead === 0) throw new Error("Board journal was truncated during read");
     consume(buffer.subarray(0, bytesRead));
     offset += bytesRead;
@@ -482,13 +487,16 @@ async function readJournalChunks(handle: FileHandle, size: number, consume: (byt
 }
 
 /** Replays one board journal and counts its non-deleted tasks. Cleanup always replays. */
-async function readBoardTaskCounts(directory: CheckedDirectory, boardId: string, useCache = true): Promise<BoardTaskCounts | null> {
+async function readBoardTaskCounts(
+  directory: CheckedDirectory, boardId: string, useCache = true, signal?: AbortSignal,
+): Promise<BoardTaskCounts | null> {
+  if (signal?.aborted) return null;
   return taskSummaryCache.read(directory, boardId, async (handle, opened, candidate) => {
     const size = Number(opened.size);
     let checkedDigest: string | undefined;
     if (candidate !== undefined) {
       const hash = createHash("sha256");
-      await readJournalChunks(handle, size, (chunk) => { hash.update(chunk); });
+      await readJournalChunks(handle, size, (chunk) => { hash.update(chunk); }, signal);
       checkedDigest = hash.digest("hex");
       if (checkedDigest === candidate.digest) return { value: candidate.value, digest: checkedDigest, hit: true };
     }
@@ -507,7 +515,7 @@ async function readBoardTaskCounts(directory: CheckedDirectory, boardId: string,
       projection.applyLine(pending + lines[0]!);
       for (let i = 1; i < lines.length - 1; i += 1) projection.applyLine(lines[i]!);
       pending = lines[lines.length - 1]!;
-    });
+    }, signal);
     if (decoder.end() !== "" || pending !== "") return null;
     const digest = hash?.digest("hex");
     if (checkedDigest !== undefined && checkedDigest !== digest) return null;
@@ -530,16 +538,18 @@ async function summarizeBoard(
   directory: CheckedDirectory,
   boardId: string,
   includeArchived: boolean,
+  signal: AbortSignal,
 ): Promise<AvailableBoard | null> {
   try {
     // Hidden archived boards don't need their journal replayed or activity read.
     if (!includeArchived && (await readArchiveMarker(directory)) !== null) return null;
+    if (signal.aborted) return null;
     const [counts, activitySummary, marker] = await Promise.all([
-      readBoardTaskCounts(directory, boardId),
+      readBoardTaskCounts(directory, boardId, true, signal),
       readBoardActivitySummary(directory, boardId),
       includeArchived ? readArchiveMarker(directory) : null,
     ]);
-    if (counts === null || !await directoryStillMatches(directory)) return null;
+    if (signal.aborted || counts === null || !await directoryStillMatches(directory)) return null;
     const updatedAt = activitySummary.updatedAt && activitySummary.updatedAt > counts.updatedAt
       ? activitySummary.updatedAt
       : counts.updatedAt;
@@ -585,11 +595,25 @@ export async function scanWorkspaceBoards(
     throw invalidArgument("options must be an object", { field: "options" });
   }
   const includeArchived = options.includeArchived === true;
+  if (signal.aborted) return [];
   const state = await inspectBoardState(workspaceRoot, stateDir).catch(() => null);
-  if (state === null) return [];
+  if (state === null || signal.aborted) return [];
   const directory = await openCheckedState(state);
   if (directory === null) return [];
   const boards: AvailableBoard[] = [];
+  const pending: Promise<AvailableBoard | null>[] = [];
+  const collectBatch = async (): Promise<void> => {
+    // Consume in enumeration order, not completion order, to preserve which
+    // entries count toward the limit and the stable tie order of the final sort.
+    for (const board of await Promise.all(pending.splice(0))) {
+      if (board !== null) boards.push(board);
+    }
+  };
+  const inspect = async (boardId: string): Promise<AvailableBoard | null> => {
+    const checked = await inspectBoardInState(state, boardId).catch(() => null);
+    if (checked === null || state.invalid || signal.aborted) return null;
+    return summarizeBoard(workspaceRoot, checked, boardId, includeArchived, signal);
+  };
   try {
     for await (const entry of directory) {
       if (signal.aborted || state.invalid || boards.length >= MAX_BOARD_OPTIONS) break;
@@ -604,13 +628,11 @@ export async function scanWorkspaceBoards(
         if (!(error instanceof TeamError)) throw error;
         continue;
       }
-      const checked = await inspectBoardInState(state, boardId).catch(() => null);
-      if (checked === null) continue;
-      const board = await summarizeBoard(workspaceRoot, checked, boardId, includeArchived);
-      if (board === null) continue;
-      boards.push(board);
+      pending.push(inspect(boardId));
+      if (pending.length >= Math.min(BOARD_SCAN_CONCURRENCY, MAX_BOARD_OPTIONS - boards.length)) await collectBatch();
     }
   } catch { /* Return the valid boards discovered before a directory error. */ }
+  if (pending.length > 0) await collectBatch();
   if (!await directoryStillMatches(state)) return [];
   return boards.sort((left, right) => right.updated_at.localeCompare(left.updated_at) || left.board_id.localeCompare(right.board_id));
 }

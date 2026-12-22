@@ -33,7 +33,6 @@ import { homedir } from "node:os";
 import { basename, isAbsolute, join, resolve } from "node:path";
 
 import { APPROVAL_MODES } from "./approval.js";
-import { decideUiPlan, readApproval, reviewUiTask, saveApproval, uiPlanDecideArgs, uiTaskReviewArgs } from "./approval-actions.js";
 import { validateExternal } from "./tools/validate.js";
 import { redactCredentialShapes, loadModelRegistry } from "./external/config.js";
 import type { Redactor } from "./external/config.js";
@@ -42,7 +41,7 @@ import { TranscriptStore } from "./external/transcripts.js";
 import { createWebRedactor, type WebConfigChange, type WebDraft } from "./external/web-config.js";
 import { ACTIVITY_FILE_NAME, NATIVE_BINDINGS_FILE_NAME, readBoardActivity } from "./activity.js";
 import { PLUGIN_VERSION, type UiNode } from "./ui/contract.js";
-import { applyDoctorFix, runTeamDoctor, type DoctorFixActionId } from "./doctor.js";
+import type { DoctorFixActionId } from "./doctor.js";
 import {
   forwardRuntimeControlTool,
   listRuntimeControlDescriptors,
@@ -52,7 +51,6 @@ import {
   type RuntimeControlMemberView,
 } from "./runtime-control.js";
 import { memberCapability, replaceMemberContinuationEvidence, replaceMemberRuntimeEvidence, type MemberCapability } from "./external/member-capabilities.js";
-import { checkWorktreeMergeConflicts, inspectSidecarCheckout, mergeWorktreeIntoWorkspace } from "./worktree-merge.js";
 import {
   loadRuntimePolicySettings,
   readConfigBytes,
@@ -80,11 +78,8 @@ import {
   shouldSkipBoardCleanup,
   type AvailableBoard,
 } from "./ui/board-recovery.js";
-import { avatarUploadArgs } from "./ui/avatar-upload-schema.js";
 import { AVATAR_KEY_PATTERN, AVATAR_PACK_ID_PATTERN, AVATAR_PACK_LIMITS } from "./ui/contract.js";
 import { buildUiSnapshot, readPlanDetail, readTaskListPage } from "./ui/snapshot.js";
-import { readUiPreferences, saveUiPreferences, uiPreferencesGetArgs, uiPreferencesSaveArgs } from "./ui/preferences.js";
-import { getScopedTaskDiff, normalizeDiffFilePath } from "./ui/task-diff.js";
 
 /** Default directory of the Antigravity brain (native transcripts). */
 const DEFAULT_BRAIN_DIR = join(".gemini", "antigravity", "brain");
@@ -536,6 +531,8 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
   async function resolveSidecarWorktree(board: TaskBoard, candidate: string, signal: AbortSignal) {
     const { workspaceRoot, boardId } = board;
     const uncertain = () => new TeamError("TEAM_CONFLICT", "无法确认工作树归属，请从已验收的任务重新预检。", { message_i18n: uiI18n("backend.sidecar.error.uncertainWorktreeOwner") });
+    const { inspectSidecarCheckout } = await import("./worktree-merge.js");
+    signal.throwIfAborted();
     const checkout = await inspectSidecarCheckout(workspaceRoot, candidate);
     if (!checkout) throw uncertain();
     const boardDir = join(board.stateDir, boardId);
@@ -976,8 +973,9 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
     return plain(page);
   }
 
-  function approvalOf(workspaceRoot: unknown): Record<string, unknown> {
+  async function approvalOf(workspaceRoot: unknown): Promise<Record<string, unknown>> {
     const root = requireRoot(workspaceRoot);
+    const { readApproval } = await import("./approval-actions.js");
     return { ...readApproval(root, approvalHost), ...wakeSidecarSettings(home) };
   }
 
@@ -1084,6 +1082,8 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
         delete payload.workspace_root;
         delete payload.board_id;
         delete payload.view_token;
+        const { avatarUploadArgs } = await import("./ui/avatar-upload-schema.js");
+        signal.throwIfAborted();
         const upload = validateExternal(avatarUploadArgs, payload);
         await avatars.uploadAvatar(root, { ...upload, scope });
         return settings();
@@ -1332,6 +1332,8 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
           if (typeof mode !== "string" || !APPROVAL_MODES.includes(mode as typeof APPROVAL_MODES[number])) {
             throw invalid("mode must be a supported approval mode", "backend.sidecar.error.approvalMode", { field: "mode" });
           }
+          const { saveApproval } = await import("./approval-actions.js");
+          signalOf(context).throwIfAborted();
           const settings = await saveApproval(root, scope, mode as typeof APPROVAL_MODES[number], approvalHost);
           return { ...settings, ...wakeSidecarSettings(home) };
         }
@@ -1340,15 +1342,21 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
           // Origin and the Sidecar session header have already been checked by
           // the HTTP adapter. An MCP App token is never authority in this bridge.
           const { view_token: _view, workspace_root: _root, board_id: _board, ...payload } = values;
-          return withRequestBoard(values, async (board) => name === "team_ui_plan_decide"
-            ? decideUiPlan(board, validateExternal(uiPlanDecideArgs, payload), approvalHost)
-            : reviewUiTask(board, validateExternal(uiTaskReviewArgs, payload), approvalHost));
+          return withRequestBoard(values, async (board) => {
+            const actions = await import("./approval-actions.js");
+            signalOf(context).throwIfAborted();
+            return name === "team_ui_plan_decide"
+              ? actions.decideUiPlan(board, validateExternal(actions.uiPlanDecideArgs, payload), approvalHost)
+              : actions.reviewUiTask(board, validateExternal(actions.uiTaskReviewArgs, payload), approvalHost);
+          });
         }
         case "team_ui_sidecar_enable":
           return plain(await enableSidecarConfig(home));
         case "team_ui_task_diff":
           return withRequestBoard(values, async (board) => {
             const taskId = requiredText(values.task_id, "task_id", 64);
+            const { getScopedTaskDiff, normalizeDiffFilePath } = await import("./ui/task-diff.js");
+            signalOf(context).throwIfAborted();
             const file = values.file_path === undefined ? undefined : normalizeDiffFilePath(values.file_path);
             const ownerMemberId = await ownerMemberIdOf(board, taskId);
             const withFallback = optionalBoolean(values.include_workspace_fallback, "include_workspace_fallback") === true;
@@ -1411,6 +1419,8 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
           // /api/tool authenticates the Aux Pane session. The view adapter may
           // also attach board context, but preferences never depend on a board.
           const { view_token: _view, workspace_root: _root, board_id: _board, ...payload } = values;
+          const { readUiPreferences, saveUiPreferences, uiPreferencesGetArgs, uiPreferencesSaveArgs } = await import("./ui/preferences.js");
+          signalOf(context).throwIfAborted();
           if (name === "team_ui_preferences_get") {
             validateExternal(uiPreferencesGetArgs, payload);
             return { preferences: readUiPreferences(home) };
@@ -1445,6 +1455,7 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
           const boardId = typeof values.board_id === "string" && values.board_id.trim().length > 0
             ? requireBoardId(values.board_id)
             : undefined;
+          const { runTeamDoctor } = await import("./doctor.js");
           return plain(await runTeamDoctor({
             ...(root === undefined ? {} : { workspaceRoot: root }),
             ...(boardId === undefined ? {} : { boardId }),
@@ -1462,6 +1473,7 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
             ? requireBoardId(values.board_id)
             : undefined;
           const action = requiredText(values.action, "action", 64) as DoctorFixActionId;
+          const { applyDoctorFix } = await import("./doctor.js");
           return plain(await applyDoctorFix(action, {
             ...(root === undefined ? {} : { workspaceRoot: root }),
             ...(boardId === undefined ? {} : { boardId }),
@@ -1523,6 +1535,8 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
               return forward({ ...values, ...binding, worktree_path: checkout.path }, binding.member_id);
             }
             if (member || values.confirmation_id !== undefined) throw invalid("任务级工作树操作需要明确的任务归属。", "backend.sidecar.error.taskWorktreeBinding");
+            const { checkWorktreeMergeConflicts, mergeWorktreeIntoWorkspace } = await import("./worktree-merge.js");
+            signal.throwIfAborted();
             const options = { workspaceRoot, artifactBoardId: boardId, worktreePath: checkout.path, redact: redactorFor(workspaceRoot) };
             if (name === "team_ui_worktree_check") return plain(await checkWorktreeMergeConflicts(options));
             return plain(await mergeWorktreeIntoWorkspace({

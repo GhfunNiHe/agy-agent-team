@@ -27,7 +27,7 @@
  *   - this module never runs a command: it writes data and reads one flag, and
  *     the Sidecar is the only layer that spawns agentapi.
  */
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import * as nodeFs from "node:fs";
 import * as nodeFsp from "node:fs/promises";
 import { homedir } from "node:os";
@@ -183,12 +183,28 @@ export function sidecarEnabled(home?: string): boolean {
     const configHome = defaultWakeHome(home);
     if (configHome === null) return false;
     const text = readPrivateFile(path.join(configHome, SIDECAR_CONFIG_FILE_NAME));
-    if (text === null) return false;
-    const parsed: unknown = JSON.parse(text);
-    if (!isRecord(parsed) || !isRecord(parsed.sidecars)) return false;
-    const entry = parsed.sidecars[TEAM_WAKE_SIDECAR_ID];
-    if (!isRecord(entry)) return false;
-    return entry.enabled === true;
+    return text !== null && parseSidecarEnabled(text);
+  } catch {
+    return false;
+  }
+}
+
+function parseSidecarEnabled(text: string): boolean {
+  if (TEAM_WAKE_SIDECAR_ID === null) return false;
+  const parsed: unknown = JSON.parse(text);
+  if (!isRecord(parsed) || !isRecord(parsed.sidecars)) return false;
+  const entry = parsed.sidecars[TEAM_WAKE_SIDECAR_ID];
+  return isRecord(entry) && entry.enabled === true;
+}
+
+async function sidecarEnabledAsync(home = systemHome()): Promise<boolean> {
+  if (TEAM_WAKE_SIDECAR_ID === null || typeof home !== "string" || !path.isAbsolute(home)) return false;
+  try {
+    const config = path.join(home, ".gemini", "config");
+    const stats = await nodeFsp.lstat(config);
+    if (stats.isSymbolicLink() || !stats.isDirectory()) return false;
+    const file = await readPrivateBytes(path.join(config, SIDECAR_CONFIG_FILE_NAME), MAX_SIDECAR_CONFIG_BYTES);
+    return file !== null && parseSidecarEnabled(file.bytes.toString("utf8"));
   } catch {
     return false;
   }
@@ -279,9 +295,21 @@ interface WakeConsumerStateFile {
   lastFailure: WakeConsumerFailure | null;
 }
 
-function readWakeConsumerStateFile(directory: string): { state: WakeConsumerStateFile | null; corrupt: boolean } {
-  const text = readPrivateFile(path.join(directory, WAKE_CONSUMER_STATE_FILE_NAME));
-  if (text === null) return { state: null, corrupt: false };
+type WakeConsumerState = { state: WakeConsumerStateFile | null; corrupt: boolean };
+const consumerStateCache = new Map<string, WakeCacheEntry<WakeConsumerState>>();
+
+async function readWakeConsumerStateFile(directory: string): Promise<WakeConsumerState> {
+  const target = path.join(directory, WAKE_CONSUMER_STATE_FILE_NAME);
+  try {
+    const file = await readCacheableWakeFile(target, MAX_SIDECAR_CONFIG_BYTES);
+    if (file !== null) return structuredClone(parseCachedWakeFile(consumerStateCache, file, parseWakeConsumerState));
+  } catch {
+    // An unreadable or unsafe state file has never proven the consumer is live.
+  }
+  return { state: null, corrupt: false };
+}
+
+function parseWakeConsumerState(text: string): WakeConsumerState {
   try {
     const value: unknown = JSON.parse(text);
     if (!isRecord(value)) return { state: null, corrupt: true };
@@ -362,20 +390,17 @@ export async function readWakeConsumerHealth(
     degraded_reasons: [],
     delivered: 0,
   });
-  if (!sidecarEnabled(options.home)) return empty(false, "disabled");
+  if (!await sidecarEnabledAsync(options.home)) return empty(false, "disabled");
   let directory: string;
   try {
     directory = options.home === undefined ? resolveWakeHome(undefined) : requireWakeHome(options.home);
   } catch {
     return empty(false, "disabled");
   }
-  let queue: WakeEvent[] = [];
-  try {
-    queue = await readQueue(path.join(directory, WAKE_QUEUE_FILE_NAME));
-  } catch {
-    queue = [];
-  }
-  const { state, corrupt } = readWakeConsumerStateFile(directory);
+  const [queue, { state, corrupt }] = await Promise.all([
+    readQueue(path.join(directory, WAKE_QUEUE_FILE_NAME)).catch(() => []),
+    readWakeConsumerStateFile(directory),
+  ]);
   const deliveredIds = new Set(state?.delivered ?? []);
   const failedIds = new Set(state?.failed ?? []);
   const queueIds = new Set(queue.map((event) => event.eventId));
@@ -697,22 +722,105 @@ async function assertDirectoryChain(
   }
 }
 
-/** Reads back the queue; a missing, unsafe or unreadable file reads as empty. */
-async function readQueue(target: string): Promise<WakeEvent[]> {
-  let text: string;
+interface PrivateWakeFile {
+  bytes: Buffer;
+  stats: nodeFs.BigIntStats;
+}
+
+/** Validate the leaf and bound the descriptor read, even if the file grows. */
+async function readPrivateBytes(target: string, maxBytes: number): Promise<PrivateWakeFile | null> {
   try {
-    const stats = await nodeFsp.lstat(target);
-    if (stats.isSymbolicLink() || !stats.isFile()) {
-      throw invalidArgument("the wake queue is not a private regular file", { path: target });
+    const stats = await nodeFsp.lstat(target, { bigint: true });
+    if (stats.isSymbolicLink() || !stats.isFile() || stats.nlink !== 1n) {
+      throw invalidArgument("the wake file is not a private regular file", { path: target });
     }
-    if (stats.size > MAX_QUEUE_BYTES + 4096) return [];
-    text = await nodeFsp.readFile(target, "utf8");
+    if (stats.size < 0n || stats.size > BigInt(maxBytes)) return null;
+    const flags = nodeFs.constants.O_RDONLY | (process.platform === "win32" ? 0 :
+      nodeFs.constants.O_NOFOLLOW | nodeFs.constants.O_NONBLOCK);
+    const handle = await nodeFsp.open(target, flags);
+    try {
+      const opened = await handle.stat({ bigint: true });
+      if (!opened.isFile() || opened.nlink !== 1n || !sameWakeFileVersion(stats, opened)) return null;
+      const size = Number(opened.size);
+      const bytes = Buffer.allocUnsafe(size + 1);
+      let offset = 0;
+      while (offset < bytes.length) {
+        const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
+        if (bytesRead === 0) break;
+        offset += bytesRead;
+      }
+      const final = await handle.stat({ bigint: true });
+      if (offset !== size || final.nlink !== 1n || !sameWakeFileVersion(opened, final)) return null;
+      return { bytes: bytes.subarray(0, size), stats: opened };
+    } finally {
+      await handle.close().catch(() => undefined);
+    }
+  } catch (error) {
+    if (errorCodeOf(error) === "ENOENT") return null;
+    throw error;
+  }
+}
+
+function sameWakeFileVersion(a: nodeFs.BigIntStats, b: nodeFs.BigIntStats): boolean {
+  return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+}
+
+interface CacheableWakeFile extends PrivateWakeFile {
+  canonical: string;
+}
+
+async function readCacheableWakeFile(target: string, maxBytes: number): Promise<CacheableWakeFile | null> {
+  const file = await readPrivateBytes(target, maxBytes);
+  if (file === null) return null;
+  const canonical = await nodeFsp.realpath(target);
+  const current = await nodeFsp.lstat(target, { bigint: true });
+  if (!current.isFile() || current.nlink !== 1n || !sameWakeFileVersion(file.stats, current)) return null;
+  return { ...file, canonical };
+}
+
+const MAX_WAKE_CACHE_ENTRIES = 64;
+interface WakeCacheEntry<T> {
+  stats: nodeFs.BigIntStats;
+  digest: string;
+  value: T;
+}
+
+function parseCachedWakeFile<T>(cache: Map<string, WakeCacheEntry<T>>, file: CacheableWakeFile, parse: (text: string) => T): T {
+  // File metadata only selects a candidate: even restored/coarse timestamps
+  // must never let an in-place rewrite reuse a stale parse.
+  const digest = createHash("sha256").update(file.bytes).digest("hex");
+  const key = process.platform === "win32" ? file.canonical.toLowerCase() : file.canonical;
+  const candidate = cache.get(key);
+  const entry = candidate !== undefined && sameWakeFileVersion(candidate.stats, file.stats) && candidate.digest === digest
+    ? candidate
+    : { stats: file.stats, digest, value: parse(file.bytes.toString("utf8")) };
+  cache.delete(key);
+  cache.set(key, entry);
+  if (cache.size > MAX_WAKE_CACHE_ENTRIES) cache.delete(cache.keys().next().value!);
+  return entry.value;
+}
+
+// Preserve the fallback for older/malformed records: an invalid id gets a new
+// id on each read, rather than making that generated id part of the cache.
+type ParsedWakeEvent = Omit<WakeEvent, "eventId"> & { eventId: string | null };
+const queueCache = new Map<string, WakeCacheEntry<ParsedWakeEvent[]>>();
+
+/** Reads back the queue; a missing file reads as empty. */
+async function readQueue(target: string): Promise<WakeEvent[]> {
+  try {
+    const file = await readCacheableWakeFile(target, MAX_QUEUE_BYTES + 4096);
+    if (file === null) return [];
+    const events = parseCachedWakeFile(queueCache, file, parseQueue);
+    return events.map((event) => ({ ...event, eventId: event.eventId ?? createEventId() }));
   } catch (error) {
     if (error instanceof TeamError) throw error;
     if (errorCodeOf(error) === "ENOENT") return [];
     throw persistenceFailure("read", target, error);
   }
-  const events: WakeEvent[] = [];
+}
+
+function parseQueue(text: string): ParsedWakeEvent[] {
+  const events: ParsedWakeEvent[] = [];
   for (const line of text.split("\n")) {
     const parsed = parseLine(line);
     if (parsed !== null) events.push(parsed);
@@ -720,7 +828,7 @@ async function readQueue(target: string): Promise<WakeEvent[]> {
   return events;
 }
 
-function parseLine(line: string): WakeEvent | null {
+function parseLine(line: string): ParsedWakeEvent | null {
   if (line.trim().length === 0) return null;
   try {
     const value: unknown = JSON.parse(line);
@@ -733,7 +841,7 @@ function parseLine(line: string): WakeEvent | null {
       eventId:
         typeof value.eventId === "string" && EVENT_ID_PATTERN.test(value.eventId)
           ? value.eventId
-          : createEventId(),
+          : null,
       conversationId: normalized.conversationId,
       boardId: normalized.boardId,
       memberId: normalized.memberId,
@@ -748,22 +856,23 @@ function parseLine(line: string): WakeEvent | null {
 
 /** Appends one record and drops the oldest ones until the queue fits its bounds. */
 export function appendBounded(previous: readonly WakeEvent[], record: WakeEvent): WakeEvent[] {
-  const events: WakeEvent[] = [];
+  const newestFirst = [record];
   const seen = new Set<string>([record.eventId]);
-  for (let index = previous.length - 1; index >= 0 && events.length < MAX_QUEUE_EVENTS - 1; index -= 1) {
+  let bytes = Buffer.byteLength(JSON.stringify(record), "utf8") + 1;
+  // The old count pass kept the most recent copy of each id, then removed
+  // records from the front to fit the byte cap. Walk that same suffix backwards
+  // and stop at the first overflow; an older record cannot survive that cut.
+  for (let index = previous.length - 1; index >= 0 && newestFirst.length < MAX_QUEUE_EVENTS; index -= 1) {
+    if (bytes >= MAX_QUEUE_BYTES) break;
     const event = previous[index] as WakeEvent;
     if (seen.has(event.eventId)) continue;
     seen.add(event.eventId);
-    events.unshift(event);
+    bytes += Buffer.byteLength(JSON.stringify(event), "utf8") + 1;
+    if (bytes > MAX_QUEUE_BYTES) break;
+    newestFirst.push(event);
   }
-  events.push(record);
   // Keep the newest record even when it alone exceeds the byte bound.
-  for (;;) {
-    if (events.length <= 1) break;
-    if (Buffer.byteLength(serializeQueue(events), "utf8") <= MAX_QUEUE_BYTES) break;
-    events.shift();
-  }
-  return events;
+  return newestFirst.reverse();
 }
 
 function serializeQueue(events: readonly WakeEvent[]): string {

@@ -299,6 +299,23 @@ function truncationNote(shown: number, total: number, compact: boolean): HTMLEle
   return note;
 }
 
+// Cache token data only; all callers read it without mutation and build fresh DOM.
+const TOKEN_CACHE_LIMIT = 128;
+const TOKEN_CACHE_MAX_SOURCE = 64 * 1024;
+const tokenCache = new Map<string, readonly Token[]>();
+
+function lexMarkdown(body: string): readonly Token[] {
+  if (body.length > TOKEN_CACHE_MAX_SOURCE) return marked.lexer(body, { gfm: true, breaks: false });
+  const key = body.replace(/\r\n?/g, "\n");
+  const cached = tokenCache.get(key);
+  if (cached) tokenCache.delete(key);
+  // Do not cache failures; the depth fallback still uses the original body.
+  const tokens = cached ?? marked.lexer(body, { gfm: true, breaks: false });
+  tokenCache.set(key, tokens);
+  if (tokenCache.size > TOKEN_CACHE_LIMIT) tokenCache.delete(tokenCache.keys().next().value!);
+  return tokens;
+}
+
 /** Returns the allowlisted Markdown blocks as a DocumentFragment. */
 export function renderMarkdown(source: string, options: MarkdownOptions = {}): DocumentFragment {
   const fragment = document.createDocumentFragment();
@@ -308,9 +325,9 @@ export function renderMarkdown(source: string, options: MarkdownOptions = {}): D
   const truncated = limit !== null && raw.length > limit;
   const body = truncated && limit !== null ? safeSlice(raw, limit) : raw;
   const compact = options.compact === true;
-  let tokens: Token[] | undefined;
+  let tokens: readonly Token[] | undefined;
   try {
-    tokens = marked.lexer(body, { gfm: true, breaks: false });
+    tokens = lexMarkdown(body);
   } catch (error) {
     if (!(error instanceof RangeError)) throw error;
     appendDepthFallback(fragment, body, compact);

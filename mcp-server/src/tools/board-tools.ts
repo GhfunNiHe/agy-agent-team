@@ -9,7 +9,7 @@ import {
   MAX_ARTIFACT_PATHS, MAX_ARTIFACT_PATH_LENGTH, MAX_REVIEW_MODEL_LENGTH, MAX_VERIFY_CMD_LENGTH, MAX_VERIFY_TIMEOUT_SECONDS, TeamError,
   type CompactTaskView,
 } from '../types.js';
-import { boardFields, describeTool, validateExternal } from './shared.js';
+import { boardFields, deferTool, validateExternal } from './shared.js';
 import type { ToolContext } from './context.js';
 
 const reviewFields = {
@@ -135,15 +135,15 @@ function addExistingDraftHint(error: unknown): never {
 }
 
 export const taskTools = [
-  describeTool('team_task_create', 'Create a task with dependencies and advisory write scopes.', createTaskSchema),
-  describeTool('team_task_get', 'Read a task and revision.', getTaskArgs, true),
-  describeTool('team_task_list', 'Filter tasks by status, owner or readiness.', listTaskArgs, true),
-  describeTool('team_task_update', 'Revision-checked update. Lead only: reassign, delete, change dependencies, verification or write scopes. Review recording is model-sourced, requires server eligibility, and is not available to the model in strict mode.', updateTaskArgs),
+  deferTool('team_task_create', 'Create a task with dependencies and advisory write scopes.', createTaskSchema),
+  deferTool('team_task_get', 'Read a task and revision.', getTaskArgs, true),
+  deferTool('team_task_list', 'Filter tasks by status, owner or readiness.', listTaskArgs, true),
+  deferTool('team_task_update', 'Revision-checked update. Lead only: reassign, delete, change dependencies, verification or write scopes. Review recording is model-sourced, requires server eligibility, and is not available to the model in strict mode.', updateTaskArgs),
 ];
 export const planTools = [
-  describeTool('team_plan_propose', 'Submit a task DAG. Auto mode approves; otherwise show the draft first. Starts no members.', planProposeArgs),
-  describeTool('team_plan_get', 'Read the plan, revision and decision.', planGetArgs, true),
-  describeTool('team_plan_decide', 'Decide an exact revision in non-strict mode. Strict mode requires the board UI. Approval creates tasks only.', planDecideArgs),
+  deferTool('team_plan_propose', 'Submit a task DAG. Auto mode approves; otherwise show the draft first. Starts no members.', planProposeArgs),
+  deferTool('team_plan_get', 'Read the plan, revision and decision.', planGetArgs, true),
+  deferTool('team_plan_decide', 'Decide an exact revision in non-strict mode. Strict mode requires the board UI. Approval creates tasks only.', planDecideArgs),
 ];
 
 function validated<T>(schema: z.ZodType<T>, args: unknown): T {

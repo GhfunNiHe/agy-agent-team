@@ -11,7 +11,7 @@
  * names, model aliases, protocols and token totals. Prompts, tool arguments, file
  * contents, transcripts and raw error text are never written here.
  */
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import * as nodeFs from "node:fs";
 import * as nodeFsp from "node:fs/promises";
 import * as path from "node:path";
@@ -694,34 +694,40 @@ function finalizeDocument(document: ActivityDocument, redact?: (text: string) =>
   };
 }
 
-/** Shrinks logs, then messages, then members until the document fits its cap. */
+/** Discards oldest messages, then trims the last member's logs before dropping that member. */
 function fitDocument(document: ActivityDocument, filePath: string): ActivityDocument {
-  let current = document;
-  let guard = 0;
-  while (true) {
-    const bytes = Buffer.byteLength(JSON.stringify(current) + "\n", "utf8");
-    if (bytes <= MAX_ACTIVITY_BYTES) return current;
-    if (++guard > 10_000) break;
-    const members = current.members.slice();
-    const last = members[members.length - 1];
-    if (current.messages.length > 0) {
-      current = { ...current, messages: current.messages.slice(1) };
-      continue;
-    }
-    if (last !== undefined && last.logs.length > 0) {
-      members[members.length - 1] = { ...last, logs: last.logs.slice(1) };
-      current = { ...current, members };
-      continue;
-    }
-    if (members.length > 1) {
-      current = { ...current, members: members.slice(0, -1) };
-      continue;
-    }
-    throw new TeamError("TEAM_STATE_CORRUPT", "the activity document is too large to store", {
-      path: filePath,
-    });
+  let bytes = jsonByteLength(document) + 1; // trailing newline
+  if (bytes <= MAX_ACTIVITY_BYTES) return document;
+
+  const { messages } = document;
+  let firstMessage = 0;
+  while (firstMessage < messages.length && bytes > MAX_ACTIVITY_BYTES) {
+    bytes -= jsonByteLength(messages[firstMessage++]!) + (firstMessage < messages.length ? 1 : 0);
   }
-  return current;
+  if (bytes <= MAX_ACTIVITY_BYTES) return { ...document, messages: messages.slice(firstMessage) };
+
+  const { members } = document;
+  for (let index = members.length - 1; index >= 0; index -= 1) {
+    const last = members[index]!;
+    let firstLog = 0;
+    while (firstLog < last.logs.length && bytes > MAX_ACTIVITY_BYTES) {
+      bytes -= jsonByteLength(last.logs[firstLog++]!) + (firstLog < last.logs.length ? 1 : 0);
+    }
+    const trimmed = firstLog === 0 ? last : { ...last, logs: last.logs.slice(firstLog) };
+    if (bytes <= MAX_ACTIVITY_BYTES) {
+      return { ...document, messages: [], members: [...members.slice(0, index), trimmed] };
+    }
+    if (index === 0) break;
+    bytes -= jsonByteLength(trimmed) + 1; // separator before the last member
+    if (bytes <= MAX_ACTIVITY_BYTES) return { ...document, messages: [], members: members.slice(0, index) };
+  }
+  throw new TeamError("TEAM_STATE_CORRUPT", "the activity document is too large to store", {
+    path: filePath,
+  });
+}
+
+function jsonByteLength(value: unknown): number {
+  return Buffer.byteLength(JSON.stringify(value), "utf8");
 }
 
 function boundMembers(members: readonly ActivityMember[]): ActivityMember[] {
@@ -752,33 +758,39 @@ function kindRank(kind: ActivityKind): number {
  * the leaf, the opened handle is stat'ed again so a swapped file is still
  * rejected, and the read is bounded to the cap plus one byte.
  */
-async function readPrivateFile(filePath: string, maxBytes: number, swapsLeft = 3): Promise<string | null> {
-  let stats: nodeFs.Stats;
+interface PrivateActivityFile {
+  bytes: Buffer;
+  stats: nodeFs.BigIntStats;
+}
+
+async function readPrivateFile(filePath: string, maxBytes: number, swapsLeft = 3): Promise<PrivateActivityFile | null> {
+  let stats: nodeFs.BigIntStats;
   try {
-    stats = await nodeFsp.lstat(filePath);
+    stats = await nodeFsp.lstat(filePath, { bigint: true });
   } catch (error) {
     const code = errorCodeOf(error);
     if (code === "ENOENT" || code === "ELOOP" || code === "ENOTDIR") return null;
     throw persistenceFailure("read", filePath, error);
   }
-  if (stats.isSymbolicLink() || !stats.isFile() || stats.nlink > 1) return null;
-  if (stats.size < 0 || stats.size > maxBytes) return null;
+  if (stats.isSymbolicLink() || !stats.isFile() || stats.nlink !== 1n) return null;
+  if (stats.size < 0n || stats.size > BigInt(maxBytes)) return null;
   let handle: nodeFsp.FileHandle | null = null;
   try {
     const flags = nodeFs.constants.O_RDONLY | (process.platform === "win32" ? 0 :
       nodeFs.constants.O_NOFOLLOW | nodeFs.constants.O_NONBLOCK);
     handle = await nodeFsp.open(filePath, flags);
-    const opened = await handle.stat();
-    if (!opened.isFile() || opened.nlink > 1) return null;
-    if (opened.nlink === 0 || opened.dev !== stats.dev || opened.ino !== stats.ino) {
+    const opened = await handle.stat({ bigint: true });
+    if (!opened.isFile() || opened.nlink > 1n) return null;
+    if (opened.nlink !== 1n || opened.dev !== stats.dev || opened.ino !== stats.ino) {
       // Another writer atomically replaced the snapshot after lstat. Never read
       // the swapped handle; retry the full private-file validation on its successor.
       await handle.close();
       handle = null;
       return swapsLeft > 0 ? readPrivateFile(filePath, maxBytes, swapsLeft - 1) : null;
     }
-    if (opened.size < 0 || opened.size > maxBytes) return null;
-    const capacity = opened.size + 1;
+    if (opened.size < 0n || opened.size > BigInt(maxBytes)) return null;
+    const size = Number(opened.size);
+    const capacity = size + 1;
     const buffer = Buffer.allocUnsafe(capacity);
     let offset = 0;
     while (offset < capacity) {
@@ -786,9 +798,16 @@ async function readPrivateFile(filePath: string, maxBytes: number, swapsLeft = 3
       if (bytesRead === 0) break;
       offset += bytesRead;
     }
-    const final = await handle.stat();
-    if (offset !== opened.size || final.mtimeMs !== opened.mtimeMs || final.size !== opened.size) return null;
-    return buffer.toString("utf8", 0, offset);
+    const final = await handle.stat({ bigint: true });
+    if (offset !== size || final.nlink !== 1n || !sameActivityFileVersion(opened, final)) return null;
+    const named = await nodeFsp.lstat(filePath, { bigint: true });
+    if (!named.isFile() || named.nlink !== 1n) return null;
+    if (!sameActivityFileVersion(opened, named)) {
+      await handle.close();
+      handle = null;
+      return swapsLeft > 0 ? readPrivateFile(filePath, maxBytes, swapsLeft - 1) : null;
+    }
+    return { bytes: buffer.subarray(0, size), stats: opened };
   } catch (error) {
     if (error instanceof TeamError) throw error;
     return null;
@@ -803,6 +822,13 @@ async function readPrivateFile(filePath: string, maxBytes: number, swapsLeft = 3
   }
 }
 
+function sameActivityFileVersion(a: nodeFs.BigIntStats, b: nodeFs.BigIntStats): boolean {
+  return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+}
+
+const MAX_ACTIVITY_CACHE_ENTRIES = 64;
+const activityParseCache = new Map<string, { stats: nodeFs.BigIntStats; digest: string; value: unknown }>();
+
 async function readActivityFile(
   filePath: string,
   boardId: string,
@@ -810,16 +836,28 @@ async function readActivityFile(
 ): Promise<ActivityDocument | null> {
   const raw = await readPrivateFile(filePath, MAX_ACTIVITY_BYTES);
   if (raw === null) return null;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return null;
+  // Callers have already checked the real directory chain. Fold Windows casing
+  // just as the path checks do; compare both metadata and the actual bytes.
+  const canonical = path.resolve(filePath);
+  const key = process.platform === "win32" ? canonical.toLowerCase() : canonical;
+  const digest = createHash("sha256").update(raw.bytes).digest("hex");
+  let entry = activityParseCache.get(key);
+  if (entry === undefined || !sameActivityFileVersion(entry.stats, raw.stats) || entry.digest !== digest) {
+    let value: unknown;
+    try {
+      value = JSON.parse(raw.bytes.toString("utf8"));
+    } catch {
+      value = null;
+    }
+    entry = { stats: raw.stats, digest, value };
   }
-  const document = normalizeActivityDocument(parsed, boardId, redact);
-  if (document === null) return null;
-  if (document.board_id !== boardId) return null;
-  return document;
+  activityParseCache.delete(key);
+  activityParseCache.set(key, entry);
+  if (activityParseCache.size > MAX_ACTIVITY_CACHE_ENTRIES) activityParseCache.delete(activityParseCache.keys().next().value!);
+
+  // Never cache caller-specific redaction or time-dependent states. The
+  // normalizer builds fresh members, logs, messages and model usage buckets.
+  return normalizeActivityDocument(entry.value, boardId, redact);
 }
 
 function normalizeActivityDocument(value: unknown, boardId: string, redact?: Redactor): ActivityDocument | null {
@@ -1077,7 +1115,7 @@ async function readBindingIndex(filePath: string): Promise<NativeBindingIndex> {
   if (raw === null) return { version: 1, bindings: [] };
   let parsed: unknown;
   try {
-    parsed = JSON.parse(raw);
+    parsed = JSON.parse(raw.bytes.toString("utf8"));
   } catch {
     return { version: 1, bindings: [] };
   }
@@ -1158,21 +1196,19 @@ function upsertNativeBinding(index: NativeBindingIndex, next: NativeMemberBindin
     return { version: 1, bindings: sortBindings(bindings) };
   }
   bindings.push(next);
-  return { version: 1, bindings: fitBindings(sortBindings(bindings)) };
+  return { version: 1, bindings: fitBindings(bindings) };
 }
 
 function fitBindings(bindings: readonly NativeMemberBinding[]): NativeMemberBinding[] {
   const sorted = sortBindings(bindings);
   const bounded: NativeMemberBinding[] = [];
+  let bytes = jsonByteLength({ version: 1, bindings: [] }) + 1;
   for (const binding of sorted) {
     if (bounded.length >= MAX_NATIVE_BINDINGS) break;
+    bytes += jsonByteLength(binding) + (bounded.length > 0 ? 1 : 0);
+    // Preserve one binding even when it alone exceeds the byte bound.
+    if (bounded.length > 0 && bytes > MAX_NATIVE_BINDINGS_BYTES) break;
     bounded.push(binding);
-  }
-  while (
-    bounded.length > 1 &&
-    Buffer.byteLength(JSON.stringify({ version: 1, bindings: bounded }) + "\n", "utf8") > MAX_NATIVE_BINDINGS_BYTES
-  ) {
-    bounded.pop();
   }
   return bounded;
 }

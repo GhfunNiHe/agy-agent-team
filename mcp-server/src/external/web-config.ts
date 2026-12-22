@@ -6,7 +6,7 @@ import { uiI18n, type UiI18nDescriptor } from '../ui/display-helpers.js';
 import type { Redactor } from './config.js';
 import { isLoopbackHost, parseConfiguredEndpoint, requestConfiguredJson, type ConfiguredJsonRequest } from './configured-json.js';
 import { ConfiguredJsonError } from './provider-diagnostic.js';
-import { createModelSettingsRedactor, resolveModelProviderCredential } from './provider-settings.js';
+import { createModelSettingsRedactor, resolveModelProviderCredential } from './provider-credentials.js';
 import { fetchPublicPage, isPublicAddress, MAX_WEB_URL_LENGTH, WebFetchError, type PublicFetchDependencies } from './public-fetch.js';
 
 export interface WebContext { workspaceRoot: string; env?: NodeJS.ProcessEnv; home?: string }

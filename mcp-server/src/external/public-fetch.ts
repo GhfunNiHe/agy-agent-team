@@ -25,28 +25,40 @@ function subnets(entries: readonly (readonly [string, number])[], family: "ipv4"
   return list;
 }
 
+let blockedV4: BlockList | undefined;
+let globalUnicastV6: BlockList | undefined;
+let blockedV6: BlockList | undefined;
+let fakeIpV4: BlockList | undefined;
+let fakeIpCompanionV6: BlockList | undefined;
+
 // Special-use and non-public ranges; deny entire allocations rather than making
 // exceptions for a few globally reachable service addresses inside them.
-const BLOCKED_V4 = subnets([
-  ["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8],
-  ["169.254.0.0", 16], ["172.16.0.0", 12], ["192.0.0.0", 24], ["192.0.2.0", 24],
-  ["192.31.196.0", 24], ["192.52.193.0", 24], ["192.88.99.0", 24], ["192.168.0.0", 16],
-  ["192.175.48.0", 24], ["198.18.0.0", 15], ["198.51.100.0", 24], ["203.0.113.0", 24],
-  ["224.0.0.0", 4], ["240.0.0.0", 4], ["168.63.129.16", 32], // Azure platform virtual IP
-], "ipv4");
-const GLOBAL_UNICAST_V6 = subnets([["2000::", 3]], "ipv6");
-const BLOCKED_V6 = subnets([
-  ["2001::", 23], ["2001:db8::", 32], ["2002::", 16], ["2620:4f:8000::", 48], ["3ffe::", 16], ["3fff::", 20],
-], "ipv6");
-const FAKE_IP_V4 = subnets([["198.18.0.0", 15]], "ipv4");
-const FAKE_IP_COMPANION_V6 = subnets([["fc00::", 18]], "ipv6");
+function publicV4(address: string): boolean {
+  blockedV4 ??= subnets([
+    ["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8],
+    ["169.254.0.0", 16], ["172.16.0.0", 12], ["192.0.0.0", 24], ["192.0.2.0", 24],
+    ["192.31.196.0", 24], ["192.52.193.0", 24], ["192.88.99.0", 24], ["192.168.0.0", 16],
+    ["192.175.48.0", 24], ["198.18.0.0", 15], ["198.51.100.0", 24], ["203.0.113.0", 24],
+    ["224.0.0.0", 4], ["240.0.0.0", 4], ["168.63.129.16", 32], // Azure platform virtual IP
+  ], "ipv4");
+  return !blockedV4.check(address, "ipv4");
+}
+
+function globalV6(address: string): boolean {
+  globalUnicastV6 ??= subnets([["2000::", 3]], "ipv6");
+  if (!globalUnicastV6.check(address, "ipv6")) return false;
+  blockedV6 ??= subnets([
+    ["2001::", 23], ["2001:db8::", 32], ["2002::", 16], ["2620:4f:8000::", 48], ["3ffe::", 16], ["3fff::", 20],
+  ], "ipv6");
+  return !blockedV6.check(address, "ipv6");
+}
 
 export function isPublicAddress(address: string, family: number): boolean {
   if (address.includes("%") || isIP(address) !== family) return false;
-  if (family === 4) return !BLOCKED_V4.check(address, "ipv4");
+  if (family === 4) return publicV4(address);
   // Requiring native global unicast rejects mapped/compatible IPv4, the
   // well-known NAT64 prefix, link-local, multicast, ULA and loopback.
-  if (family !== 6 || !GLOBAL_UNICAST_V6.check(address, "ipv6") || BLOCKED_V6.check(address, "ipv6")) return false;
+  if (family !== 6 || !globalV6(address)) return false;
   // ISATAP embeds IPv4 in an interface identifier, not in a fixed prefix.
   const [left, right] = new URL(`http://[${address}]/`).hostname.slice(1, -1).split("::");
   const leftGroups = left ? left.split(":") : [];
@@ -156,7 +168,7 @@ function selectWebFetchProxy(url: URL, policy?: PublicFetchPolicy): URL | undefi
 }
 
 function isFake4({ address, family }: PublicAddress): boolean {
-  return family === 4 && isIP(address) === 4 && FAKE_IP_V4.check(address, "ipv4");
+  return family === 4 && isIP(address) === 4 && (fakeIpV4 ??= subnets([["198.18.0.0", 15]], "ipv4")).check(address, "ipv4");
 }
 
 // A proxy receives the hostname, not a pinned address. Check every answer,
@@ -187,7 +199,8 @@ export async function resolvePublicAddress(
   if (policy?.allowProxyFakeIp === true) {
     const fake = answers.find(isFake4);
     const isCompanion6 = ({ address, family }: PublicAddress) =>
-      fake !== undefined && family === 6 && !address.includes("%") && isIP(address) === 6 && FAKE_IP_COMPANION_V6.check(address, "ipv6");
+      fake !== undefined && family === 6 && !address.includes("%") && isIP(address) === 6
+      && (fakeIpCompanionV6 ??= subnets([["fc00::", 18]], "ipv6")).check(address, "ipv6");
     if (answers.some((answer) => !isPublicAddress(answer.address, answer.family) && !isFake4(answer) && !isCompanion6(answer))) {
       throw blockedDestination();
     }

@@ -8,11 +8,29 @@ export const boardFields = {
 };
 export const externalMemberId = z.string().min(5).max(68).describe('Spawned ext:<name>.');
 
-export function describeTool(name: string, description: string, schema: z.ZodObject, readOnly = false): Tool {
+function describeToolInput(schema: z.ZodObject): Tool['inputSchema'] {
   const { $schema: _dialect, ...inputSchema } = z.toJSONSchema(schema, { io: 'input' });
+  return ToolSchema.shape.inputSchema.parse(inputSchema);
+}
+
+export function describeTool(name: string, description: string, schema: z.ZodObject, readOnly = false): Tool {
   return {
-    name, description, inputSchema: ToolSchema.shape.inputSchema.parse(inputSchema),
+    name, description, inputSchema: describeToolInput(schema),
     annotations: { readOnlyHint: readOnly },
+  };
+}
+
+/** Names and annotations are cheap; routing never needs to read the wire schema. */
+export function deferTool(
+  name: string, description: string, schema: z.ZodObject, readOnly = false, meta?: Tool['_meta'],
+): Tool {
+  let input: Tool['inputSchema'] | undefined;
+  return {
+    name, description,
+    get inputSchema() { return input ??= describeToolInput(schema); },
+    set inputSchema(replacement) { input = replacement; },
+    annotations: { readOnlyHint: readOnly },
+    ...(meta === undefined ? {} : { _meta: meta }),
   };
 }
 

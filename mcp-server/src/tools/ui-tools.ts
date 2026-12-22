@@ -12,7 +12,7 @@ import { normalizeBoardId, TeamError } from '../types.js';
 import { MAX_MODEL_ALIAS_LENGTH, WORKSPACE_TOOL_NAMES } from '../external/config.js';
 import { memberCapability, replaceMemberContinuationEvidence, replaceMemberRuntimeEvidence, type MemberCapabilitySource } from '../external/member-capabilities.js';
 import { wakeSidecarSettings } from '../wake-queue.js';
-import { applyDoctorFix, runTeamDoctor, type DoctorFixActionId } from '../doctor.js';
+import type { DoctorFixActionId } from '../doctor.js';
 import { listRuntimeControlDescriptors } from '../runtime-control.js';
 import {
   loadRuntimePolicySettings,
@@ -26,7 +26,7 @@ import {
   AVATAR_BINDING_KEY_PATTERN, AVATAR_KEY_PATTERN, AVATAR_PACK_ID_PATTERN, AVATAR_PACK_LIMITS,
   PLUGIN_VERSION, UI_MIME_TYPE, UI_NAME, UI_RESOURCE_URI, type AvatarSettings, type UiNode,
 } from '../ui/contract.js';
-import { boardFields, describeTool, externalMemberId, toolResult, validateExternal } from './shared.js';
+import { boardFields, deferTool, externalMemberId, toolResult, validateExternal } from './shared.js';
 import { readUiPreferences, saveUiPreferences, uiPreferencesSaveArgs } from '../ui/preferences.js';
 import type { ToolContext } from './context.js';
 import { opaqueViewToken, uiBoundArgs, uiResult, uiScopeArgs, uiTaskId } from './ui-common.js';
@@ -145,57 +145,62 @@ const uiDoctorFixArgs = uiBoundArgs.extend({
 });
 
 const appOnly = { ui: { resourceUri: UI_RESOURCE_URI, visibility: ['app'] } };
+const appTool = (name: string, description: string, schema: z.ZodObject, readOnly = false) =>
+  deferTool(name, description, schema, readOnly, appOnly);
 export const uiTools: Tool[] = [
-  {
-    ...describeTool('team_ui_open', 'Open the approved board in Antigravity, or restore an existing board when launched without arguments.', uiOpenArgs, true),
-    _meta: {
-      ui: { resourceUri: UI_RESOURCE_URI, visibility: ['model'] },
-      [AGY_UI_EXTENSION]: { entrypoints: [{ type: 'aux_pane', title: UI_NAME }, { type: 'global', title: UI_NAME }] },
-    },
-  },
-  {
-    ...describeTool('team_ui_get_snapshot', 'Board snapshot: CLI uses workspace/board, app uses view token.',
-      z.strictObject({ ...boardFields, view_token: opaqueViewToken.optional(), ...snapshotPages }), true),
-    _meta: appOnly,
-  },
-  { ...describeTool('team_ui_bootstrap', 'Discover boards and restore the app view.', uiBootstrapArgs, true), _meta: appOnly },
-  { ...describeTool('team_ui_select_board', 'Select an available board and issue a view token.', uiSelectBoardArgs), _meta: appOnly },
-  { ...describeTool('team_ui_approval_get', 'Read effective and saved approval modes.', uiBoundArgs, true), _meta: appOnly },
-  { ...describeTool('team_ui_approval_save', 'Save scoped approval mode.', uiApprovalSaveArgs), _meta: appOnly },
-  { ...describeTool('team_ui_preferences_get', 'Read global UI preferences.', uiBoundArgs, true), _meta: appOnly },
-  { ...describeTool('team_ui_preferences_save', 'Save the global UI language preference.', uiBoundPreferencesSaveArgs), _meta: appOnly },
-  { ...describeTool('team_ui_plan_decide', 'Decide an exact draft revision from the bound board UI.', uiBoundPlanDecideArgs), _meta: appOnly },
-  { ...describeTool('team_ui_task_review', 'Record a verdict for an eligible task revision from the bound board UI.', uiBoundTaskReviewArgs), _meta: appOnly },
-  { ...describeTool('team_ui_get_avatars', 'Load active avatar page.', uiAvatarPlaneArgs, true), _meta: appOnly },
-  { ...describeTool('team_ui_avatar_settings_get', 'List packs, selections and models.', uiBoundArgs, true), _meta: appOnly },
-  { ...describeTool('team_ui_avatar_pack_get', 'Preview one avatar pack page.', uiAvatarPackArgs, true), _meta: appOnly },
-  { ...describeTool('team_ui_avatar_bindings_save', 'Select a scoped pack and patch bindings.', uiAvatarBindingArgs), _meta: appOnly },
-  { ...describeTool('team_ui_avatar_upload', 'Import a PNG avatar and optional state sheets.', uiAvatarUploadArgs), _meta: appOnly },
-  { ...describeTool('team_ui_avatar_portrait_get', 'Load the active portrait PNG.', uiAvatarPortraitArgs, true), _meta: appOnly },
-  { ...describeTool('team_ui_avatar_import_begin', 'Validate manifest and begin scoped import.', uiAvatarImportBeginArgs), _meta: appOnly },
-  { ...describeTool('team_ui_avatar_import_files', 'Stage import PNGs.', uiAvatarImportFilesArgs), _meta: appOnly },
-  { ...describeTool('team_ui_avatar_import_commit', 'Publish completed import; optionally activate.', uiAvatarImportCommitArgs), _meta: appOnly },
-  { ...describeTool('team_ui_avatar_import_abort', 'Discard staged import.', uiAvatarImportHandleArgs), _meta: appOnly },
-  { ...describeTool('team_ui_avatar_pack_delete', 'Delete a writable scoped pack.', uiAvatarPackDeleteArgs), _meta: appOnly },
-  { ...describeTool('team_ui_member_transcript', 'Read a redacted member transcript page.', uiTranscriptArgs, true), _meta: appOnly },
-  { ...describeTool('team_ui_models_list', 'List scoped models without credentials.', uiScopeArgs, true), _meta: appOnly },
-  { ...describeTool('team_ui_models_fetch', 'Fetch provider catalog.', uiModelDraftArgs), _meta: appOnly },
-  { ...describeTool('team_ui_models_save', 'Save provider and models.', uiModelDraftArgs), _meta: appOnly },
-  { ...describeTool('team_ui_models_delete', 'Remove provider and aliases.', uiSettingsDeleteArgs), _meta: appOnly },
-  { ...describeTool('team_ui_models_test', 'Test provider without saving.', uiModelDraftArgs), _meta: appOnly },
-  { ...describeTool('team_ui_web_config_get', 'List web settings without credentials.', uiScopeArgs, true), _meta: appOnly },
-  { ...describeTool('team_ui_web_config_save', 'Save web provider or routes.', uiWebSaveArgs), _meta: appOnly },
-  { ...describeTool('team_ui_web_config_delete', 'Remove web provider override.', uiWebDeleteArgs), _meta: appOnly },
-  { ...describeTool('team_ui_web_config_test', 'Test web provider without saving.', uiWebDraftArgs), _meta: appOnly },
-  { ...describeTool('team_ui_sidecar_enable', 'Enable team-wake Sidecar; preserve other settings.', uiBoundArgs), _meta: appOnly },
-  { ...describeTool('team_ui_task_diff', 'Read scoped task diff; workspace fallback requires opt-in.', uiTaskDiffArgs, true), _meta: appOnly },
-  { ...describeTool('team_ui_board_archive', 'Archive or restore board without deleting data.', uiBoardArchiveArgs), _meta: appOnly },
-  { ...describeTool('team_ui_boards_cleanup', 'Archive completed inactive boards in this workspace.', uiBoundArgs), _meta: appOnly },
-  { ...describeTool('team_ui_runtime_policy_get', 'Read scoped and effective runtime policy.', uiScopeArgs, true), _meta: appOnly },
-  { ...describeTool('team_ui_runtime_policy_save', 'Patch or reset scoped runtime policy.', uiRuntimePolicySaveArgs), _meta: appOnly },
-  { ...describeTool('team_ui_doctor', 'Check environment health (read-only).', uiBoundArgs, true), _meta: appOnly },
-  { ...describeTool('team_ui_doctor_fix', 'Apply one explicit doctor fix.', uiDoctorFixArgs), _meta: appOnly },
-  ...controlTools.map((tool) => ({ ...tool, _meta: appOnly })),
+  deferTool('team_ui_open', 'Open the approved board in Antigravity, or restore an existing board when launched without arguments.', uiOpenArgs, true, {
+    ui: { resourceUri: UI_RESOURCE_URI, visibility: ['model'] },
+    [AGY_UI_EXTENSION]: { entrypoints: [{ type: 'aux_pane', title: UI_NAME }, { type: 'global', title: UI_NAME }] },
+  }),
+  appTool('team_ui_get_snapshot', 'Board snapshot: CLI uses workspace/board, app uses view token.',
+    z.strictObject({ ...boardFields, view_token: opaqueViewToken.optional(), ...snapshotPages }), true),
+  appTool('team_ui_bootstrap', 'Discover boards and restore the app view.', uiBootstrapArgs, true),
+  appTool('team_ui_select_board', 'Select an available board and issue a view token.', uiSelectBoardArgs),
+  appTool('team_ui_approval_get', 'Read effective and saved approval modes.', uiBoundArgs, true),
+  appTool('team_ui_approval_save', 'Save scoped approval mode.', uiApprovalSaveArgs),
+  appTool('team_ui_preferences_get', 'Read global UI preferences.', uiBoundArgs, true),
+  appTool('team_ui_preferences_save', 'Save the global UI language preference.', uiBoundPreferencesSaveArgs),
+  appTool('team_ui_plan_decide', 'Decide an exact draft revision from the bound board UI.', uiBoundPlanDecideArgs),
+  appTool('team_ui_task_review', 'Record a verdict for an eligible task revision from the bound board UI.', uiBoundTaskReviewArgs),
+  appTool('team_ui_get_avatars', 'Load active avatar page.', uiAvatarPlaneArgs, true),
+  appTool('team_ui_avatar_settings_get', 'List packs, selections and models.', uiBoundArgs, true),
+  appTool('team_ui_avatar_pack_get', 'Preview one avatar pack page.', uiAvatarPackArgs, true),
+  appTool('team_ui_avatar_bindings_save', 'Select a scoped pack and patch bindings.', uiAvatarBindingArgs),
+  appTool('team_ui_avatar_upload', 'Import a PNG avatar and optional state sheets.', uiAvatarUploadArgs),
+  appTool('team_ui_avatar_portrait_get', 'Load the active portrait PNG.', uiAvatarPortraitArgs, true),
+  appTool('team_ui_avatar_import_begin', 'Validate manifest and begin scoped import.', uiAvatarImportBeginArgs),
+  appTool('team_ui_avatar_import_files', 'Stage import PNGs.', uiAvatarImportFilesArgs),
+  appTool('team_ui_avatar_import_commit', 'Publish completed import; optionally activate.', uiAvatarImportCommitArgs),
+  appTool('team_ui_avatar_import_abort', 'Discard staged import.', uiAvatarImportHandleArgs),
+  appTool('team_ui_avatar_pack_delete', 'Delete a writable scoped pack.', uiAvatarPackDeleteArgs),
+  appTool('team_ui_member_transcript', 'Read a redacted member transcript page.', uiTranscriptArgs, true),
+  appTool('team_ui_models_list', 'List scoped models without credentials.', uiScopeArgs, true),
+  appTool('team_ui_models_fetch', 'Fetch provider catalog.', uiModelDraftArgs),
+  appTool('team_ui_models_save', 'Save provider and models.', uiModelDraftArgs),
+  appTool('team_ui_models_delete', 'Remove provider and aliases.', uiSettingsDeleteArgs),
+  appTool('team_ui_models_test', 'Test provider without saving.', uiModelDraftArgs),
+  appTool('team_ui_web_config_get', 'List web settings without credentials.', uiScopeArgs, true),
+  appTool('team_ui_web_config_save', 'Save web provider or routes.', uiWebSaveArgs),
+  appTool('team_ui_web_config_delete', 'Remove web provider override.', uiWebDeleteArgs),
+  appTool('team_ui_web_config_test', 'Test web provider without saving.', uiWebDraftArgs),
+  appTool('team_ui_sidecar_enable', 'Enable team-wake Sidecar; preserve other settings.', uiBoundArgs),
+  appTool('team_ui_task_diff', 'Read scoped task diff; workspace fallback requires opt-in.', uiTaskDiffArgs, true),
+  appTool('team_ui_board_archive', 'Archive or restore board without deleting data.', uiBoardArchiveArgs),
+  appTool('team_ui_boards_cleanup', 'Archive completed inactive boards in this workspace.', uiBoundArgs),
+  appTool('team_ui_runtime_policy_get', 'Read scoped and effective runtime policy.', uiScopeArgs, true),
+  appTool('team_ui_runtime_policy_save', 'Patch or reset scoped runtime policy.', uiRuntimePolicySaveArgs),
+  appTool('team_ui_doctor', 'Check environment health (read-only).', uiBoundArgs, true),
+  appTool('team_ui_doctor_fix', 'Apply one explicit doctor fix.', uiDoctorFixArgs),
+  ...controlTools.map((tool): Tool => {
+    // Copy the control description without spreading (which would read its schema).
+    let input: Tool['inputSchema'] | undefined;
+    return {
+      name: tool.name, description: tool.description,
+      get inputSchema() { return input ??= tool.inputSchema; },
+      set inputSchema(replacement) { input = replacement; },
+      annotations: tool.annotations, _meta: appOnly,
+    };
+  }),
 ];
 const controlNames = new Set(controlTools.map(({ name }) => name));
 export const providerProbeTools = new Set(['team_ui_models_fetch', 'team_ui_models_test', 'team_ui_web_config_test']);
@@ -930,6 +935,8 @@ export function registerUiTools(context: ToolContext) {
       case 'team_ui_doctor': {
         const { view_token } = validateExternal(uiBoundArgs, rawArgs);
         const board = requireView(view_token);
+        const { runTeamDoctor } = await import('../doctor.js');
+        assertActive(signal);
         const report = await runTeamDoctor({
           workspaceRoot: board.workspaceRoot,
           boardId: board.boardId,
@@ -945,6 +952,8 @@ export function registerUiTools(context: ToolContext) {
       case 'team_ui_doctor_fix': {
         const args = validateExternal(uiDoctorFixArgs, rawArgs);
         const board = requireView(args.view_token);
+        const { applyDoctorFix } = await import('../doctor.js');
+        assertActive(signal);
         const result = await applyDoctorFix(args.action as DoctorFixActionId, {
           workspaceRoot: board.workspaceRoot,
           boardId: board.boardId,

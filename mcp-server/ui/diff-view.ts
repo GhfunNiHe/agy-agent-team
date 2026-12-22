@@ -457,7 +457,16 @@ export function createDiffView(initialPayload: unknown, options: DiffViewOptions
     return open;
   }
 
-  function appendCompact(file: FileDiff): void {
+  type Batch = HTMLElement | DocumentFragment;
+  function replaceBatched(parent: HTMLElement, build: (batch: Batch) => void): void {
+    // Browser documents use one detached fragment; minimal DOM adapters may not expose it.
+    const fragment = document.createDocumentFragment?.();
+    if (!fragment) parent.replaceChildren();
+    build(fragment ?? parent);
+    if (fragment) parent.replaceChildren(fragment);
+  }
+
+  function appendCompact(file: FileDiff, host: Batch): void {
     const { status, counts } = fileMetadata(file);
     const select = file.directory ? undefined : options.onSelectFile;
     const name = select ? button("", "diff-file-select", "select-file") : element("div", "diff-file-select");
@@ -469,17 +478,17 @@ export function createDiffView(initialPayload: unknown, options: DiffViewOptions
     }
     name.append(status, element("span", "diff-file-path", file.path), counts);
     // Keep the two-column layout without offering an editor action for a directory.
-    list.append(file.directory ? setReaderCopy(element("span", "diff-file-kind", ""), null, () => t("diff.appendCompact.fileKind")) : editorButton(file), name);
+    host.append(file.directory ? setReaderCopy(element("span", "diff-file-kind", ""), null, () => t("diff.appendCompact.fileKind")) : editorButton(file), name);
   }
 
-  function appendCard(file: FileDiff, index: number, splitPatch: boolean): void {
+  function appendCard(file: FileDiff, index: number, splitPatch: boolean, host: Batch, nav: Batch): void {
     const card = element("article", "diff-file-card diff-file");
     card.id = prefix + index;
     card.dataset.filePath = file.path;
     card.dataset.status = file.status;
     card.tabIndex = -1;
     const { status, counts, updateCounts } = fileMetadata(file);
-    const updateDirectoryCounts = appendDirectoryEntry(file, card.id);
+    const updateDirectoryCounts = appendDirectoryEntry(file, card.id, nav);
     const heading = element("h4", "diff-file-path", file.path);
     heading.id = card.id + "-heading";
     card.setAttribute("aria-labelledby", heading.id);
@@ -500,12 +509,15 @@ export function createDiffView(initialPayload: unknown, options: DiffViewOptions
     if (!file.directory) card.append(editorButton(file));
     card.append(header, body);
 
-    function paint(): void {
-      content.replaceChildren();
-      for (const line of file.patch?.lines ?? []) content.append(lineRow(line));
-      content.hidden = !(file.patch?.lines.length);
+    let linesDirty = true;
+    content.hidden = !file.patch?.lines.length;
+    function paintLines(): void {
+      if (!linesDirty) return;
+      replaceBatched(content, batch => {
+        for (const line of file.patch?.lines ?? []) batch.append(lineRow(line));
+      });
+      linesDirty = false;
     }
-    paint();
     if (file.directory) setReaderCopy(message, null, () => t("diff.appendCard.messageTextContent"));
     else if (file.status === "??" && !file.patch) setReaderCopy(message, null, () => t("diff.appendCard.messageTextContent2"));
     else if (file.incomplete && !file.patch) setReaderCopy(message, null, () => t("diff.appendCard.messageTextContent3"));
@@ -554,7 +566,9 @@ export function createDiffView(initialPayload: unknown, options: DiffViewOptions
             || (path.startsWith("...") && path.length > 3 && file.path.endsWith(path.slice(3)))));
           file.counts = (!file.incomplete ? file.patch ?? { additions: 0, deletions: 0 } : undefined)
             ?? (splitPatch ? undefined : stats.paths.get(file.path)) ?? (statMatches ? stats.total : undefined) ?? file.counts;
-          paint();
+          linesDirty = true;
+          content.hidden = !file.patch?.lines.length;
+          if (!body.hidden) paintLines();
           updateCounts();
           updateDirectoryCounts();
           updateStats();
@@ -573,6 +587,7 @@ export function createDiffView(initialPayload: unknown, options: DiffViewOptions
 
     const setOpen = (open: boolean): void => {
       expanded.set(file.path, open);
+      if (open) paintLines();
       body.hidden = !open;
       toggle.setAttribute("aria-expanded", String(open));
       setReaderCopy(toggle, null, () => open ? t("diff.setOpen.toggleTextContent") : t("diff.setOpen.toggleTextContent2"));
@@ -581,10 +596,10 @@ export function createDiffView(initialPayload: unknown, options: DiffViewOptions
     setOpen(expanded.get(file.path) ?? true);
     toggle.addEventListener("click", () => setOpen(body.hidden));
     cards.set(file.path, { element: card, setOpen });
-    list.append(card);
+    host.append(card);
   }
 
-  function appendDirectoryEntry(file: FileDiff, cardId: string): () => void {
+  function appendDirectoryEntry(file: FileDiff, cardId: string, nav: Batch): () => void {
     const path = file.directory ? file.path.slice(0, -1) : file.path;
     const separator = path.lastIndexOf("/");
     const parent = separator < 0 ? "." : path.slice(0, separator);
@@ -597,7 +612,7 @@ export function createDiffView(initialPayload: unknown, options: DiffViewOptions
       section.append(heading, list);
       group = { section, list, entries: [] };
       groups.set(parent, group);
-      directory.append(section);
+      nav.append(section);
     }
     const { status, counts, updateCounts } = fileMetadata(file, true);
     const name = element("span", "diff-file-nav-name", file.path.slice(separator + 1));
@@ -623,14 +638,18 @@ export function createDiffView(initialPayload: unknown, options: DiffViewOptions
     files = summary.files;
     diffFiles = summary.diffFiles;
     total = summary.total;
-    list.replaceChildren();
-    directory.replaceChildren();
     groups.clear();
     cards.clear();
     const paths = new Set(files.map(file => file.path));
     for (const path of expanded.keys()) if (!paths.has(path)) expanded.delete(path);
     const { splitPatch } = summary;
-    files.forEach((file, index) => options.compact ? appendCompact(file) : appendCard(file, index, splitPatch));
+    replaceBatched(list, batch => {
+      if (options.compact) {
+        files.forEach(file => appendCompact(file, batch));
+      } else {
+        replaceBatched(directory, nav => files.forEach((file, index) => appendCard(file, index, splitPatch, batch, nav)));
+      }
+    });
     if (!options.compact) {
       const count = files.length;
       directoryDetails.hidden = count === 0;

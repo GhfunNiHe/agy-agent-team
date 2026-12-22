@@ -72,6 +72,7 @@ export type {
 
 const MAX_POLICY_LENGTH = 64 * 1024;
 const MAX_BOARD_WAITERS = 32;
+const ACTIVITY_BATCH_MS = 80;
 /** Wake dispatches whose queue write failed, kept for the next wait to surface. */
 const MAX_WAKE_FAILURES = 16;
 /** Options accepted by the ExternalRuntime constructor. */
@@ -90,6 +91,8 @@ export class ExternalRuntime {
   private readonly env: NodeJS.ProcessEnv;
   private readonly wakeWriter: (input: WakeInput) => Promise<unknown>;
   private readonly boards = new Map<string, BoardState>();
+  private readonly activityTimers = new Map<BoardState, ReturnType<typeof setTimeout>>();
+  private activityClosing = false;
   private readonly delivery: RuntimeDelivery;
   private readonly members: RuntimeMembers;
   private readonly metering: RuntimeMetering;
@@ -207,7 +210,12 @@ export class ExternalRuntime {
       injectedStreamFn: streamFn,
       isClosed: () => members.isClosed(),
       startContinuation: (record, options) => this.startContinuation(record, options),
-      markDirty,
+      markDirty: (state) => {
+        markDirty(state);
+        // A metered turn is a usage checkpoint, not a transient activity
+        // event. Publish its usage along with any pending activity batch.
+        if (this.activityTimers.has(state)) void this.flushActivity(state);
+      },
       scheduleActivity,
       noteActivity,
       notifyWaiters,
@@ -453,8 +461,11 @@ export class ExternalRuntime {
   }
 
   /** Aborts a member, settles its pending work and disposes its workspace. */
-  kill(board: TaskBoard, memberId: string): Promise<KillResult> {
-    return this.members.kill(board, memberId);
+  async kill(board: TaskBoard, memberId: string): Promise<KillResult> {
+    this.members.assertOpen();
+    const state = this.boardState(board);
+    const [result] = await Promise.all([this.members.kill(board, memberId), this.flushActivity(state)]);
+    return result;
   }
 
   /** All held worktrees, including paused/idle members and borrowed reviewer roots. */
@@ -535,6 +546,8 @@ export class ExternalRuntime {
 
   /** Aborts every member, disposes every workspace and releases every handle. */
   close(): Promise<void> {
+    this.activityClosing = true;
+    for (const state of this.boards.values()) void this.flushActivity(state);
     return this.members.close();
   }
 
@@ -597,6 +610,11 @@ export class ExternalRuntime {
   }
 
   private flushActivity(state: BoardState): Promise<void> {
+    const timer = this.activityTimers.get(state);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      this.activityTimers.delete(state);
+    }
     // Activity is a snapshot, not the event log. Keep at most one successor
     // behind an in-flight write. It projects the latest state and all retained
     // tool events when it runs, instead of repeatedly committing the same JSON.
@@ -640,8 +658,17 @@ export class ExternalRuntime {
     if (record.activityLogs.length > MAX_ACTIVITY_LOGS) {
       record.activityLogs = record.activityLogs.slice(-MAX_ACTIVITY_LOGS);
     }
-    this.markDirty(record.state);
-    this.scheduleActivity(record.state);
+    const board = record.state;
+    this.markDirty(board);
+    if (this.activityClosing || state === "completed" || state === "error" || state === "blocked" || state === "idle") {
+      void this.flushActivity(board);
+    } else if (!this.activityTimers.has(board)) {
+      // Anchor the window to the first event, so a busy stream cannot keep
+      // delaying the write. Explicit flushes cancel this timer immediately.
+      const timer = setTimeout(() => { void this.flushActivity(board); }, ACTIVITY_BATCH_MS);
+      timer.unref();
+      this.activityTimers.set(board, timer);
+    }
   }
 
   private notifyWaiters(state: BoardState): void {
@@ -653,6 +680,7 @@ export class ExternalRuntime {
     kind: WakeKind, text: string,
   ): Promise<void> {
     const state = record.state;
+    void this.flushActivity(state);
     const summary = sanitizeWakeSummary(text, { redact: record.redact });
     const write = async () => {
       if (record.killed || record.redact(state.boardId) !== state.boardId) return;
