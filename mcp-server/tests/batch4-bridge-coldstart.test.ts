@@ -25,32 +25,40 @@ const lowFrequency = new Set([
 
 type BridgeBundle = { createSidecarWebBridge: typeof createSidecarWebBridge };
 type PublicFetchBundle = typeof import("../src/external/public-fetch.js");
-type BuildScript = { nodeBuildOptions(): BuildOptions & { write: false } };
+type BuildScript = {
+  nodeBuildOptions(): BuildOptions & { write: false };
+  compactPiAiCatalogJson(rawJsonText: string): string;
+};
 type RecordInitialization = <T>(name: string, value?: T) => T | undefined;
 
 // These probes mark actual evaluations in the single CJS output, not just its
 // static esbuild import graph. Keep normal compilation/evaluation timing separate.
-const initializationProbe: Plugin = {
-  name: "batch4-initialization-probe",
-  setup(builder) {
-    builder.onLoad({ filter: /[\\/]@earendil-works[\\/]pi-ai[\\/]dist[\\/]providers[\\/]data[\\/][^\\/]+\.json$/ }, async ({ path }) => ({
-      contents: `export default recordBatch4Init(${JSON.stringify(`pi-json:${basename(path)}`)}, (${await fs.readFile(path, "utf8")}));`,
-      loader: "js",
-    }));
-    builder.onLoad({ filter: /[\\/]mcp-server[\\/]src[\\/].*\.ts$/ }, async ({ path }) => {
-      const key = relative(repo, path).replaceAll("\\", "/").slice(source.length);
-      if (lowFrequency.has(key) || key === providerSettings) {
-        return { contents: `${await fs.readFile(path, "utf8")}\nrecordBatch4Init(${JSON.stringify(key)});`, loader: "ts" };
-      }
-      if (key === "external/public-fetch.ts") {
-        const contents = await fs.readFile(path, "utf8");
-        return { contents: contents.replace("new BlockList()", `recordBatch4Init("${blockListEvent}", new BlockList())`)
-          .replace("list.addSubnet(address, prefix, family)", `recordBatch4Init("${subnetsEvent}", list.addSubnet(address, prefix, family))`), loader: "ts" };
-      }
-      return undefined;
-    });
-  },
-};
+function initializationProbe(compactPiAiCatalogJson: BuildScript["compactPiAiCatalogJson"]): Plugin {
+  return {
+    name: "batch4-initialization-probe",
+    setup(builder) {
+      builder.onLoad({ filter: /[\\/]node_modules[\\/]@earendil-works[\\/]pi-ai[\\/]dist[\\/]providers[\\/]data[\\/][^\\/]+\.json$/ }, async ({ path }) => {
+        const compact = compactPiAiCatalogJson(await fs.readFile(path, "utf8"));
+        return {
+          contents: `export default recordBatch4Init(${JSON.stringify(`pi-json:${basename(path)}`)}, JSON.parse(${JSON.stringify(compact)}));`,
+          loader: "js",
+        };
+      });
+      builder.onLoad({ filter: /[\\/]mcp-server[\\/]src[\\/].*\.ts$/ }, async ({ path }) => {
+        const key = relative(repo, path).replaceAll("\\", "/").slice(source.length);
+        if (lowFrequency.has(key) || key === providerSettings) {
+          return { contents: `${await fs.readFile(path, "utf8")}\nrecordBatch4Init(${JSON.stringify(key)});`, loader: "ts" };
+        }
+        if (key === "external/public-fetch.ts") {
+          const contents = await fs.readFile(path, "utf8");
+          return { contents: contents.replace("new BlockList()", `recordBatch4Init("${blockListEvent}", new BlockList())`)
+            .replace("list.addSubnet(address, prefix, family)", `recordBatch4Init("${subnetsEvent}", list.addSubnet(address, prefix, family))`), loader: "ts" };
+        }
+        return undefined;
+      });
+    },
+  };
+}
 
 function loadCjs<T>(file: OutputFile, record: RecordInitialization = (_name, value) => value): T {
   const module = { exports: {} };
@@ -59,10 +67,10 @@ function loadCjs<T>(file: OutputFile, record: RecordInitialization = (_name, val
   return module.exports as T;
 }
 
-async function buildCjs(options: BuildOptions & { write: false }, entry: string, instrument = false): Promise<OutputFile> {
+async function buildCjs(options: BuildOptions & { write: false }, entry: string, probe?: Plugin): Promise<OutputFile> {
   const outfile = entry === bridgeEntry ? "dist/sidecar/web-bridge.cjs" : "public-fetch.cjs";
   const result = await build({ ...options, entryPoints: [entry], outfile,
-    plugins: instrument ? [...(options.plugins ?? []), initializationProbe] : options.plugins });
+    plugins: probe ? [probe, ...(options.plugins ?? [])] : options.plugins });
   expect(result.outputFiles).toHaveLength(1);
   return result.outputFiles[0]!;
 }
@@ -86,8 +94,9 @@ describe("Sidecar Web bridge Batch 4 cold start", () => {
   beforeAll(async () => {
     const script = await import(new URL("../../scripts/build.mjs", import.meta.url).href) as BuildScript;
     const options = script.nodeBuildOptions();
+    const probe = initializationProbe(script.compactPiAiCatalogJson);
     [bridgeFile, probedBridge, probedFetch] = await Promise.all([
-      buildCjs(options, bridgeEntry), buildCjs(options, bridgeEntry, true), buildCjs(options, publicFetchEntry, true),
+      buildCjs(options, bridgeEntry), buildCjs(options, bridgeEntry, probe), buildCjs(options, publicFetchEntry, probe),
     ]);
   }, 15_000);
 

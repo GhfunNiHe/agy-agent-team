@@ -96,10 +96,50 @@ export function browserBuildOptions({ optimize = true, metafile = false } = {}) 
   };
 }
 
+export function compactPiAiCatalogJson(rawJsonText) {
+  const groups = JSON.parse(rawJsonText);
+  // Match pi-ai's flattenChatModelCatalog before filtering/truncating: last value
+  // wins for duplicates, with Object.values ordering (including integer keys).
+  const chat = Object.fromEntries(Object.values(groups)
+    .flatMap((models) => Object.values(models))
+    .filter((model) => model && typeof model === "object" && model.type === "chat" && typeof model.id === "string")
+    .map((model) => [model.id, model]));
+  // Keep in sync with piModels() in mcp-server/src/external/provider-presets.ts.
+  const models = Object.values(chat)
+    .filter(({ id }) => id.length > 0 && id.length <= 200 && !/[\u0000-\u001F\u007F]/u.test(id))
+    .slice(0, 64)
+    .map(({ id, name, contextWindow, maxTokens, reasoning }) => [id, {
+      type: "chat", id, name, contextWindow, maxTokens, reasoning,
+    }]);
+  return JSON.stringify({ chat: Object.fromEntries(models) });
+}
+
+const slimPiAiCatalogs = {
+  name: "slim-pi-ai-catalogs",
+  setup({ onLoad }) {
+    onLoad({
+      filter: /[\\/]node_modules[\\/]@earendil-works[\\/]pi-ai[\\/]dist[\\/]providers[\\/]data[\\/][^\\/]+\.json$/,
+      namespace: "file",
+    }, async ({ path }) => ({
+      contents: compactPiAiCatalogJson(await readFile(path, "utf8")),
+      loader: "json",
+    }));
+  },
+};
+
+const nativeWebStreams = {
+  name: "native-web-streams",
+  setup({ onResolve }) {
+    // For Node 22, the ponyfill require (including fetch-blob's CJS fallback)
+    // can directly load the built-in module without bundling a shim.
+    onResolve({ filter: /^web-streams-polyfill(?:\/.*)?$/ }, () => ({ path: "node:stream/web", external: true }));
+  },
+};
+
 export function nodeBuildOptions({ optimize = true, metafile = false } = {}) {
   return {
     absWorkingDir: root, bundle: true, platform: "node", target: "node22", format: "cjs",
-    write: false, metafile, plugins: optimize ? [zodEnglishOnly] : [],
+    write: false, metafile, plugins: optimize === true ? [zodEnglishOnly, slimPiAiCatalogs, nativeWebStreams] : [],
   };
 }
 

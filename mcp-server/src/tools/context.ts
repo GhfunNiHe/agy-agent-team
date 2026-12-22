@@ -3,7 +3,7 @@ import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path
 import { fileURLToPath } from 'node:url';
 import type { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { TaskBoard } from '../task-board.js';
-import { MAX_LIST_LIMIT, normalizeBoardId, TeamError } from '../types.js';
+import { normalizeBoardId, TeamError } from '../types.js';
 import type { ExternalRuntime } from '../external/runtime.js';
 
 const stateDir = process.env.AGENT_TEAM_STATE_DIR ?? '.agent-team';
@@ -169,20 +169,18 @@ export function createToolContext(server: Server, mcpServerActive: boolean) {
       try {
         if (!existsSync(resolve(board.workspaceRoot, board.stateDir, board.boardId, 'journal.jsonl'))) return;
         // Cold reads can retire a proven lost reviewer, but must never start a model.
-        const held = await board.listTasks({ status: 'completed', reviewStatus: 'in_review', limit: 1 });
-        if (held.tasks.length) await (await externalRuntime()).recoverReviewTasks(board, 'observe');
-        // Resume by task number, not offset: concurrent completions shrink the
-        // filtered set and would otherwise move a later task into a skipped index.
-        let afterTaskNumber: number | null = 0;
-        while (afterTaskNumber !== null) {
-          const page = await board.listTasks({ status: 'in_progress', afterTaskNumber, limit: MAX_LIST_LIMIT });
-          if (page.tasks.some(({ owner }) => owner?.startsWith('ext:'))) {
-            // Only load the runtime when necessary; it recovers all pages in one pass.
-            await (await externalRuntime()).recoverInterruptedTasks(board);
-            return;
+        const snapshot = await board.readSnapshot();
+        let hasInReview = false;
+        let hasExternalInProgress = false;
+        for (const task of snapshot.tasks) {
+          if (task.status === 'completed' && task.review_status === 'in_review') hasInReview = true;
+          if (task.status === 'in_progress' && typeof task.owner === 'string' && task.owner.startsWith('ext:')) {
+            hasExternalInProgress = true;
           }
-          afterTaskNumber = page.next_after_task_number ?? null;
+          if (hasInReview && hasExternalInProgress) break;
         }
+        if (hasInReview) await (await externalRuntime()).recoverReviewTasks(board, 'observe');
+        if (hasExternalInProgress) await (await externalRuntime()).recoverInterruptedTasks(board);
       } catch {
         // Recovery is best-effort and must not block board access; the throttle
         // expires so a failed pass is retried on a later access.

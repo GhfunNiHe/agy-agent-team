@@ -143,7 +143,7 @@ describe('shared SSE rounds', () => {
     const resources = observeSseResources();
     const workspace = join(root, 'workspace');
     const board = boardPath(workspace);
-    const scan = vi.spyOn(fs, 'readdirSync');
+    const scan = vi.spyOn(fs.promises, 'readdir');
     syncBuiltinESMExports();
     let activity: unknown[] = [];
     const readNativeSubagentActivity = vi.fn(async () => activity);

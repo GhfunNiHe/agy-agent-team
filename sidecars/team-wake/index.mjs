@@ -39,31 +39,41 @@ function checkDirectories(directory) {
   }
 }
 
-function readBounded(path, limit) {
-  let fd;
+function sameReadInfo(a, b) {
+  return a.isFile() && a.nlink === 1n && a.dev === b.dev && a.ino === b.ino
+    && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+}
+
+function readBoundedBuffer(path, limit) {
   try {
-    checkDirectories(dirname(path));
+    const directory = dirname(path);
+    checkDirectories(directory);
     // Only an initially absent file counts as missing. Disappearance during a
     // read is a raced snapshot, just like an inode change or a short read.
-    const before = lstatSync(path, { throwIfNoEntry: false });
+    const before = lstatSync(path, { bigint: true, throwIfNoEntry: false });
     if (!before) return undefined;
-    if (!before.isFile() || before.nlink !== 1 || before.size > limit) return null;
+    if (!before.isFile() || before.nlink !== 1n || before.size > limit) return null;
     const flags = constants.O_RDONLY | (process.platform === "win32" ? 0 : constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    fd = openSync(path, flags);
-    const current = fstatSync(fd);
-    if (!current.isFile() || current.nlink !== 1 || current.dev !== before.dev || current.ino !== before.ino || current.size !== before.size) return null;
-    const bytes = Buffer.alloc(current.size);
-    for (let offset = 0; offset < bytes.length;) {
-      const count = readSync(fd, bytes, offset, bytes.length - offset, offset);
-      if (count === 0) return null;
-      offset += count;
-    }
-    const after = lstatSync(path);
-    if (!after.isFile() || after.nlink !== 1 || after.dev !== current.dev || after.ino !== current.ino
-        || after.size !== current.size || after.mtimeMs !== current.mtimeMs) return null;
-    return bytes.toString("utf8");
+    const fd = openSync(path, flags);
+    try {
+      const current = fstatSync(fd, { bigint: true });
+      if (!sameReadInfo(current, before)) return null;
+      const bytes = Buffer.alloc(Number(current.size));
+      for (let offset = 0; offset < bytes.length;) {
+        const count = readSync(fd, bytes, offset, bytes.length - offset, offset);
+        if (count === 0) return null;
+        offset += count;
+      }
+      checkDirectories(directory);
+      if (!sameReadInfo(lstatSync(path, { bigint: true }), current)) return null;
+      return bytes;
+    } finally { closeSync(fd); }
   } catch { return null; }
-  finally { if (fd !== undefined) closeSync(fd); }
+}
+
+function readBounded(path, limit) {
+  const bytes = readBoundedBuffer(path, limit);
+  return bytes?.toString("utf8") ?? bytes;
 }
 
 async function atomicWrite(path, value, ownsLock) {
@@ -92,10 +102,11 @@ function safeSummary(text) {
     .replace(/\s+/gu, " ").trim().slice(0, 800);
 }
 
-function readQueue(path) {
-  const text = readBounded(path, MAX_QUEUE_BYTES);
-  if (text === undefined) return { ok: true, events: [] };
-  if (text === null) return { ok: false, reason: "unreadable" };
+const EMPTY_QUEUE_EVENTS = Object.freeze([]);
+const EMPTY_QUEUE_IDS = new Set(); // Internal, read-only by convention.
+
+function parseQueue(bytes) {
+  const text = bytes.toString("utf8");
   // The writer ends records with LF. Also accept a complete legacy last
   // record, but never interpret a torn tail as an authoritative snapshot.
   if (!text.endsWith("\n")) {
@@ -403,6 +414,9 @@ export function createWakeConsumer(options = {}) {
   // Lead sees them in the health report (failed/unconfirmed/last_failure) and can
   // explicitly ask for the work again, which reads a new wake event.
   let failed = new Set();
+  let queueCache;
+  let queueVersion = 0;
+  let settledQueueVersion;
   let writes = Promise.resolve();
   const startedAt = new Date(now()).toISOString();
   let lastHeartbeatAt = 0;
@@ -446,6 +460,9 @@ export function createWakeConsumer(options = {}) {
   }
 
   function recordResult(batch, attempts, category) {
+    // Completing a batch can change coverage (bounded cursor evictions) or
+    // leave a failure for a record pruned while its send was in flight.
+    settledQueueVersion = undefined;
     const at = new Date(now()).toISOString();
     const eventIds = batch.events.map((event) => event.eventId);
     if (category) {
@@ -502,21 +519,50 @@ export function createWakeConsumer(options = {}) {
     }
   }
 
+  function invalidateQueue() {
+    if (queueCache === undefined) return;
+    queueCache = undefined;
+    queueVersion += 1;
+  }
+
+  function readQueue() {
+    // Cache parsing, never the filesystem validation or the actual bytes read.
+    const bytes = readBoundedBuffer(queuePath, MAX_QUEUE_BYTES);
+    if (bytes === undefined || bytes === null) {
+      invalidateQueue();
+      return bytes === null ? { ok: false, reason: "unreadable" }
+        : { ok: true, events: EMPTY_QUEUE_EVENTS, queueIds: EMPTY_QUEUE_IDS, version: queueVersion };
+    }
+    if (queueCache !== undefined && bytes.length === queueCache.bytes.length && bytes.equals(queueCache.bytes)) {
+      return queueCache;
+    }
+    const parsed = parseQueue(bytes);
+    if (!parsed.ok) {
+      invalidateQueue();
+      return parsed;
+    }
+    const { events } = parsed;
+    queueCache = { ok: true, bytes, events, queueIds: new Set(events.map((event) => event.eventId)), version: ++queueVersion };
+    return queueCache;
+  }
+
   function tick() {
     if (cancelled() || !ownsLock()) return;
     const time = now();
-    const queue = readQueue(queuePath);
+    const queue = readQueue();
     if (!queue.ok) return;
-    const { events } = queue;
+    const { events, queueIds, version } = queue;
+    if (version === settledQueueVersion && pending.size === 0) return;
     // Drop dead-letter bookkeeping for records the bounded queue has pruned:
     // they can never be retried, so they must not degrade health forever.
-    const queueIds = new Set(events.map((event) => event.eventId));
     for (const eventId of failed) if (!queueIds.has(eventId)) failed.delete(eventId);
+    let settled = true;
     for (const event of events) {
-      if (queuedIds.size >= MAX_DELIVERED_IDS) break;
       if (delivered.has(event.eventId) || queuedIds.has(event.eventId)) continue;
       // A dead letter is not retried automatically; a restart must not replay it.
       if (failed.has(event.eventId)) continue;
+      settled = false;
+      if (queuedIds.size >= MAX_DELIVERED_IDS) break;
       let batch = pending.get(event.conversationId);
       if (!batch) {
         batch = { conversationId: event.conversationId, due: time + debounceMs, events: [] };
@@ -524,6 +570,7 @@ export function createWakeConsumer(options = {}) {
       }
       queuedIds.add(event.eventId); batch.events.push(event);
     }
+    if (settled) settledQueueVersion = version;
     for (const [id, batch] of pending) {
       if (active.size >= 4) break;
       if (active.has(id) || batch.due > time) continue;
@@ -531,6 +578,8 @@ export function createWakeConsumer(options = {}) {
       const work = Promise.resolve().then(() => deliver(batch)).catch(() => log("Could not deliver a wake.")).finally(() => {
         active.delete(id);
         for (const { eventId } of batch.events) queuedIds.delete(eventId);
+        // Even an aborted/exceptional delivery removes queued coverage.
+        settledQueueVersion = undefined;
       });
       active.set(id, work);
     }

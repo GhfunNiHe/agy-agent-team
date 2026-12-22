@@ -22,9 +22,8 @@
  *   events also work on Windows where directory watching can be delayed.
  */
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import {
-  readFileSync, readdirSync, statSync, watch,
-} from "node:fs";
+import { readFileSync, statSync, watch } from "node:fs";
+import { readFile, readdir, stat } from "node:fs/promises";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
@@ -47,6 +46,7 @@ const MAX_HTML_BYTES = 32 * 1024 * 1024;
 const MAX_TARGET_CHARS = 8192;
 /** Upper bound of directory entries fingerprinted per poll. */
 const MAX_DIRECTORY_ENTRIES = 512;
+const DIRECTORY_STAT_CONCURRENCY = 64;
 /** Upper bound of concurrent live event streams. */
 const MAX_SSE_CLIENTS = 64;
 /** Upper bound of workspace roots forwarded from one request. */
@@ -199,37 +199,41 @@ function parseMemberPath(rawPath) {
 }
 
 /** Names inside a directory, used to detect that the board list changed. */
-function directoryNames(directory) {
+async function directoryNames(directory) {
   if (directory === undefined) return "";
   try {
-    const names = readdirSync(directory).sort();
+    const names = (await readdir(directory)).sort();
     if (names.length > MAX_DIRECTORY_ENTRIES) return `${names.slice(0, MAX_DIRECTORY_ENTRIES).join("|")}|+more`;
     return names.join("|");
   } catch { return ""; }
 }
 
 /** `size:mtime` fingerprint of a single file (e.g. global recent-boards.json). */
-function fileSignature(filePath) {
+async function fileSignature(filePath) {
   if (filePath === undefined) return "missing";
   try {
-    const info = statSync(filePath);
+    const info = await stat(filePath);
     if (!info.isFile()) return "missing";
     return `${info.size}:${Math.trunc(info.mtimeMs)}`;
   } catch { return "missing"; }
 }
 
 /** `name:size:mtime` fingerprint of a directory, used to detect board writes. */
-function directorySignature(directory) {
+async function directorySignature(directory) {
   if (directory === undefined) return "missing";
   let names;
-  try { names = readdirSync(directory).sort(); }
+  try { names = (await readdir(directory)).sort(); }
   catch { return "missing"; }
   const parts = [];
-  for (const name of names.slice(0, MAX_DIRECTORY_ENTRIES)) {
-    try {
-      const info = statSync(join(directory, name));
-      parts.push(`${name}:${info.size}:${Math.trunc(info.mtimeMs)}`);
-    } catch { parts.push(`${name}:?`); }
+  const count = Math.min(names.length, MAX_DIRECTORY_ENTRIES);
+  for (let start = 0; start < count; start += DIRECTORY_STAT_CONCURRENCY) {
+    const batch = names.slice(start, Math.min(start + DIRECTORY_STAT_CONCURRENCY, count));
+    parts.push(...await Promise.all(batch.map(async (name) => {
+      try {
+        const info = await stat(join(directory, name));
+        return `${name}:${info.size}:${Math.trunc(info.mtimeMs)}`;
+      } catch { return `${name}:?`; }
+    })));
   }
   if (names.length > MAX_DIRECTORY_ENTRIES) parts.push("+more");
   return parts.join("|");
@@ -288,11 +292,11 @@ function readJsonBody(req, limit) {
  * @param {number} [options.heartbeatMs] SSE comment heartbeat interval.
  */
 
-const MAX_HOST_THEME_BYTES = 256 * 1024;
+const MAX_HOST_THEME_BYTES = 256n * 1024n;
 const MAX_HOST_THEME_CACHE_ENTRIES = 64;
 // NTFS can coalesce rapid writes even though stat exposes nanosecond fields.
 // Don't keep a reusable entry for a file read within this short write window.
-const HOST_THEME_SETTLE_MS = process.platform === "win32" ? 32 : 0;
+const WINDOWS_FILE_SETTLE_MS = process.platform === "win32" ? 32 : 0;
 const hostThemeFileCache = new Map();
 const HEX_COLOR = /^#(?:[0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/iu;
 const LIGHT_THEME_NAME = /\b(?:light|day|latte|dawn|snow|paper|porcelain|ivory|alabaster|solarized\s*light|quiet\s*light|github\s*light|hc[-_\s]*light)\b/iu;
@@ -388,38 +392,63 @@ function parseHostThemeFile(text, source, mtimeNs) {
   } catch { return null; /* ignore malformed JSON or JSONC */ }
 }
 
-function sameThemeFileInfo(a, b) {
+function sameFileInfo(a, b) {
   return a.dev === b.dev && a.ino === b.ino && a.size === b.size
     && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
 }
 
-function readHostThemeFile(path, source) {
-  const filePath = resolvePath(path);
+function recentlyWritten(info) {
+  return WINDOWS_FILE_SETTLE_MS > 0 && Date.now() - WINDOWS_FILE_SETTLE_MS
+    <= Number((info.mtimeNs > info.ctimeNs ? info.mtimeNs : info.ctimeNs) / 1_000_000n);
+}
+
+function themeFileCacheHit(filePath, info) {
   const cached = hostThemeFileCache.get(filePath);
   hostThemeFileCache.delete(filePath);
+  if (cached === undefined || !sameFileInfo(cached.info, info)) return undefined;
+  hostThemeFileCache.set(filePath, cached);
+  return cached;
+}
+
+function cacheThemeSummary(filePath, source, info, bytes, recentWrite) {
+  const summary = parseHostThemeFile(bytes.toString("utf8"), source, info.mtimeNs);
+  if (!recentWrite) {
+    hostThemeFileCache.set(filePath, { info, summary });
+    if (hostThemeFileCache.size > MAX_HOST_THEME_CACHE_ENTRIES) {
+      hostThemeFileCache.delete(hostThemeFileCache.keys().next().value);
+    }
+  }
+  return summary;
+}
+
+function readHostThemeFile(filePath, source) {
   try {
     const info = statSync(filePath, { bigint: true });
     if (!info.isFile() || info.size <= 0n || info.size > MAX_HOST_THEME_BYTES) return null;
-    if (cached !== undefined && sameThemeFileInfo(cached.info, info)) {
-      hostThemeFileCache.set(filePath, cached);
-      return cached.summary;
-    }
-
-    const recentWrite = HOST_THEME_SETTLE_MS > 0 && Date.now() - HOST_THEME_SETTLE_MS
-      <= Number((info.mtimeNs > info.ctimeNs ? info.mtimeNs : info.ctimeNs) / 1_000_000n);
+    const recentWrite = recentlyWritten(info);
+    const cached = themeFileCacheHit(filePath, info);
+    if (cached !== undefined) return cached.summary;
     const bytes = readFileSync(filePath);
     if (BigInt(bytes.length) !== info.size) return null;
     // Don't cache a read racing an in-place write or atomic replacement.
     const current = statSync(filePath, { bigint: true });
-    if (!current.isFile() || !sameThemeFileInfo(info, current)) return null;
-    const summary = parseHostThemeFile(bytes.toString("utf8"), source, info.mtimeNs);
-    if (!recentWrite) {
-      hostThemeFileCache.set(filePath, { info, summary });
-      if (hostThemeFileCache.size > MAX_HOST_THEME_CACHE_ENTRIES) {
-        hostThemeFileCache.delete(hostThemeFileCache.keys().next().value);
-      }
-    }
-    return summary;
+    if (!current.isFile() || !sameFileInfo(info, current)) return null;
+    return cacheThemeSummary(filePath, source, info, bytes, recentWrite);
+  } catch { return null; }
+}
+
+async function readHostThemeFileAsync(filePath, source) {
+  try {
+    const info = await stat(filePath, { bigint: true });
+    if (!info.isFile() || info.size <= 0n || info.size > MAX_HOST_THEME_BYTES) return null;
+    const recentWrite = recentlyWritten(info);
+    const cached = themeFileCacheHit(filePath, info);
+    if (cached !== undefined) return cached.summary;
+    const bytes = await readFile(filePath);
+    if (BigInt(bytes.length) !== info.size) return null;
+    const current = await stat(filePath, { bigint: true });
+    if (!current.isFile() || !sameFileInfo(info, current)) return null;
+    return cacheThemeSummary(filePath, source, info, bytes, recentWrite);
   } catch { return null; }
 }
 
@@ -444,26 +473,21 @@ function defaultAntigravityDataDirs() {
   return dirs;
 }
 
-/**
- * Detect Antigravity's live light/dark theme (and optional surface hex) from its
- * local user-data config files. Prefers VS Code / Antigravity editor state
- * (`User/globalStorage/storage.json` and `User/settings.json`, choosing the most
- * recently written one), falling back to `app_storage.json` only when needed.
- */
-export function readHostTheme(customDirs) {
+function hostThemeFiles(customDirs) {
   const dirs = Array.isArray(customDirs) ? customDirs : defaultAntigravityDataDirs();
+  return dirs.flatMap((dir) => [
+    [resolvePath(dir, "User", "globalStorage", "storage.json"), "storage.json"],
+    [resolvePath(dir, "User", "settings.json"), "settings.json"],
+    [resolvePath(dir, "app_storage.json"), "app_storage.json"],
+  ]);
+}
+
+function selectHostTheme(summaries) {
   const primary = [];
   const fallback = [];
-
-  for (const dir of dirs) {
-    const storage = readHostThemeFile(join(dir, "User", "globalStorage", "storage.json"), "storage.json");
-    const settings = readHostThemeFile(join(dir, "User", "settings.json"), "settings.json");
-    const appStorage = readHostThemeFile(join(dir, "app_storage.json"), "app_storage.json");
-    if (storage !== null) primary.push(storage);
-    if (settings !== null) primary.push(settings);
-    if (appStorage !== null) fallback.push(appStorage);
+  for (const summary of summaries) {
+    if (summary !== null) (summary.source === "app_storage.json" ? fallback : primary).push(summary);
   }
-
   const pool = primary.length > 0 ? primary : fallback;
   if (pool.length === 0) return null;
   pool.sort((a, b) => a.mtimeNs === b.mtimeNs ? 0 : a.mtimeNs > b.mtimeNs ? -1 : 1);
@@ -478,6 +502,18 @@ export function readHostTheme(customDirs) {
     ...(background === undefined ? {} : { background }),
     source: winner.source,
   };
+}
+
+/**
+ * Detect Antigravity's live light/dark theme. Prefer the most recent editor
+ * state (`storage.json` or `settings.json`) to the fallback `app_storage.json`.
+ */
+export function readHostTheme(customDirs) {
+  return selectHostTheme(hostThemeFiles(customDirs).map(([path, source]) => readHostThemeFile(path, source)));
+}
+
+async function readStreamHostTheme(customDirs) {
+  return selectHostTheme(await Promise.all(hostThemeFiles(customDirs).map(([path, source]) => readHostThemeFileAsync(path, source))));
 }
 
 export function createSidecarWebServer(options = {}) {
@@ -552,17 +588,25 @@ export function createSidecarWebServer(options = {}) {
 
   /** Cached UI bundle; a rebuilt HTML file is picked up on its next request. */
   function taskBoardHtml() {
+    const cached = htmlCache;
+    htmlCache = undefined;
     try {
-      const info = statSync(htmlPath);
-      if (!info.isFile() || info.size <= 0 || info.size > MAX_HTML_BYTES) return null;
-      if (htmlCache !== undefined && htmlCache.mtimeMs === info.mtimeMs && htmlCache.size === info.size) {
-        return htmlCache.body;
+      const info = statSync(htmlPath, { bigint: true });
+      if (!info.isFile() || info.size <= 0n || info.size > MAX_HTML_BYTES) return null;
+      const recentWrite = recentlyWritten(info);
+      if (!recentWrite && cached !== undefined && sameFileInfo(cached.info, info)) {
+        htmlCache = cached;
+        return cached.body;
       }
       // Cache the per-instance page, not a script. The static build remains untouched.
-      const html = readFileSync(htmlPath, "utf8");
+      const bytes = readFileSync(htmlPath);
+      if (BigInt(bytes.length) !== info.size) return null;
+      const current = statSync(htmlPath, { bigint: true });
+      if (!current.isFile() || !sameFileInfo(info, current)) return null;
+      const html = bytes.toString("utf8");
       if (!/<head>/iu.test(html)) return null;
       const body = Buffer.from(html.replace(/<head>/iu, `<head><meta name="agent-team-token" content="${sessionToken}">`));
-      htmlCache = { mtimeMs: info.mtimeMs, size: info.size, body };
+      if (!recentWrite) htmlCache = { info, body };
       return body;
     } catch { return null; }
   }
@@ -751,12 +795,16 @@ export function createSidecarWebServer(options = {}) {
       group.running = true;
       const round = ++group.round;
       try {
-        const snapshot = directorySignature(boardDirectory ?? state);
-        const boards = directoryNames(state);
-        const globalBoards = `${fileSignature(activeWorkspacePath)}|${fileSignature(recentBoardsPath)}|${directorySignature(runtimeControlDir)}`;
+        const [snapshot, boards, activeWorkspaceSig, recentBoardsSig, runtimeControlSig] = await Promise.all([
+          directorySignature(boardDirectory ?? state), directoryNames(state),
+          fileSignature(activeWorkspacePath), fileSignature(recentBoardsPath), directorySignature(runtimeControlDir),
+        ]);
+        if (group.clients.size === 0) return;
+        const globalBoards = `${activeWorkspaceSig}|${recentBoardsSig}|${runtimeControlSig}`;
         let at;
         let boardList;
         for (const client of group.clients) {
+          if (!keepAuthorized(client) || client.joinedRound === round) continue;
           client.round = round;
           if (client.snapshot !== undefined && snapshot !== client.snapshot && keepAuthorized(client)) {
             at ??= new Date().toISOString();
@@ -795,13 +843,14 @@ export function createSidecarWebServer(options = {}) {
           } catch { /* keep the last good native snapshot */ }
         }
         if (group.clients.size === 0) return;
-        const detectedTheme = readHostTheme(hostThemeDirs);
+        const detectedTheme = await readStreamHostTheme(hostThemeDirs);
+        if (group.clients.size === 0) return;
         const themeSignature = detectedTheme === null ? "" : `${detectedTheme.theme}|${detectedTheme.background ?? ""}`;
         let nativeAt;
         for (const client of group.clients) {
-          // This phase may run after authorization changed during the native read.
-          // Joiners seed from their next full round, never from an in-flight read.
-          if ((readNative && !keepAuthorized(client)) || client.round !== round) continue;
+          // Reauthorize after the native/theme reads; joiners seed from their
+          // next full round, never from an in-flight read.
+          if (!keepAuthorized(client) || client.round !== round) continue;
           if (nativeSignature !== undefined) {
             if (client.native !== undefined && client.native !== nativeSignature && nativeJson !== undefined) {
               // Reuse the serialized activity; the conversation field is per client.
@@ -898,7 +947,7 @@ export function createSidecarWebServer(options = {}) {
       streamGroups.set(key, group);
     }
     const client = {
-      res, authorized, group, closed: false, round: undefined,
+      res, authorized, group, closed: false, joinedRound: group.round, round: undefined,
       snapshot: undefined, boards: undefined, globalBoards: undefined, native: undefined, hostTheme: undefined,
       nativeScope: JSON.stringify({
         workspace_root: workspaceRoot, board_id: boardId, conversation_id: conversationId,

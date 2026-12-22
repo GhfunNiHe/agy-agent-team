@@ -17,7 +17,7 @@ vi.mock('../src/external/runtime.js', () => ({
 }));
 
 import { completeTaskWithGate } from '../src/external/completion-gate.js';
-import { TaskBoard, type CreateTaskInput, type ListTasksInput } from '../src/task-board.js';
+import { TaskBoard, type CreateTaskInput } from '../src/task-board.js';
 import { createToolContext } from '../src/tools/context.js';
 import { TeamError, type CompactTaskView, type DeletedTaskReceipt } from '../src/types.js';
 
@@ -328,6 +328,39 @@ describe('P2-2 keyset listTasks', () => {
     expect(filteredEmpty).toEqual({ tasks: [], total: 0, next_cursor: null, next_after_task_number: null });
   });
 
+  it('does not skip an in-progress task when an earlier task completes between keyset pages', async () => {
+    const { board } = boardFixture();
+    for (let index = 1; index <= 5; index += 1) {
+      const task = await makeTask(board, 'Concurrent keyset task ' + index);
+      await claim(board, task, index === 3 ? 'ext:orphan' : 'worker');
+    }
+    const listPage = (afterTaskNumber: number) => board.listTasks({ status: 'in_progress', afterTaskNumber, limit: 2 });
+    const first = await listPage(0);
+    expect(first.tasks.map(({ id }) => id)).toEqual(['task-1', 'task-2']);
+    expect(first.total).toBe(5);
+    expect(first.next_cursor).toBeNull();
+    expect(first.next_after_task_number).toBe(2);
+
+    const completed = settled(await board.updateTask({
+      taskId: 'task-1', expectedRevision: first.tasks[0]!.revision, action: 'complete',
+      caller: 'worker', output: 'concurrently completed between keyset pages',
+    }));
+    expect(completed.status).toBe('completed');
+
+    const second = await listPage(first.next_after_task_number!);
+    expect(second.tasks.map(({ id }) => id)).toEqual(['task-3', 'task-4']);
+    expect(second.tasks[0]).toMatchObject({ status: 'in_progress', owner: 'ext:orphan' });
+    expect(second.total).toBe(4);
+    expect(second.next_cursor).toBeNull();
+    expect(second.next_after_task_number).toBe(4);
+    const third = await listPage(second.next_after_task_number!);
+    expect(third.tasks.map(({ id }) => id)).toEqual(['task-5']);
+    expect(third.next_cursor).toBeNull();
+    expect(third.next_after_task_number).toBeNull();
+    expect(await board.getTask({ taskId: 'task-1' })).toMatchObject({ status: 'completed' });
+    expect(await board.getTask({ taskId: 'task-3' })).toMatchObject({ status: 'in_progress', owner: 'ext:orphan' });
+  });
+
   it('rejects invalid or conflicting keyset cursors without changing legacy cursor calls', async () => {
     const { board } = boardFixture();
     await makeTask(board, 'Cursor validation task');
@@ -349,7 +382,7 @@ describe('P2-2 keyset listTasks', () => {
 });
 
 describe('P2-2 ensureBoardRecovered scan', () => {
-  it('finds an ext: owner on a later page after an earlier task completes during the scan', async () => {
+  it('finds the ext: owner in one snapshot when an earlier task completes during the scan', async () => {
     const workspaceRoot = newWorkspace('agent-team-e3-recovery-');
     const server = { getClientCapabilities: () => ({}) } as unknown as Parameters<typeof createToolContext>[0];
     const context = createToolContext(server, true);
@@ -368,37 +401,32 @@ describe('P2-2 ensureBoardRecovered scan', () => {
     }
     await seed.close();
 
-    const listCalls: ListTasksInput[] = [];
-    const originalListTasks = TaskBoard.prototype.listTasks;
-    let completedFirstPageTask = false;
-    vi.spyOn(TaskBoard.prototype, 'listTasks').mockImplementation(async function (
-      this: TaskBoard,
-      input?: ListTasksInput,
-    ) {
-      const options = input ?? {};
-      listCalls.push({ ...options });
-      if (options.status !== 'in_progress') return originalListTasks.call(this, options);
-      const page = await originalListTasks.call(this, { ...options, limit: 2 });
-      if (!completedFirstPageTask) {
-        const first = page.tasks[0];
-        if (first === undefined) throw new Error('expected an in-progress task on the first page');
-        completedFirstPageTask = true;
-        const receipt = await this.updateTask({
-          taskId: first.id, expectedRevision: first.revision, action: 'complete',
-          caller: 'worker', output: 'concurrently completed during recovery scan',
-        });
-        if ('deleted' in receipt) throw new Error('unexpected tombstone receipt');
-      }
-      return page;
+    const listTasks = vi.spyOn(TaskBoard.prototype, 'listTasks');
+    const originalReadSnapshot = TaskBoard.prototype.readSnapshot;
+    let scannedTaskIds: string[] = [];
+    let completedDuringScan = false;
+    const readSnapshot = vi.spyOn(TaskBoard.prototype, 'readSnapshot').mockImplementation(async function (this: TaskBoard) {
+      const snapshot = await originalReadSnapshot.call(this);
+      scannedTaskIds = snapshot.tasks.map(({ id }) => id);
+      const first = snapshot.tasks.find(({ id }) => id === 'task-1');
+      if (first?.status !== 'in_progress') throw new Error('expected task-1 to be in progress in the snapshot');
+      // Complete after the snapshot was read, before recovery can consume it.
+      settled(await this.updateTask({
+        taskId: first.id, expectedRevision: first.revision, action: 'complete',
+        caller: 'worker', output: 'concurrently completed during recovery scan',
+      }));
+      completedDuringScan = true;
+      return snapshot;
     });
 
     const recovered = await context.boardFor({ workspace_root: workspaceRoot }, new AbortController().signal);
     expect(recovered).toBeInstanceOf(TaskBoard);
-    expect(completedFirstPageTask).toBe(true);
+    expect(readSnapshot).toHaveBeenCalledTimes(1);
+    expect(listTasks).toHaveBeenCalledTimes(0);
+    expect(scannedTaskIds).toEqual(created.map(({ id }) => id));
+    expect(completedDuringScan).toBe(true);
     expect(recoveryProbe.interrupted).toBe(1);
     expect(recoveryProbe.review).toBe(0);
-    expect(listCalls.some((call) => call.status === 'in_progress' && call.afterTaskNumber === 2)).toBe(true);
-    expect(listCalls.filter((call) => call.status === 'in_progress').every((call) => call.cursor === undefined)).toBe(true);
     expect(await recovered.getTask({ taskId: 'task-1' })).toMatchObject({ status: 'completed' });
     expect(await recovered.getTask({ taskId: 'task-3' })).toMatchObject({ status: 'in_progress', owner: 'ext:orphan' });
   });

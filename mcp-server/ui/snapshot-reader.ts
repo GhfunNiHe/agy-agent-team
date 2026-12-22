@@ -548,6 +548,15 @@ export function readNativeActivity(value: unknown): NativeActivityGroup[] | unde
   return groups;
 }
 
+// Lookup indexes may trust the order and IDs of these lists. Leave other
+// fields mutable for live UI updates, and keep the existing snapshot types.
+function lockSnapshotIds<T extends { id: string }>(items: T[]): void {
+  for (const item of items) {
+    Object.defineProperty(item, "id", { value: item.id, writable: false, enumerable: true, configurable: false });
+  }
+  Object.freeze(items);
+}
+
 export function readSnapshot(value: unknown): UiSnapshotView | null {
   const payload = readRecord(value);
   if (!payload) return null;
@@ -651,6 +660,8 @@ export function readSnapshot(value: unknown): UiSnapshotView | null {
       ? { continue_turn_increment: Math.round(payload.continue_turn_increment) }
       : {}),
   };
+  lockSnapshotIds(nodes);
+  lockSnapshotIds(tasks);
   registerSnapshotCompleteness(view, { tasks: tasksComplete, taskCount: taskCountComplete }, nodeCompleteness);
   return view;
 }

@@ -446,26 +446,41 @@ export async function checkWorktreeMergeConflicts(
     worktree_head: wtHead, main_head: mainHead,
   };
 
-  // List both sides of a rename so moving a file into scope cannot mask an
-  // out-of-scope deletion. This three-dot view is explanatory history only:
-  // reusing an already-squashed worktree must not count old commits as new ones.
-  const diffRes = await runSafeGit(root, [
-    "diff", "--name-only", "--no-renames", "--no-ext-diff", "--no-textconv", "-z", mainHead + "..." + wtHead, "--",
-  ], timeoutMs);
-  if (!diffRes.ok) {
+  const sameHead = mainHead === wtHead;
+  const taskUnscoped = binding !== undefined && scopes.length === 0;
+  let diffRes: GitExecResult | undefined;
+  let mergeTreeRes: GitExecResult | undefined;
+  if (!sameHead) {
+    // List both sides of a rename so moving a file into scope cannot mask an
+    // out-of-scope deletion. This three-dot view is explanatory history only:
+    // reusing an already-squashed worktree must not count old commits as new ones.
+    const history = runSafeGit(root, [
+      "diff", "--name-only", "--no-renames", "--no-ext-diff", "--no-textconv", "-z", mainHead + "..." + wtHead, "--",
+    ], timeoutMs);
+    if (taskUnscoped) {
+      diffRes = await history;
+    } else {
+      // Git >= 2.38; merge-tree does not modify either working tree or index.
+      [diffRes, mergeTreeRes] = await Promise.all([
+        history,
+        runSafeGit(root, ["merge-tree", "--write-tree", mainHead, wtHead], timeoutMs),
+      ]);
+    }
+  }
+  if (diffRes !== undefined && !diffRes.ok) {
     return {
       ...observed,
       message: sanitizeText(diffRes.stderr || "无法读取 Git 变更列表。", redact),
       ...(!diffRes.stderr ? { message_i18n: uiI18n("backend.worktree.gitChanges") } : {}),
     };
   }
-  const historicalChangedFiles = [...new Set([...diffRes.stdout.split("\0").filter(Boolean), ...wtDirtyFiles])];
+  const historicalChangedFiles = [...new Set([...(diffRes?.stdout.split("\0").filter(Boolean) ?? []), ...wtDirtyFiles])];
   const checked = {
     ...observed, ok: true, scoped, historical_changed_files: historicalChangedFiles,
     committed_changed_files: [] as string[],
     changed_files: [] as string[], out_of_scope_files: [] as string[],
   };
-  if (binding !== undefined && scopes.length === 0) {
+  if (taskUnscoped) {
     // P1-06: an empty scope list means "no filtering" in isWithinWriteScopes, so a
     // task-scoped auto-merge without write_scopes would accept every changed file.
     // Refuse it explicitly; the manual repository-level entry (no task binding)
@@ -475,7 +490,8 @@ export async function checkWorktreeMergeConflicts(
       message: "任务未声明 write_scopes，无法自动判定合入范围；请先为任务补充写域，或由人工执行仓库级 worktree 合入。", message_i18n: uiI18n("backend.worktree.taskUnscoped"),
     };
   }
-  if (mainHead === wtHead) {
+  if (mergeTreeRes === undefined) {
+    // With a scope refusal already ruled out, only a shared HEAD skips both probes.
     return {
       ...checked,
       message: worktreeDirty
@@ -487,8 +503,6 @@ export async function checkWorktreeMergeConflicts(
     };
   }
 
-  // Read-only merge-tree --write-tree HEAD <wtHead> (Git >= 2.38, no working-tree mutation)
-  const mergeTreeRes = await runSafeGit(root, ["merge-tree", "--write-tree", mainHead, wtHead], timeoutMs);
   // Exit 1 denotes real conflicts; other failures are not a completed preflight.
   if (mergeTreeRes.timedOut || (!mergeTreeRes.ok && mergeTreeRes.exitCode !== 1)) {
     return {
