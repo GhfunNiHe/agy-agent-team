@@ -1,11 +1,11 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { bindNativeMember, readBoardActivity, recordNativeActivity, updateBoardActivity } from '../src/activity';
+import { ACTIVITY_FILE_NAME, bindNativeMember, readBoardActivity, recordNativeActivity, updateBoardActivity } from '../src/activity';
 import { TaskBoard } from '../src/task-board';
-import { buildUiSnapshot, clipBySize } from '../src/ui/snapshot';
+import { buildUiSnapshot, clipBySize, readPlanDetail } from '../src/ui/snapshot';
 import type { UiNode, UiSnapshot } from '../src/ui/contract';
 
 type BoardOptions = ConstructorParameters<typeof TaskBoard>[0];
@@ -273,6 +273,82 @@ describe('buildUiSnapshot draft preview', () => {
     expect(JSON.stringify(snapshot.plan)).not.toContain('Do not include this body.');
     expect(snapshot.events.at(-1)).toMatchObject({ kind: 'plan', label: expect.stringContaining('waiting for approval') });
     expect((await board.getPlan())?.status).toBe('draft');
+  });
+});
+
+describe('UI model field redaction', () => {
+  it('redacts the same review model in the task snapshot and plan task details', async () => {
+    const { board } = createBoard();
+    const value = 'private-review-fixture!';
+    const env = { DEEPSEEK_API_KEY: value };
+    const reviewModel = `reviewer-${value}`;
+    const { revision } = await board.proposePlan({
+      tasks: [{ key: 'review', subject: 'Review work', description: 'Fixture', reviewModel }],
+    });
+    const detail = await readPlanDetail(board, { revision, offset: 0 }, env);
+    await board.decidePlan({ expectedRevision: revision, decision: 'approve', caller: 'lead', callerRole: 'lead' });
+    const { tasks } = await buildUiSnapshot(board, env);
+    expect(detail.draft_tasks[0]?.review_model).toBe('reviewer-[redacted]');
+    expect(tasks[0]?.review_model).toBe(detail.draft_tasks[0]?.review_model);
+  });
+
+  it('redacts full model metadata from activity.json before either storage or UI clipping', async () => {
+    const { board } = createBoard();
+    const aliasValue = 'private-fixture-20!!';
+    const nameValue = `native-fixture-${'w'.repeat(80)}!`;
+    const aliasPrefix = 'a'.repeat(240);
+    const namePrefix = 'n'.repeat(50);
+    const at = new Date().toISOString();
+    const directory = join(board.stateDir, board.boardId);
+    mkdirSync(directory, { recursive: true });
+    // Write the raw file, so the activity normalizer sees values crossing its
+    // original 256/128-char cutoffs, not sanitized fixtures from its writer.
+    const base = { role: 'worker', state: 'idle', updated_at: at, state_at: at, logs: [] };
+    writeFileSync(join(directory, ACTIVITY_FILE_NAME), JSON.stringify({
+      version: 1, board_id: board.boardId, updated_at: at, messages: [], members: [{
+        ...base, kind: 'external', member_id: 'ext:raw-models', model_alias: aliasPrefix + aliasValue,
+      }, {
+        ...base, kind: 'native', member_id: 'native:raw-models', model_name: namePrefix + nameValue,
+      }],
+    }));
+    const snapshot = await buildUiSnapshot(board, { DEEPSEEK_API_KEY: aliasValue, TAVILY_API_KEY: nameValue });
+    expect(nodeById(snapshot, 'ext:raw-models')?.model_alias).toBe(aliasPrefix + '[redacted]');
+    expect(nodeById(snapshot, 'native:raw-models')?.model_name).toBe(namePrefix + '[redacted]');
+    const response = JSON.stringify(snapshot);
+    expect(response).not.toContain(aliasValue.slice(0, 12));
+    expect(response).not.toContain(nameValue.slice(0, 12));
+  });
+
+  it('matches whole model values before the snapshot character and UTF-8 cutoffs', async () => {
+    const { board } = createBoard();
+    const value = 'private-model-fixture!';
+    const aliasPrefix = `${'中'.repeat(80)} `; // 241 UTF-8 bytes, then the value crosses 256.
+    const namePrefix = `${'n'.repeat(53)} `; // The value crosses 64 characters.
+    const reviewPrefix = `${'r'.repeat(123)} `; // The value crosses the old 128-character cutoff.
+    const at = new Date().toISOString();
+    await updateBoardActivity(board, doc => {
+      doc.members.push({
+        kind: 'external', role: 'worker', member_id: 'ext:models', label: 'Worker', state: 'idle',
+        updated_at: at, state_at: at, logs: [], model_alias: aliasPrefix + value,
+      }, {
+        kind: 'native', role: 'worker', member_id: 'native:models', label: 'Worker', state: 'idle',
+        updated_at: at, state_at: at, logs: [], model_name: namePrefix + value,
+      });
+    });
+    await board.createTask({ subject: 'Review work', description: 'Fixture', caller: 'lead' });
+    const raw = await board.readSnapshot();
+    // Exercise the snapshot normalizer on overlong input without weakening task-create validation.
+    const readSnapshot = vi.spyOn(board, 'readSnapshot').mockResolvedValue({
+      ...raw, tasks: [{ ...raw.tasks[0]!, review_model: reviewPrefix + value }],
+    });
+    try {
+      const snapshot = await buildUiSnapshot(board, { DEEPSEEK_API_KEY: value });
+      expect.soft(nodeById(snapshot, 'ext:models')?.model_alias).toBe(aliasPrefix + '[redacted]');
+      expect.soft(nodeById(snapshot, 'native:models')?.model_name).toBe(namePrefix + '[redacted]');
+      expect.soft(snapshot.tasks[0]?.review_model).toBe(reviewPrefix + '[redacted]');
+    } finally {
+      readSnapshot.mockRestore();
+    }
   });
 });
 

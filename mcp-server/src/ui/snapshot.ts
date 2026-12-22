@@ -559,7 +559,7 @@ function normalizeTask(value: unknown): NormalizedTask | null {
     verifyFailures: nonNegativeInteger(value.verify_failures),
     reviewModel:
       typeof value.review_model === "string" && value.review_model.trim().length > 0
-        ? value.review_model.trim().slice(0, 128)
+        ? value.review_model
         : null,
     reviewStatus:
       value.review_status === "pending" ||
@@ -769,13 +769,14 @@ function normalizeActivityMember(
   const activityState = activityStateOf(value.state);
   const updatedAt =
     isoOrNull(value.updated_at) ?? isoOrNull(value.state_at) ?? documentUpdatedAt;
+  // Keep the full text until projection can redact before applying display limits.
   const modelAlias =
     typeof value.model_alias === "string" && value.model_alias.length > 0
-      ? clipText(value.model_alias, MAX_MODEL_ALIAS_LENGTH, MAX_MODEL_ALIAS_LENGTH)
+      ? value.model_alias
       : null;
   const modelName =
     typeof value.model_name === "string" && value.model_name.length > 0
-      ? clipText(value.model_name, MAX_MODEL_CHARS, MAX_MODEL_BYTES)
+      ? value.model_name
       : null;
   const protocol =
     typeof value.protocol === "string"
@@ -858,6 +859,7 @@ async function readActivity(board: TaskBoard, redact: Redactor): Promise<Activit
     board.workspaceRoot,
     board.stateDir,
     board.boardId,
+    redact,
   );
   if (document === null) return null;
   const documentUpdatedAt = isoOrNull(document.updated_at);
@@ -1503,7 +1505,8 @@ export async function readPlanDetail(board: TaskBoard, request: unknown, env?: N
       blocked_by: task.blocked_by.map(text), write_scopes: task.write_scopes.map(text),
       verify_cmd: task.verify_cmd === undefined ? null : text(task.verify_cmd),
       verify_timeout_seconds: task.verify_timeout_seconds ?? null,
-      review_model: task.review_model === undefined ? null : text(task.review_model),
+      review_model: task.review_model === undefined ? null
+        : redactText(task.review_model, redact, MAX_MODEL_ALIAS_LENGTH, MAX_MODEL_ALIAS_LENGTH),
       max_review_rounds: task.max_review_rounds ?? null, task_id: task.task_id ?? null,
     };
     bytes += Buffer.byteLength(JSON.stringify(row)) + (page.draft_tasks.length ? 1 : 0);
@@ -1974,7 +1977,9 @@ export async function buildUiSnapshot(
     if (statusReason !== null && statusReason.length > 0) uiTask.status_reason = statusReason;
     if (verifyCmd !== null && verifyCmd.length > 0) uiTask.verify_cmd = verifyCmd;
     if (task.verifyFailures !== null && task.verifyFailures > 0) uiTask.verify_failures = task.verifyFailures;
-    if (task.reviewModel !== null) uiTask.review_model = task.reviewModel;
+    if (task.reviewModel !== null) {
+      uiTask.review_model = redactText(task.reviewModel, redact, MAX_MODEL_ALIAS_LENGTH, MAX_MODEL_ALIAS_LENGTH);
+    }
     if (task.reviewOutput) uiTask.review_output = markdownPreview(task.reviewOutput, redact);
     if (task.verifySummary) uiTask.verify_summary = markdownPreview(task.verifySummary, redact);
     if (task.reviewHistory.length) uiTask.review_history = task.reviewHistory.map(entry => ({

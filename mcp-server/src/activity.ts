@@ -21,7 +21,7 @@ import lockfile from "proper-lockfile";
 import type { TaskBoard } from "./task-board.js";
 import { DEFAULT_STATE_DIR, TeamError, isTaskId, normalizeBoardId } from "./types.js";
 import type { TeamErrorCode } from "./types.js";
-import { MAX_MODEL_ALIAS_LENGTH, type ExternalProtocol } from "./external/config.js";
+import { MAX_MODEL_ALIAS_LENGTH, redactCredentialShapes, type ExternalProtocol, type Redactor } from "./external/config.js";
 import type { ActivityState, UiUsage } from "./ui/contract.js";
 
 export type { ActivityState } from "./ui/contract.js";
@@ -320,6 +320,7 @@ export async function readBoardActivity(
   workspaceRoot: string,
   stateDir: string,
   boardId: string,
+  redact?: Redactor,
 ): Promise<ActivityDocument | null> {
   try {
     if (typeof workspaceRoot !== "string" || workspaceRoot.length === 0) return null;
@@ -331,7 +332,7 @@ export async function readBoardActivity(
     if (!(await verifyStateDirectory(root, state))) return null;
     const boardDir = path.join(state, board);
     if (!(await verifyStateDirectory(state, boardDir))) return null;
-    return await readActivityFile(path.join(boardDir, ACTIVITY_FILE_NAME), board);
+    return await readActivityFile(path.join(boardDir, ACTIVITY_FILE_NAME), board, redact);
   } catch {
     return null;
   }
@@ -547,10 +548,7 @@ export async function recordNativeActivity(
     const log: ActivityLog = { at, state, label, ...(tool !== undefined ? { tool } : {}) };
     const conflictIds = normalizeConflictTaskIds(update.scopeConflictTaskIds);
     if (conflictIds.length > 0) log.scope_conflict_task_ids = conflictIds;
-    const modelName =
-      typeof update.modelName === "string"
-        ? sanitizeText(update.modelName, MAX_MODEL_NAME_LENGTH)
-        : null;
+    const modelName = sanitizeModelText(update.modelName, MAX_MODEL_NAME_LENGTH);
     await updateBoardActivity(
       { workspaceRoot: String(workspaceRoot), stateDir: String(stateDir), boardId: binding.board_id },
       async (document) => {
@@ -809,7 +807,7 @@ async function readPrivateFile(filePath: string, maxBytes: number, swapsLeft = 3
 async function readActivityFile(
   filePath: string,
   boardId: string,
-  _redact?: (text: string) => string,
+  redact?: Redactor,
 ): Promise<ActivityDocument | null> {
   const raw = await readPrivateFile(filePath, MAX_ACTIVITY_BYTES);
   if (raw === null) return null;
@@ -819,13 +817,13 @@ async function readActivityFile(
   } catch {
     return null;
   }
-  const document = normalizeActivityDocument(parsed, boardId);
+  const document = normalizeActivityDocument(parsed, boardId, redact);
   if (document === null) return null;
   if (document.board_id !== boardId) return null;
   return document;
 }
 
-function normalizeActivityDocument(value: unknown, boardId: string): ActivityDocument | null {
+function normalizeActivityDocument(value: unknown, boardId: string, redact?: Redactor): ActivityDocument | null {
   if (!isRecord(value) || !Array.isArray(value.members)) return null;
   const storedBoard = typeof value.board_id === "string" ? value.board_id : null;
   if (storedBoard !== null && storedBoard !== boardId) return null;
@@ -833,7 +831,9 @@ function normalizeActivityDocument(value: unknown, boardId: string): ActivityDoc
   const now = Date.now();
   const members: ActivityMember[] = [];
   for (const candidate of value.members) {
-    const member = normalizeActivityMember(candidate, updatedAt, undefined, true, now);
+    // Keep routing identities intact for the UI's opaque-id projection; only
+    // model metadata needs the reader's redactor before its storage limits.
+    const member = normalizeActivityMember(candidate, updatedAt, undefined, true, now, redact);
     if (member !== null) members.push(member);
   }
   const messages: ActivityMessage[] = [];
@@ -858,6 +858,7 @@ function normalizeActivityMember(
   redact?: (text: string) => string,
   refresh = false,
   now = Date.now(),
+  modelRedact = redact,
 ): ActivityMember | null {
   if (!isRecord(value)) return null;
   const memberId =
@@ -889,19 +890,19 @@ function normalizeActivityMember(
     if (protocol !== null && (PROTOCOLS as readonly string[]).includes(protocol)) {
       member.protocol = protocol as ExternalProtocol;
     }
-    const alias = sanitizeText(value.model_alias, MAX_MODEL_ALIAS_LENGTH, redact);
+    const alias = sanitizeModelText(value.model_alias, MAX_MODEL_ALIAS_LENGTH, modelRedact);
     if (alias !== null) member.model_alias = alias;
     const usage = normalizeUsage(value.usage);
     if (usage !== null) member.usage = usage;
     if (typeof value.cost_usd === "number" && Number.isFinite(value.cost_usd) && value.cost_usd >= 0) {
       member.cost_usd = Math.min(value.cost_usd, 1_000_000);
     }
-    const usageByModel = normalizeModelUsage(value.usage_by_model, redact);
+    const usageByModel = normalizeModelUsage(value.usage_by_model, modelRedact);
     if (usageByModel !== undefined && usageByModel.length > 0) member.usage_by_model = usageByModel;
   } else {
     // Native members report the bare model id of their own runtime; the shared
     // hook stdin shape is not trusted further than a bounded display string.
-    const modelName = sanitizeText(value.model_name, MAX_MODEL_NAME_LENGTH, redact);
+    const modelName = sanitizeModelText(value.model_name, MAX_MODEL_NAME_LENGTH, modelRedact);
     if (modelName !== null) member.model_name = modelName;
   }
   return refresh ? refreshMember(member, now) : member;
@@ -997,7 +998,7 @@ function normalizeModelUsage(
   const byKey = new Map<string, ActivityModelUsage>();
   for (const candidate of value.slice(0, 64)) {
     if (!isRecord(candidate)) continue;
-    const alias = sanitizeText(candidate.model_alias, MAX_MODEL_ALIAS_LENGTH, redact);
+    const alias = sanitizeModelText(candidate.model_alias, MAX_MODEL_ALIAS_LENGTH, redact);
     if (alias === null) continue;
     const rawProtocol = sanitizeText(candidate.protocol, MAX_ACTIVITY_PROTOCOL_LENGTH, redact);
     const protocol = rawProtocol ?? "unknown";
@@ -1503,6 +1504,15 @@ function sanitizeText(
   if (typeof value !== "string" || value.length === 0) return null;
   const text = redact === undefined ? value : redact(value);
   if (text.length === 0) return null;
+  return boundedText(text, limit);
+}
+
+function sanitizeModelText(value: unknown, limit: number, redact?: Redactor): string | null {
+  if (typeof value !== "string" || value.length === 0) return null;
+  const text = redactCredentialShapes(redact === undefined ? value : redact(value));
+  // A hook without configured credentials cannot safely retain a fragment of
+  // an overlong model value for later snapshot readers to redact.
+  if (text.length === 0 || (redact === undefined && text.length > limit)) return null;
   return boundedText(text, limit);
 }
 

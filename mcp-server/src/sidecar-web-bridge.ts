@@ -25,7 +25,8 @@
  * This module is bundled by `scripts/build.mjs` to `dist/sidecar/web-bridge.cjs`;
  * it is also importable as ESM/CJS source for tests.
  */
-import { constants, realpathSync } from "node:fs";
+import { createHmac, randomBytes } from "node:crypto";
+import { closeSync, constants, fstatSync, lstatSync, openSync, realpathSync } from "node:fs";
 import { lstat, open } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -54,7 +55,9 @@ import { memberCapability, replaceMemberContinuationEvidence, replaceMemberRunti
 import { checkWorktreeMergeConflicts, inspectSidecarCheckout, mergeWorktreeIntoWorkspace } from "./worktree-merge.js";
 import {
   loadRuntimePolicySettings,
+  readConfigBytes,
   resolveRuntimePolicy,
+  sameConfigVersion,
   saveRuntimePolicyPatch,
   type RuntimePolicyPatch,
 } from "./runtime-policy.js";
@@ -236,18 +239,11 @@ function clip(text: string, limit: number): string {
 }
 
 function redactText(text: string, redact: Redactor, limit: number): string {
-  let value = text;
+  let value: string;
   try {
-    const redacted = redact(text);
-    if (typeof redacted === "string") value = redacted;
+    value = redact(text);
   } catch {
-    value = text;
-  }
-  try {
-    const shaped = redactCredentialShapes(value);
-    if (typeof shaped === "string") value = shaped;
-  } catch {
-    // Shape redaction is best effort; the configured redactor already ran.
+    return "[redacted]";
   }
   return clip(value.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/gu, " ").trim(), limit);
 }
@@ -297,8 +293,8 @@ function transcriptKindOf(value: unknown): NativeSubagentActivityEntry["kind"] |
   return null;
 }
 
-function firstString(value: unknown, limit: number): string | undefined {
-  return typeof value === "string" && value.length > 0 ? clip(value, limit) : undefined;
+function firstString(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
 /**
@@ -321,14 +317,12 @@ function nativeEntryOf(line: string, redact: Redactor): NativeSubagentActivityEn
   const roleText = source.role ?? parsed.role ?? parsed.type ?? parsed.kind;
   const kind = transcriptKindOf(roleText);
   if (kind === null) return null;
-  const text = firstString(source.text, MAX_NATIVE_TEXT * 4)
-    ?? firstString(source.content, MAX_NATIVE_TEXT * 4)
-    ?? firstString(parsed.text, MAX_NATIVE_TEXT * 4)
-    ?? "";
+  // The line cap already bounds these inputs; crop only after redacting them.
+  const text = firstString(source.text) ?? firstString(source.content) ?? firstString(parsed.text) ?? "";
   const tool = kind === "tool"
-    ? firstString(source.name, 80) ?? firstString(parsed.name, 80) ?? firstString(source.tool, 80)
+    ? firstString(source.name) ?? firstString(parsed.name) ?? firstString(source.tool)
     : undefined;
-  const at = firstString(parsed.timestamp, 40) ?? firstString(parsed.at, 40);
+  const at = firstString(parsed.timestamp) ?? firstString(parsed.at);
   const summary = redactText(text, redact, MAX_NATIVE_TEXT);
   if (summary.length === 0 && tool === undefined) return null;
   const entry: NativeSubagentActivityEntry = { kind, text: summary };
@@ -349,12 +343,12 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
   const globalConfigPath = join(home, ".gemini", "config", "agent-team", "models.json");
   const brainDir = options.brainDir ?? join(home, DEFAULT_BRAIN_DIR);
   const boards = new Map<string, TaskBoard>();
-  const nativeTails = new Map<string, NativeTailState>();
+  const nativeTails = new Map<string, { revision: string; tails: Map<string, NativeTailState> }>();
+  const revisionKey = randomBytes(32);
   // The avatar pack importer binds each in-memory import session to the caller that
   // opened it. This bridge instance is that caller for the whole process, so it uses
   // one fixed owner label instead of an opaque per-view label.
   const viewLabel = "sidecar-web-ui";
-  let redactor: { root: string; redact: Redactor } | null = null;
 
   function signalOf(context: SidecarWebToolContext | undefined): AbortSignal {
     return context?.signal ?? NEVER_ABORTED;
@@ -384,39 +378,83 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
     }
   }
 
-  /** Cached provider-aware redactor of one workspace (shared with the MCP server). */
-  function redactorFor(workspaceRoot: string): Redactor {
-    if (redactor !== null && sameWorkspace(redactor.root, workspaceRoot)) return redactor.redact;
-    let value = (text: string): string => text;
+  /** Resolve current credentials per request; only the config files are cached. */
+  function redactorFor(workspaceRoot: string, modelRedact?: Redactor): Redactor {
+    let configured = modelRedact ?? redactCredentialShapes;
     try {
-      const registry = loadModelRegistry(workspaceRoot, { env, globalConfigPath });
-      value = createWebRedactor({ workspaceRoot, env, home }, registry.redact);
-    } catch {
-      value = (text: string): string => redactCredentialShapes(text);
-    }
-    redactor = { root: workspaceRoot, redact: value };
-    return value;
+      if (modelRedact === undefined) configured = loadModelRegistry(workspaceRoot, { env, globalConfigPath }).redact;
+    } catch { /* A broken model config must not disable Web redaction. */ }
+    try {
+      configured = createWebRedactor({ workspaceRoot, env, home }, configured);
+    } catch { /* Keep model redaction if Web cannot be loaded. */ }
+    return (text) => redactCredentialShapes(configured(text));
   }
 
-  // One store per member: its read cache keeps polling and paging from reparsing
-  // the same file, while the board's state directory still decides the path.
-  const transcriptStores = new Map<string, TranscriptStore>();
-
-  function transcriptStoreFor(board: TaskBoard, memberId: string, redact: Redactor): TranscriptStore {
-    const key = JSON.stringify([board.workspaceRoot, board.stateDir, board.boardId, memberId]);
-    const existing = transcriptStores.get(key);
-    if (existing !== undefined) {
-      transcriptStores.delete(key);
-      transcriptStores.set(key, existing);
-      return existing;
+  function nativeRedactionRevision(root: string): string | null {
+    const digest = createHmac("sha256", revisionKey);
+    // Custom model/Web rows can name any ENV variable. Keep only a private
+    // process-keyed digest for invalidation; never cache values or call getters.
+    for (const name of Object.getOwnPropertyNames(env)) {
+      const value: unknown = Object.getOwnPropertyDescriptor(env, name)?.value;
+      digest.update(JSON.stringify([name, typeof value === "string" ? value : null]));
     }
-    const store = new TranscriptStore(board.workspaceRoot, board.boardId, memberId, redact, board.stateDir);
-    transcriptStores.set(key, store);
-    if (transcriptStores.size > 64) {
-      const oldest = transcriptStores.keys().next().value;
-      if (oldest !== undefined) transcriptStores.delete(oldest);
+    let configHome = resolve(home);
+    try {
+      configHome = realpathSync.native(configHome);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return null;
     }
-    return store;
+    // Web redaction also reads model settings through ConfigFiles (1 MiB),
+    // even when the smaller model registry reader rejects the same file.
+    const maxConfigBytes = 1024 * 1024;
+    const scopes = [
+      [configHome, [".gemini", "config", "agent-team"]],
+      [root, [".agent-team"]],
+    ] as const;
+    // File metadata alone cannot detect equal-size writes on coarse filesystems.
+    // Use bounded bytes from a checked descriptor; never keep the bytes in tails.
+    const statOptions = { bigint: true } as const;
+    try {
+      for (const [base, parents] of scopes) {
+        let directory = base;
+        let missingParent = false;
+        // Match ConfigFiles below the canonical root. The registry can also
+        // read linked global models, but those reads cannot qualify for caching.
+        for (const segment of parents) {
+          directory = join(directory, segment);
+          const parent = lstatSync(directory, { throwIfNoEntry: false });
+          if (parent === undefined) {
+            missingParent = true;
+            break;
+          }
+          if (!parent.isDirectory() || parent.isSymbolicLink()) return null;
+        }
+        for (const name of ["models.json", "web-tools.json"]) {
+          const path = join(directory, name);
+          // Only ENOENT on the initial lookup means absence. An observed
+          // file disappearing during validation makes the revision unknown.
+          const before = missingParent ? undefined : lstatSync(path, { ...statOptions, throwIfNoEntry: false });
+          if (before === undefined) {
+            digest.update("-:");
+            continue;
+          }
+          if (before.isSymbolicLink() || !before.isFile() || before.nlink !== 1n || before.size > maxConfigBytes) return null;
+          if (!sameWorkspace(realpathSync.native(path), path)) return null;
+          const fd = openSync(path, READ_FLAGS);
+          try {
+            const opened = fstatSync(fd, statOptions);
+            if (!sameConfigVersion(before, opened) || !sameWorkspace(realpathSync.native(path), path)) return null;
+            const { bytes } = readConfigBytes(fd, opened);
+            digest.update(`${bytes.length}:`).update(bytes);
+          } finally {
+            closeSync(fd);
+          }
+        }
+      }
+    } catch {
+      return null;
+    }
+    return digest.digest("hex");
   }
 
   function boardFor(workspaceRoot: string, boardId: string): TaskBoard {
@@ -880,9 +918,12 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
     if (beforeIndex !== undefined && afterIndex !== undefined) {
       throw invalid("before_index cannot be combined with after_index", "backend.sidecar.error.indexConflict", { field: "before_index" });
     }
-    // Reading is independent of a live runtime: a completed or historical member
-    // still has its persisted, redacted transcript.
-    const store = transcriptStoreFor(board, memberId, redactorFor(board.workspaceRoot));
+    // Sidecar only reads the persisted transcript; the runtime owns its writer.
+    // The store caches already-redacted entries by file identity, so even an
+    // unchanged file needs a fresh reader when the request's credentials change.
+    const store = new TranscriptStore(
+      board.workspaceRoot, board.boardId, memberId, redactorFor(board.workspaceRoot), board.stateDir,
+    );
     const page = tail === true ? await store.readTail(limit) : beforeIndex !== undefined ? await store.readBefore(beforeIndex, limit) : await store.read(afterIndex, limit);
     return plain(page);
   }
@@ -1017,7 +1058,7 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
     try {
       const { isModelAlias } = await import("./external/config.js");
       const registry = loadModelRegistry(root, { env, globalConfigPath });
-      const redact = redactorFor(root);
+      const redact = redactorFor(root, registry.redact);
       const models = registry.listModels().flatMap(({ model_alias: alias, model_id: id }) => {
         if (!isModelAlias(alias) || redact(alias) !== alias) return [];
         return [{ alias, label: redact(id) === id ? id : alias }];
@@ -1087,18 +1128,27 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
     workspaceRoot: string,
     boardId: string,
   ): Promise<NativeSubagentActivity[]> {
-    const results: NativeSubagentActivity[] = [];
-    if (!isWorkspaceAuthorized(workspaceRoot)) return results;
+    if (!isWorkspaceAuthorized(workspaceRoot)) return [];
     try {
-      const root = resolve(workspaceRoot);
+      const root = realpathSync.native(resolve(workspaceRoot));
       const board = normalizeBoardId(boardId);
-      const redact = redactorFor(root);
       const bindings = await readNativeBindings(root, stateDir, board);
+      if (bindings.length === 0) return [];
+      const revision = nativeRedactionRevision(root);
+      const cached = nativeTails.get(root);
+      const current = revision === null ? undefined
+        : cached?.revision === revision ? cached : { revision, tails: new Map<string, NativeTailState>() };
+      if (current === undefined) nativeTails.delete(root);
+      else nativeTails.set(root, current);
+      const redact = redactorFor(root);
+      const results: NativeSubagentActivity[] = [];
       for (const binding of bindings) {
         const key = binding.conversation_id;
-        const state = nativeTails.get(key) ?? { offset: 0, entries: [], available: false, updatedAt: new Date(0).toISOString() };
-        const tail = await tailNativeTranscript(binding.conversation_id, state, redact);
-        nativeTails.set(key, tail);
+        const state = current?.tails.get(key);
+        const tail = await tailNativeTranscript(key, state, redact);
+        // Failed fresh reads stay uncached, so the next attempt also starts with
+        // an empty tail. Another poll may already have advanced the same cursor.
+        if (tail.available && current !== undefined && current.tails.get(key) === state) current.tails.set(key, tail);
         results.push({
           member_id: binding.member_id,
           conversation_id: binding.conversation_id,
@@ -1108,24 +1158,32 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
           entries: tail.entries.slice(-MAX_NATIVE_ENTRIES),
         });
       }
+      // Do not publish if an observable rotation raced the read. Two unknown
+      // revisions permit the fresh result only; they never share a cached tail.
+      if (nativeTails.get(root) !== current) return [];
+      if (nativeRedactionRevision(root) !== revision) {
+        nativeTails.delete(root);
+        return [];
+      }
+      return results;
     } catch {
       // Optional integration: anything unexpected means "no native activity".
+      return [];
     }
-    return results;
   }
 
   /**
    * Optional read-only incremental tail of one native conversation.
    *
-   * A missing file, a permission error, a symlink, a non-conversation id or a
-   * changed JSONL shape all resolve to the previous entries with `available:false`
-   * for the first attempt; nothing here ever throws or blocks a poll.
+   * An unreadable file can keep the last good entries only within the same
+   * redaction revision. After invalidation, start from a bounded recent window.
    */
   async function tailNativeTranscript(
     conversationId: string,
-    state: NativeTailState,
+    cached: NativeTailState | undefined,
     redact: Redactor,
   ): Promise<NativeTailState> {
+    let state = cached ?? { offset: 0, entries: [], available: false, updatedAt: new Date(0).toISOString() };
     if (!CONVERSATION_ID_PATTERN.test(conversationId)) return state;
     const directory = join(brainDir, conversationId.toLowerCase(), ".system_generated", "logs");
     const target = join(directory, "transcript.jsonl");
@@ -1154,7 +1212,7 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
       if (!opened.isFile() || opened.nlink !== 1 || opened.dev !== fileStat.dev || opened.ino !== fileStat.ino) {
         return state;
       }
-      const start = state.offset;
+      const start = cached === undefined ? Math.max(0, opened.size - MAX_TAIL_BYTES) : state.offset;
       const length = Math.min(MAX_TAIL_BYTES, opened.size - start);
       if (length <= 0) return { ...state, available: true };
       const buffer = Buffer.alloc(length);
@@ -1165,6 +1223,8 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
         read += bytesRead;
       }
       const chunk = buffer.subarray(0, read);
+      // A fresh tail window can start in the middle of an oversized record.
+      const entryStart = cached === undefined && start > 0 ? chunk.indexOf(0x0a) + 1 : 0;
       const lastNewline = chunk.lastIndexOf(0x0a);
       if (lastNewline < 0) {
         // Skip oversized lines exceeding MAX_TAIL_BYTES so the tail never stalls permanently.
@@ -1173,7 +1233,7 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
         }
         return { ...state, available: true };
       }
-      const complete = chunk.subarray(0, lastNewline + 1).toString("utf8");
+      const complete = chunk.subarray(entryStart, lastNewline + 1).toString("utf8");
       const entries = [...state.entries];
       for (const line of complete.split("\n")) {
         if (line.trim().length === 0) continue;
@@ -1457,7 +1517,6 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
       const openBoards = [...boards.values()];
       boards.clear();
       nativeTails.clear();
-      redactor = null;
       for (const board of openBoards) {
         try {
           await board.close();
