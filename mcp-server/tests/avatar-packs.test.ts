@@ -5,6 +5,7 @@ import { dirname, join, resolve } from "node:path";
 import { crc32, deflateSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ACTIVITY_STATES, AVATAR_PACK_LIMITS, type AvatarAsset, type AvatarAssetPage } from "../src/ui/contract";
+import { resolveAvatar } from "../src/ui/display-helpers";
 import { getAvatarPack, getAvatarPlane, getAvatarPortrait, getAvatarSettings, saveAvatarBindings, uploadAvatar } from "../src/ui/avatar-settings";
 
 let scratch: string;
@@ -57,6 +58,31 @@ function uri(image: Buffer): string {
   return `data:image/png;base64,${image.toString("base64")}`;
 }
 
+function expectSinglePage(page: AvatarAssetPage): void {
+  expect(page.nextCursor).toBeUndefined();
+  expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(AVATAR_PACK_LIMITS.resultBytes);
+}
+
+function expectBundledImage(avatar: AvatarAsset): void {
+  expect(avatar.mode).toBe("single");
+  expect(avatar.sprites).toBeUndefined();
+  expect(avatar.src).toMatch(/^data:image\/png;base64,/);
+  const data = Buffer.from(avatar.src.slice("data:image/png;base64,".length), "base64");
+  expect([data.readUInt32BE(16), data.readUInt32BE(20), data[25]]).toEqual([256, 256, 3]);
+  // Indexed PNGs must retain transparent and partially transparent palette entries.
+  let transparency: Buffer | undefined;
+  for (let offset = 8; offset + 12 <= data.length;) {
+    const length = data.readUInt32BE(offset);
+    if (data.toString("ascii", offset + 4, offset + 8) === "tRNS") {
+      transparency = data.subarray(offset + 8, offset + 8 + length);
+      break;
+    }
+    offset += length + 12;
+  }
+  expect(transparency?.includes(0)).toBe(true);
+  expect(transparency?.some((alpha) => alpha > 0 && alpha < 255)).toBe(true);
+}
+
 function writeJson(file: string, value: object): void {
   mkdirSync(dirname(file), { recursive: true });
   writeFileSync(file, JSON.stringify(value));
@@ -91,27 +117,20 @@ describe("avatar packs v2", () => {
     for (const removed of ["builtin", "style1-bust", "style2-chibi-doll"]) {
       await expect(getAvatarPack(workspace, removed, "builtin")).rejects.toThrow("unavailable in this scope");
     }
-    const dollKeys = new Set<string>();
-    const allAvatars: Record<string, AvatarAsset> = {};
-    let cursor: number | undefined = 0;
-    let firstPage: Awaited<ReturnType<typeof getAvatarPack>> | undefined;
-    while (cursor !== undefined) {
-      const page = await getAvatarPack(workspace, "chibi-doll", "builtin", cursor);
-      firstPage ??= page;
-      for (const [k, v] of Object.entries(page.avatars)) {
-        dollKeys.add(k);
-        allAvatars[k] = v;
-      }
-      cursor = page.nextCursor;
-    }
-    expect([...dollKeys].sort()).toEqual([
+    const firstPage = await getAvatarPack(workspace, "chibi-doll", "builtin");
+    expectSinglePage(firstPage);
+    const allAvatars = firstPage.avatars;
+    expect(Object.keys(allAvatars).sort()).toEqual([
       "claude", "deepseek", "gemini", "grok", "kimi", "llama", "minimax", "openai", "qwen", "zai",
     ]);
-    expect(firstPage?.packBindings?.roles).toEqual({ lead: "gemini", native: "gemini", default: "deepseek" });
-    for (const avatar of [allAvatars.deepseek!, allAvatars.kimi!]) {
+    expect(firstPage.packBindings?.roles).toEqual({ lead: "gemini", native: "gemini", default: "deepseek" });
+    const plane = await getAvatarPlane(workspace);
+    expectSinglePage(plane);
+    expect(plane.avatars.default).toBeDefined();
+    for (const [key, avatar] of Object.entries(allAvatars)) {
       expect(avatar).toMatchObject({ displayMode: "sprite", rendering: "smooth", size: 64 });
-      const data = Buffer.from(avatar.src.split(",")[1]!, "base64");
-      expect([data.readUInt32BE(16), data.readUInt32BE(20)]).toEqual([256, 256]);
+      expectBundledImage(avatar);
+      expect(plane.avatars[key]?.src).toBe(avatar.src);
     }
     expect(allAvatars.openai?.label).toBe("GPT 娘");
     expect(allAvatars.zai?.label).toBe("GLM 娘");
@@ -121,13 +140,15 @@ describe("avatar packs v2", () => {
     const directory = resolve("mcp-server/src/assets/avatar-packs/community-vendor-logos");
     expect(existsSync(join(directory, "NOTICE.txt"))).toBe(true);
     expect(readFileSync(join(directory, "NOTICE.txt"), "utf8")).toContain("LobeHub");
-    const allAvatars: Record<string, AvatarAsset> = {};
-    let cursor: number | undefined = 0;
-    while (cursor !== undefined) {
-      const page = await getAvatarPack(workspace, "community-vendor-logos", "builtin", cursor);
-      Object.assign(allAvatars, page.avatars);
-      cursor = page.nextCursor;
-    }
+    const preview = await getAvatarPack(workspace, "community-vendor-logos", "builtin");
+    expectSinglePage(preview);
+    const allAvatars = preview.avatars;
+    expect((await getAvatarSettings(workspace)).effectivePackId).toBe("chibi-doll");
+    await saveAvatarBindings(workspace, { scope: "workspace", active_pack_id: "community-vendor-logos", bindings: {} });
+    const plane = await getAvatarPlane(workspace);
+    expectSinglePage(plane);
+    expect(plane.activePackId).toBe("community-vendor-logos");
+    expect(plane.avatars.default).toBeDefined();
     expect(Object.keys(allAvatars).sort()).toEqual([
       "claude", "deepseek", "gemini", "grok", "kimi", "llama", "minimax", "openai", "qwen", "zai",
     ]);
@@ -135,11 +156,10 @@ describe("avatar packs v2", () => {
     expect(allAvatars.openai?.label).toBe("OpenAI");
     expect(allAvatars.llama?.label).toBe("Meta");
     expect(allAvatars.zai?.label).toBe("Z.AI");
-    for (const avatar of Object.values(allAvatars)) {
-      const data = Buffer.from(avatar.src.split(",")[1]!, "base64");
-      expect([data.readUInt32BE(16), data.readUInt32BE(20)]).toEqual([256, 256]);
+    for (const [key, avatar] of Object.entries(allAvatars)) {
+      expectBundledImage(avatar);
+      expect(plane.avatars[key]?.src).toBe(avatar.src);
     }
-    expect((await getAvatarSettings(workspace)).effectivePackId).toBe("chibi-doll");
   });
 
   it("selects the actual built-in vendor logos despite a pre-existing same-ID pack, without deleting it", async () => {
@@ -233,6 +253,62 @@ describe("avatar packs v2", () => {
     expect((await getAvatarSettings(workspace)).workspace).not.toHaveProperty("activePackId");
     writeJson(join(project, "avatar-bindings.json"), { activePackId: "missing-pack", bindings: {} });
     expect((await getAvatarPlane(workspace)).activePackId).toBe("shared");
+  });
+
+  it("reuses identical pack images without reusing workspace bindings, pack rules, or fallback artwork", async () => {
+    const otherWorkspace = join(scratch, "other-workspace");
+    const otherProject = join(otherWorkspace, ".agent-team");
+    const packId = "shared-art";
+    const first = png(40);
+    const second = png(42);
+    const entries = { first: { src: "first.png" }, second: { src: "second.png" } };
+    const images = { "first.png": first, "second.png": second };
+    const localFallback = png(46);
+    const otherFallback = png(48);
+    for (const [root, target, fallback] of [[project, "first", localFallback], [otherProject, "second", otherFallback]] as const) {
+      pack(root, packId, entries, images, { modelBindings: {
+        aliases: { alias: target }, patterns: { "family-*": target }, roles: { native: target },
+      } });
+      const legacy = join(root, "avatars");
+      writeJson(join(legacy, "avatars.json"), { defaultSize: fallback.readUInt32BE(16), mapping: { legacy: { src: "legacy.png" } } });
+      writeFileSync(join(legacy, "legacy.png"), fallback);
+    }
+    await saveAvatarBindings(workspace, { scope: "global", active_pack_id: null, bindings: { "ext:editor": "first" } });
+    await saveAvatarBindings(workspace, { scope: "workspace", active_pack_id: packId, bindings: { "ext:editor": "legacy" } });
+    await saveAvatarBindings(otherWorkspace, { scope: "workspace", active_pack_id: packId, bindings: {} });
+
+    const editor = { id: "ext:editor", kind: "external", avatar_key: "default" } as const;
+    const alias = { ...editor, id: "ext:alias-test", model_alias: "alias" };
+    const pattern = { ...editor, id: "ext:pattern-test", model_name: "family-v2" };
+    const native = { ...editor, id: "native:runner", kind: "native" } as const;
+    type Plane = Awaited<ReturnType<typeof getAvatarPlane>>;
+    const resolved = (plane: Plane, member: Parameters<typeof resolveAvatar>[0]) =>
+      resolveAvatar(member, new Map(Object.entries(plane.avatars)), plane.bindings, plane.packBindings);
+
+    const a = await getAvatarPlane(workspace);
+    const b = await getAvatarPlane(otherWorkspace);
+    for (const plane of [a, b]) {
+      expect(plane.activePackId).toBe(packId);
+      expect(plane.avatars.first?.src).toBe(uri(first));
+      expect(plane.avatars.second?.src).toBe(uri(second));
+    }
+    for (const member of [alias, pattern, native]) {
+      expect(resolved(a, member)?.asset.src).toBe(uri(first));
+      expect(resolved(b, member)?.asset.src).toBe(uri(second));
+    }
+    expect(resolved(a, editor)?.asset.src).toBe(uri(localFallback));
+    expect(resolved(b, editor)?.asset.src).toBe(uri(first));
+
+    await saveAvatarBindings(workspace, { scope: "global", active_pack_id: null, bindings: { "ext:editor": "second" } });
+    expect(resolved(await getAvatarPlane(otherWorkspace), editor)?.asset.src).toBe(uri(second));
+    expect(resolved(await getAvatarPlane(workspace), editor)?.asset.src).toBe(uri(localFallback));
+    await saveAvatarBindings(otherWorkspace, { scope: "workspace", active_pack_id: packId, bindings: { "ext:editor": "legacy" } });
+    expect(resolved(await getAvatarPlane(otherWorkspace), editor)?.asset.src).toBe(uri(otherFallback));
+
+    const replacement = png(44);
+    writeFileSync(join(otherProject, "avatar-packs", packId, "second.png"), replacement);
+    expect(resolved(await getAvatarPlane(otherWorkspace), alias)?.asset.src).toBe(uri(replacement));
+    expect(resolved(await getAvatarPlane(workspace), alias)?.asset.src).toBe(uri(first));
   });
 
   it("preserves and edits a UTF-8 BOM legacy binding file", async () => {

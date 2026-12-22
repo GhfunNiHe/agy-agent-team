@@ -1,11 +1,11 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { bindNativeMember, readBoardActivity, recordNativeActivity, updateBoardActivity } from '../src/activity';
 import { TaskBoard } from '../src/task-board';
-import { buildUiSnapshot } from '../src/ui/snapshot';
+import { buildUiSnapshot, clipBySize } from '../src/ui/snapshot';
 import type { UiNode, UiSnapshot } from '../src/ui/contract';
 
 type BoardOptions = ConstructorParameters<typeof TaskBoard>[0];
@@ -273,6 +273,60 @@ describe('buildUiSnapshot draft preview', () => {
     expect(JSON.stringify(snapshot.plan)).not.toContain('Do not include this body.');
     expect(snapshot.events.at(-1)).toMatchObject({ kind: 'plan', label: expect.stringContaining('waiting for approval') });
     expect((await board.getPlan())?.status).toBe('draft');
+  });
+});
+
+describe('UI preview byte budgets', () => {
+  it.each([
+    ['🙂', 0, ''], ['🙂', 1, '.'], ['🙂', 2, '..'], ['🙂', 3, '...'], ['🙂', 4, '🙂'],
+    ['中🙂文', 9, '中...'], ['中🙂文', 10, '中🙂文'],
+  ] as const)('clips %s to %i UTF-8 bytes without splitting a code point', (input, bytes, expected) => {
+    const result = clipBySize(input, 100, bytes);
+    expect(result).toBe(expected);
+    expect(Buffer.byteLength(result)).toBeLessThanOrEqual(bytes);
+  });
+
+  it('preserves whole emoji when the character limit, not the byte limit, is reached', () => {
+    expect(clipBySize('🙂🙂', 1, 20)).toBe('🙂...');
+  });
+
+  it('preserves Markdown layout and redacts before spending the exact UTF-8 budget', async () => {
+    const { board } = createBoard();
+    await board.createTask({ subject: 'delivery', description: 'fixture', caller: 'lead' });
+    const raw = await board.readSnapshot();
+    const configured = 'configured-fixture-value!';
+    const shaped = 'unknown-fixture-value!';
+    const markdown = (first: string, second: string) => `# 交付\n\n- ${first}\n  - api key: ${second}\n\t> `;
+    const header = markdown('[redacted]', '[redacted]');
+    const wide = '中'.repeat(120) + '🙂'.repeat(280);
+    const padding = 'x'.repeat(1536 - 3 - Buffer.byteLength(header + wide));
+    const body = padding + wide;
+    const output = markdown(configured, shaped) + body + '中🙂' + '后'.repeat(200);
+    const readSnapshot = vi.spyOn(board, 'readSnapshot').mockResolvedValue({
+      ...raw, tasks: [{ ...raw.tasks[0]!, author_output: output, review_output: output }],
+    });
+    try {
+      const task = (await buildUiSnapshot(board, { DEEPSEEK_API_KEY: configured })).tasks[0]!;
+      const expected = header + body + '...';
+      expect(task.output).toBe(expected);
+      expect(task.review_output).toBe(expected);
+      expect(Buffer.byteLength(task.output!)).toBe(1536);
+      expect(task.output).toMatch(/🙂\.\.\.$/u);
+    } finally {
+      readSnapshot.mockRestore();
+    }
+  });
+
+  it('reports a clipped draft subject with its marker inside the budget', async () => {
+    const { board } = createBoard();
+    const credential = 'draft-fixture-value!';
+    const wide = '中'.repeat(150) + '🙂'.repeat(12);
+    await board.proposePlan({ tasks: [{ key: 'wide', subject: `${credential} ${wide}中🙂`, description: 'fixture' }] });
+    const { plan } = await buildUiSnapshot(board, { DEEPSEEK_API_KEY: credential });
+    const subject = plan?.draft_tasks?.[0]?.subject;
+    expect(subject).toBe(`[redacted] ${wide}...`);
+    expect(Buffer.byteLength(subject!)).toBe(512);
+    expect(plan?.draft_truncated).toBe(true);
   });
 });
 

@@ -388,6 +388,81 @@ export function collectWriteScopeOverlaps(
   return warnings;
 }
 
+interface IndexedScopeTask {
+  task: TeamTask;
+  order: number;
+  scopes: readonly { path: string; original: string }[];
+}
+
+export interface TaskViewIndex {
+  readonly tasksById: ReadonlyMap<string, TeamTask>;
+  overlapsFor(task: TeamTask): TaskOverlapWarning[];
+}
+
+/** Build once for a batch of views over the same board state, not just its visible page. */
+export function createTaskViewIndex(tasks: readonly TeamTask[]): TaskViewIndex {
+  const tasksById = new Map<string, TeamTask>();
+  const tasksByPath = new Map<string, IndexedScopeTask[]>();
+  for (const [order, task] of tasks.entries()) {
+    tasksById.set(task.id, task);
+    if (task.status !== "in_progress" || task.writeScopes.length === 0) continue;
+    const scopes = [...new Set(task.writeScopes)].map((original) => ({ path: original.toLowerCase(), original }));
+    const candidate = { task, order, scopes };
+    // Keep every task that declares a path, but post each candidate only once per folded path.
+    for (const path of new Set(scopes.map((scope) => scope.path))) {
+      const postings = tasksByPath.get(path);
+      if (postings === undefined) tasksByPath.set(path, [candidate]);
+      else postings.push(candidate);
+    }
+  }
+  const sortedPaths = [...tasksByPath.keys()].sort();
+
+  return {
+    tasksById,
+    overlapsFor(task) {
+      if (task.status !== "pending" && task.status !== "in_progress") return [];
+      const matchingPaths = new Set<string>();
+      for (const path of new Set(task.writeScopes.map((scope) => scope.toLowerCase()))) {
+        if (tasksByPath.has(path)) matchingPaths.add(path);
+        for (let slash = path.indexOf("/"); slash !== -1; slash = path.indexOf("/", slash + 1)) {
+          const ancestor = path.slice(0, slash);
+          if (tasksByPath.has(ancestor)) matchingPaths.add(ancestor);
+        }
+        // All descendants occupy a contiguous range in the sorted, slash-delimited index.
+        const prefix = `${path}/`;
+        let lo = 0;
+        let hi = sortedPaths.length;
+        while (lo < hi) {
+          const mid = lo + Math.floor((hi - lo) / 2);
+          if (sortedPaths[mid]! < prefix) lo = mid + 1;
+          else hi = mid;
+        }
+        for (let i = lo; i < sortedPaths.length; i += 1) {
+          const descendant = sortedPaths[i]!;
+          if (!descendant.startsWith(prefix)) break;
+          matchingPaths.add(descendant);
+        }
+      }
+      const matchingTasks = new Set<IndexedScopeTask>();
+      for (const path of matchingPaths) {
+        for (const candidate of tasksByPath.get(path)!) {
+          if (candidate.task.id !== task.id) matchingTasks.add(candidate);
+        }
+      }
+      return [...matchingTasks]
+        .sort((left, right) => taskIdNumber(left.task.id) - taskIdNumber(right.task.id) || left.order - right.order)
+        .map(({ task: other, scopes }) => {
+          const overlappingScopes: string[] = [];
+          // Use the counterpart's original spelling and declaration order, not index order.
+          for (const { path, original } of scopes) {
+            if (matchingPaths.has(path)) overlappingScopes.push(original);
+          }
+          return { taskId: other.id, owner: displayOwner(other), overlappingScopes };
+        });
+    },
+  };
+}
+
 export interface CompactTaskViewOptions {
   includeDescription?: boolean;
   /** Keep previous rationales out of ordinary tool responses, lists and snapshots. */
@@ -401,13 +476,26 @@ export function toCompactTaskView(
   tasks: readonly TeamTask[],
   options: CompactTaskViewOptions = {},
 ): CompactTaskView {
+  return toIndexedCompactTaskView(task, {
+    get tasksById() {
+      return new Map(tasks.map((candidate) => [candidate.id, candidate] as const));
+    },
+    overlapsFor: (candidate) => collectWriteScopeOverlaps(candidate, tasks),
+  }, options);
+}
+
+export function toIndexedCompactTaskView(
+  task: TeamTask,
+  index: TaskViewIndex,
+  options: CompactTaskViewOptions = {},
+): CompactTaskView {
   if (task.status === "deleted") {
     throw new TeamError("TEAM_TASK_NOT_FOUND", "deleted tasks have no compact view", {
       task_id: task.id,
       reason: "deleted",
     });
   }
-  const taskMap = new Map(tasks.map((candidate) => [candidate.id, candidate] as const));
+  const taskMap = index.tasksById;
   const view: CompactTaskView = {
     id: task.id,
     revision: task.revision,
@@ -421,7 +509,7 @@ export function toCompactTaskView(
   if (options.includeDescription === true && task.description !== undefined) {
     view.description = task.description;
   }
-  const overlaps = collectWriteScopeOverlaps(task, tasks);
+  const overlaps = index.overlapsFor(task);
   if (overlaps.length > 0) view.write_scope_overlaps = overlaps;
   if (task.output !== undefined) view.output = task.output;
   // P1-03: keep the author note readable even when output also carries verify evidence.

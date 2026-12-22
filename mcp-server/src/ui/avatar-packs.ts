@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { lstat, mkdir, readdir, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import lockfile from "proper-lockfile";
@@ -179,12 +180,39 @@ export function fitsSheet(header: PngHeader, frames: number): boolean {
   return header.height <= AVATAR_PACK_LIMITS.frameDimension && header.width === header.height * frames;
 }
 
+// Cache only validated image bytes, never manifest metadata, bindings or fallback assets.
+// Bound the shared LRU by encoded size so different workspaces cannot grow it indefinitely.
+const PACK_PNG_CACHE_CHARS = 4 * AVATAR_PACK_LIMITS.resultBytes;
+const packPngCache = new Map<string, { header: PngHeader; src: string }>();
+let packPngCacheChars = 0;
+
 async function loadPackPng(directory: string, name: unknown, maxBytes: number, accepts: (header: PngHeader) => boolean): Promise<string | null> {
   if (typeof name !== "string" || !isSafeSourceName(name)) return null;
   const data = await readBoundedFile(join(directory, name), maxBytes);
   if (data === null) return null;
+  // Read safely before looking up the digest, and check dimensions for this use
+  // even on a hit (a valid portrait might not be a valid sheet).
+  const digest = createHash("sha256").update(data).digest("hex");
+  const cached = packPngCache.get(digest);
+  if (cached !== undefined) {
+    if (!accepts(cached.header)) return null;
+    packPngCache.delete(digest);
+    packPngCache.set(digest, cached);
+    return cached.src;
+  }
   const header = inspectPackPng(data);
-  return header !== null && accepts(header) ? bufferDataUri(data) : null;
+  if (header === null || !accepts(header)) return null;
+  const src = bufferDataUri(data);
+  if (src.length <= PACK_PNG_CACHE_CHARS) {
+    for (const [oldest, image] of packPngCache) {
+      if (packPngCacheChars + src.length <= PACK_PNG_CACHE_CHARS) break;
+      packPngCache.delete(oldest);
+      packPngCacheChars -= image.src.length;
+    }
+    packPngCache.set(digest, { header, src });
+    packPngCacheChars += src.length;
+  }
+  return src;
 }
 
 async function loadPackBase(pack: AvatarPack, key: string, value: Record<string, unknown>): Promise<AvatarAsset | null> {

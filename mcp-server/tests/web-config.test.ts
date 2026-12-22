@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import type { ClientRequest, IncomingMessage } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -388,6 +388,62 @@ describe('Web credential authorization before use', () => {
     await refusal(probe(context, 'workspace', { ...fixed, endpoint: 'https://api.deepseek.com/v1/other' }, undefined, request));
     await refusal(saveWebConfig(context, 'global', { provider: { ...fixed, apiKeyEnv: ENV_NAME, reuseDeepSeekKey: false } }));
     expect(request).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('Web file reuse', () => {
+  it('refreshes credential authorization and redaction without sharing workspace rows', () => {
+    const env = { [ENV_NAME]: ENVIRONMENT };
+    const context = fixture(env);
+    const other = { ...fixture(env), home: context.home };
+    const row = provider({ displayName: 'First row', authType: 'bearer', apiKeyEnv: ENV_NAME });
+    seedSettings(context, { search: [row] }, true);
+    const raw = seedSettings(context, { search: [row] });
+    seedSettings(other, { search: [{ ...row, displayName: 'Other row' }] });
+    const get = (target = context) => listWebConfig(target, 'workspace').search.find(({ id }) => id === row.id);
+    const parse = vi.spyOn(JSON, 'parse');
+    try {
+      const initial = get()!;
+      expect(initial).toMatchObject({ displayName: 'First row', configOrigin: 'workspace', credential: { envDetected: true } });
+      initial.displayName = 'Changed by caller';
+      expect(get()?.displayName).toBe('First row');
+      // Once per scope, not once per request; model/template parses are unrelated.
+      expect(parse.mock.calls.filter(([text]) => text === raw.trimStart())).toHaveLength(2);
+    } finally {
+      parse.mockRestore();
+    }
+    expect(createWebRedactor(context, identity)(ENVIRONMENT)).toBe('[redacted]');
+    delete (env as NodeJS.ProcessEnv)[ENV_NAME];
+    expect(get()?.credential.envDetected).toBe(false);
+    expect(createWebRedactor(context, identity)(ENVIRONMENT)).toBe(ENVIRONMENT);
+    env[ENV_NAME] = 'second-fixture-environment!';
+    expect(get()?.credential.envDetected).toBe(true);
+    expect(createWebRedactor(context, identity)(env[ENV_NAME])).toBe('[redacted]');
+    expect(get(other)?.displayName).toBe('Other row');
+
+    const file = settingsFile(context);
+    const stamp = new Date('2024-03-01T12:00:00Z');
+    utimesSync(file, stamp, stamp);
+    expect(get()?.displayName).toBe('First row');
+    const before = statSync(file, { bigint: true });
+    seedSettings(context, { search: [{ ...row, displayName: 'Newer row' }] });
+    utimesSync(file, stamp, stamp);
+    const after = statSync(file, { bigint: true });
+    expect([after.dev, after.ino, after.size, after.mtimeNs]).toEqual([before.dev, before.ino, before.size, before.mtimeNs]);
+    expect(get()?.displayName).toBe('Newer row');
+
+    rmSync(settingsFile(context, true));
+    expect(get()?.credential).toMatchObject({ authorizationRequired: true, envDetected: false });
+    expect(createWebRedactor(context, identity)(env[ENV_NAME])).toBe(env[ENV_NAME]);
+    const hardlink = join(dirname(file), 'hardlink.json');
+    linkSync(file, hardlink);
+    expect(() => get()).toThrow(/Unable to read web-tools.json safely/u);
+    rmSync(hardlink);
+    writeFileSync(file, '{ broken JSON');
+    expect(() => get()).toThrow(/Unable to read web-tools.json safely/u);
+    rmSync(file);
+    expect(get()).toBeUndefined();
+    expect(get(other)?.displayName).toBe('Other row');
   });
 });
 

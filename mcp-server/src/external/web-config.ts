@@ -1,4 +1,5 @@
 import { isIP } from 'node:net';
+import { createScopedConfigReader } from '../runtime-policy.js';
 import { ConfigFiles, type ConfigScope, type JsonObject } from '../state-files.js';
 import { TeamError } from '../types.js';
 import { uiI18n, type UiI18nDescriptor } from '../ui/display-helpers.js';
@@ -34,6 +35,10 @@ interface Layer {
   search: Map<string, Provider>; fetch: Map<string, Provider>; routes: Partial<WebRoutes>;
   /** Preserve untouched rows, and distinguish user-written ENV bindings from inferred preset defaults. */
   originals: Map<Provider, JsonObject>;
+}
+interface LayerView {
+  readonly search: ReadonlyMap<string, Provider>; readonly fetch: ReadonlyMap<string, Provider>;
+  readonly routes: Readonly<Partial<WebRoutes>>; readonly originals: ReadonlyMap<Provider, JsonObject>;
 }
 interface InputValues { query?: string; count?: number; url?: string }
 type PathField = 'resultsPath' | 'titleField' | 'urlField' | 'snippetField' | 'publishedField' | 'contentPath';
@@ -333,20 +338,26 @@ function configFiles(context: WebContext, scope: ConfigScope): ConfigFiles {
   if (scope !== 'global' && scope !== 'workspace') invalid('Invalid Web configuration scope.', 'backend.webConfig.error.scope');
   return new ConfigFiles(scope, context.workspaceRoot, context.home);
 }
-function readLayer(context: WebContext, scope: ConfigScope, allowMissingRoot = false): Layer {
-  try { return readDocument(configFiles(context, scope).read(FILE)); }
+const readWebFile = createScopedConfigReader<LayerView>(FILE, (raw) => {
+  const layer = readDocument(raw);
+  for (const row of rowsOf(layer)) Object.freeze(row);
+  Object.freeze(layer.routes);
+  return layer;
+});
+function readLayer(context: WebContext, scope: ConfigScope, allowMissingRoot = false): LayerView {
+  try { return readWebFile(scope, context.workspaceRoot, context.home) ?? emptyLayer(); }
   catch (error) {
     if (allowMissingRoot && (error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') return emptyLayer();
     if (error instanceof TeamError) throw error;
     return invalid('Unable to read Web settings safely.', 'backend.webConfig.error.readSafely');
   }
 }
-function mergeLayers(global: Layer, project: Layer): Layer {
+function mergeLayers(global: LayerView, project: LayerView): Layer {
   return { search: new Map([...global.search, ...project.search]), fetch: new Map([...global.fetch, ...project.fetch]),
     routes: { ...global.routes, ...project.routes }, originals: new Map() };
 }
-function rowsOf(layer: Layer): Provider[] { return [...layer.search.values(), ...layer.fetch.values()]; }
-function allProviders(kind: WebKind, layer: Layer): Provider[] {
+function rowsOf(layer: LayerView): Provider[] { return [...layer.search.values(), ...layer.fetch.values()]; }
+function allProviders(kind: WebKind, layer: LayerView): Provider[] {
   const rows = new Map(PRESETS[kind].map((row) => [row.id, row]));
   for (const row of layer[kind].values()) rows.set(row.id, row);
   return [...rows.values()];
@@ -381,15 +392,15 @@ function presetTarget(row: Provider): Provider | undefined {
 function sameEnv(left: string | undefined, right: string | undefined): boolean {
   return Boolean(left && right && envName(left) === envName(right));
 }
-function globalEnvBinding(global: Layer, row: Provider): string | undefined {
+function globalEnvBinding(global: LayerView, row: Provider): string | undefined {
   const bound = global[row.kind].get(row.id);
   if (bound && sameTarget(row, bound) && own(global.originals.get(bound), 'apiKeyEnv') === bound.apiKeyEnv) return bound.apiKeyEnv;
   return undefined;
 }
-function envAuthorized(global: Layer, row: Provider, env: string): boolean {
+function envAuthorized(global: LayerView, row: Provider, env: string): boolean {
   return sameEnv(env, presetTarget(row)?.apiKeyEnv) || sameEnv(env, globalEnvBinding(global, row));
 }
-function bindingAllowed(global: Layer, row: Provider): boolean {
+function bindingAllowed(global: LayerView, row: Provider): boolean {
   if (row.authType === 'none') return true;
   if (row.reuseDeepSeekKey && (row.id !== 'deepseek' || !presetTarget(row))) return false;
   return !row.apiKeyEnv || envAuthorized(global, row, row.apiKeyEnv);
@@ -409,7 +420,7 @@ function modelEnvView(context: WebContext, allowed: (name: string) => boolean): 
   });
 }
 interface ProviderCredential { key?: string; envDetected: boolean; authorizationRequired?: true }
-function providerCredential(context: WebContext, global: Layer, row: Provider): ProviderCredential {
+function providerCredential(context: WebContext, global: LayerView, row: Provider): ProviderCredential {
   if (!bindingAllowed(global, row)) return { envDetected: false, authorizationRequired: true };
   if (row.authType === 'none') return { envDetected: false };
   let blockedReuse = false;
@@ -450,7 +461,7 @@ function secretRedactor(previous: Redactor, secrets: readonly (string | undefine
     return previous(shapeRedaction(result));
   };
 }
-function layerRedactor(context: WebContext, global: Layer, project: Layer, effective: Layer, previous: Redactor,
+function layerRedactor(context: WebContext, global: LayerView, project: LayerView, effective: LayerView, previous: Redactor,
   additional: readonly (string | undefined)[] = []): Redactor {
   // An independently authorized global row may still have secrets in historical
   // logs even when a project overrides it. Never collect ENV from a blocked row.
@@ -460,7 +471,7 @@ function layerRedactor(context: WebContext, global: Layer, project: Layer, effec
   return secretRedactor(previous, [...additional, ...literals, ...rows.map((row) => row.apiKey), ...[...envs].map((name) => readEnvKey(context, name))]);
 }
 const identity: Redactor = (value) => value;
-function maybeLayer(context: WebContext, scope: ConfigScope): Layer {
+function maybeLayer(context: WebContext, scope: ConfigScope): LayerView {
   try { return readLayer(context, scope, true); } catch { return emptyLayer(); }
 }
 function modelRedactor(context: WebContext, previous: Redactor, strict: boolean): Redactor {
@@ -535,7 +546,7 @@ const DISPLAY_NAME_KEYS: Readonly<Partial<Record<string, string>>> = {
   http: 'backend.webConfig.displayName.http',
 };
 
-function summarized(row: Provider, context: WebContext, global: Layer, redact: Redactor,
+function summarized(row: Provider, context: WebContext, global: LayerView, redact: Redactor,
   configOrigin: WebProviderSummary['configOrigin']): WebProviderSummary {
   const { apiKey: _key, ...fields } = row;
   const visible = Object.fromEntries(Object.entries(fields).map(([name, value]) => [name, typeof value === 'string' ? redactWebText(value, redact) : value])) as Omit<Provider, 'apiKey'>;
@@ -578,7 +589,7 @@ export function listWebConfig(context: WebContext, scope: ConfigScope): WebConfi
 function originMatches(row: Provider, previous: Provider): boolean {
   return new URL(previous.endpoint).origin === new URL(row.endpoint).origin;
 }
-function assertAllowedBinding(global: Layer, row: Provider, previous?: Provider): void {
+function assertAllowedBinding(global: LayerView, row: Provider, previous?: Provider): void {
   if (bindingAllowed(global, row)) return;
   if (previous && !originMatches(row, previous) && sameEnv(row.apiKeyEnv, previous.apiKeyEnv)) {
     invalid('Confirmation in protected global Web settings is required when changing the Web provider origin.', 'backend.webConfig.error.confirmOriginChange');
@@ -588,14 +599,14 @@ function assertAllowedBinding(global: Layer, row: Provider, previous?: Provider)
 function retainEnvOptOut(row: Provider, input: unknown, prior: Provider | undefined): void {
   if (row.authType !== 'none' && prior?.apiKeyEnv === '' && own(input, 'apiKeyEnv') === undefined) row.apiKeyEnv = '';
 }
-function protectedBinding(row: Provider | undefined, stored?: Layer): boolean {
+function protectedBinding(row: Provider | undefined, stored?: LayerView): boolean {
   if (!row) return false;
   // A legacy preset with an inferred ENV at a changed endpoint has no custom
   // authorization to protect. Only an explicit saved binding can establish it.
   return Boolean(row.apiKey || row.reuseDeepSeekKey || (row.apiKeyEnv && !sameEnv(row.apiKeyEnv, presetTarget(row)?.apiKeyEnv) &&
     (!stored || globalEnvBinding(stored, row))));
 }
-function assertGlobalWrite(global: Layer, row: Provider, prior: Provider | undefined): void {
+function assertGlobalWrite(global: LayerView, row: Provider, prior: Provider | undefined): void {
   // Choosing the global settings scope is not proof of the user's authorization.
   // Neither add, revoke, nor retarget a protected binding through this API.
   if ((protectedBinding(row) || protectedBinding(prior, global)) && (!prior || !sameTarget(row, prior) ||
@@ -610,7 +621,7 @@ function documentOf(layer: Layer): JsonObject {
   }
   return document;
 }
-async function changeLayer(context: WebContext, scope: ConfigScope, update: (layer: Layer, other: Layer) => void): Promise<WebConfig> {
+async function changeLayer(context: WebContext, scope: ConfigScope, update: (layer: Layer, other: LayerView) => void): Promise<WebConfig> {
   try {
     await configFiles(context, scope).update(FILE, (document) => {
       const layer = readDocument(document);

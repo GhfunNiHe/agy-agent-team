@@ -5,7 +5,9 @@ import type { FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { randomBytes } from "node:crypto";
+import { ACTIVITY_FILE_NAME, isActivityState, MAX_ACTIVITY_BYTES } from "../activity.js";
 import { TaskProjection } from "../projection.js";
+import { probeRuntimeCapabilities, sameStateDir } from "../runtime-control.js";
 import { isTaskAccepted } from "../task-completion.js";
 import { ConfigFiles, isJsonObject } from "../state-files.js";
 import { resolveStateDir } from "../task-board.js";
@@ -270,35 +272,50 @@ interface BoardActivitySummary {
   updatedAt?: string;
 }
 
-async function readBoardActivitySummary(directory: string): Promise<BoardActivitySummary> {
-  const file = join(directory, "activity.json");
+/** Returns undefined only for an initially absent file, and null for an unsafe or failed read. */
+async function readBoundedActivityFile(directory: string, maxBytes: number): Promise<{ text: string; mtime: Date } | null | undefined> {
+  const file = join(directory, ACTIVITY_FILE_NAME);
   let before: Stats;
   try {
     before = await lstat(file);
-  } catch {
-    return { runningMembers: 0 };
+  } catch (error) {
+    return (error as NodeJS.ErrnoException | null)?.code === "ENOENT" ? undefined : null;
   }
-  if (before.isSymbolicLink() || !before.isFile() || before.nlink !== 1 || before.size > MAX_ACTIVITY_SUMMARY_BYTES) {
-    return { runningMembers: 0 };
-  }
+  if (before.isSymbolicLink() || !before.isFile() || before.nlink !== 1 || before.size > maxBytes) return null;
   let handle: FileHandle;
   try {
     handle = await open(file, FILE_FLAGS);
   } catch {
-    return { runningMembers: 0 };
+    return null;
   }
   try {
     const opened = await handle.stat();
     if (!opened.isFile() || opened.nlink !== 1 || opened.dev !== before.dev || opened.ino !== before.ino
-      || opened.size > MAX_ACTIVITY_SUMMARY_BYTES) return { runningMembers: 0 };
-    const buffer = Buffer.alloc(opened.size);
+      || opened.size > maxBytes) return null;
+    // Read one extra byte to detect growth, without exceeding the cap by more than one byte.
+    const buffer = Buffer.alloc(opened.size + 1);
     let offset = 0;
     while (offset < buffer.length) {
       const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset);
-      if (bytesRead <= 0) return { runningMembers: 0 };
+      if (bytesRead === 0) break;
       offset += bytesRead;
     }
-    const parsed: unknown = JSON.parse(buffer.toString("utf8"));
+    const after = await handle.stat();
+    if (offset !== opened.size || after.size !== opened.size || after.nlink !== 1
+      || after.mtimeMs !== opened.mtimeMs || after.ctimeMs !== opened.ctimeMs) return null;
+    return { text: buffer.toString("utf8", 0, offset), mtime: opened.mtime };
+  } catch {
+    return null;
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
+async function readBoardActivitySummary(directory: string): Promise<BoardActivitySummary> {
+  const raw = await readBoundedActivityFile(directory, MAX_ACTIVITY_SUMMARY_BYTES);
+  if (!raw) return { runningMembers: 0 };
+  try {
+    const parsed: unknown = JSON.parse(raw.text);
     if (!isJsonObject(parsed)) return { runningMembers: 0 };
     const leadConversationId = typeof parsed.lead_conversation_id === "string"
       && ACTIVITY_UUID_PATTERN.test(parsed.lead_conversation_id)
@@ -329,7 +346,7 @@ async function readBoardActivitySummary(directory: string): Promise<BoardActivit
     }
     const updatedAt = Number.isFinite(latestMs)
       ? new Date(latestMs).toISOString()
-      : opened.mtime.toISOString();
+      : raw.mtime.toISOString();
     return {
       ...(leadConversationId === undefined ? {} : { leadConversationId }),
       runningMembers,
@@ -337,8 +354,6 @@ async function readBoardActivitySummary(directory: string): Promise<BoardActivit
     };
   } catch {
     return { runningMembers: 0 };
-  } finally {
-    await handle.close().catch(() => undefined);
   }
 }
 
@@ -386,13 +401,16 @@ async function summarizeBoard(
   workspaceRoot: string,
   directory: string,
   boardId: string,
+  includeArchived: boolean,
 ): Promise<AvailableBoard | null> {
   try {
     if (!(await lstat(directory)).isDirectory()) return null;
+    // Hidden archived boards don't need their journal replayed or activity read.
+    if (!includeArchived && (await readArchiveMarker(directory)) !== null) return null;
     const [counts, activitySummary, marker] = await Promise.all([
       readBoardTaskCounts(directory, boardId),
       readBoardActivitySummary(directory),
-      readArchiveMarker(directory),
+      includeArchived ? readArchiveMarker(directory) : null,
     ]);
     if (counts === null) return null;
     const updatedAt = activitySummary.updatedAt && activitySummary.updatedAt > counts.updatedAt
@@ -445,9 +463,8 @@ export async function scanWorkspaceBoards(
         if (!(error instanceof TeamError)) throw error;
         continue;
       }
-      const board = await summarizeBoard(workspaceRoot, join(directory.path, entry.name), boardId);
+      const board = await summarizeBoard(workspaceRoot, join(directory.path, entry.name), boardId, includeArchived);
       if (board === null) continue;
-      if (board.archived === true && !includeArchived) continue;
       boards.push(board);
     }
   } catch { /* Return the valid boards discovered before a directory error. */ }
@@ -601,6 +618,67 @@ export async function unarchiveBoardIfArchived(
       await archiveBoard(board.workspaceRoot, board.stateDir, board.boardId, false);
     }
   } catch { /* Best-effort; never undo committed work. */ }
+}
+
+// Match the persisted member ID and timestamp bounds in activity.ts without normalizing them.
+const ACTIVITY_MEMBER_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u;
+
+function isActivityTimestamp(value: unknown): boolean {
+  return typeof value === "string" && value.length <= 64 && Number.isFinite(Date.parse(value));
+}
+
+/** Checks persisted members, not their refreshed or truncated display projection. */
+function activityBlocksCleanup(text: string, boardId: string): boolean {
+  let document: unknown;
+  try {
+    document = JSON.parse(text);
+  } catch {
+    return true;
+  }
+  if (!isJsonObject(document) || (Object.hasOwn(document, "board_id") && document.board_id !== boardId)) return true;
+  if (!Object.hasOwn(document, "members")) return false;
+  if (!Array.isArray(document.members)) return true;
+  for (const member of document.members) {
+    if (!isJsonObject(member)
+      || typeof member.member_id !== "string" || !ACTIVITY_MEMBER_ID_PATTERN.test(member.member_id)
+      || typeof member.label !== "string" || member.label.length === 0 || member.label.length > 128
+      || (member.kind !== "lead" && member.kind !== "native" && member.kind !== "external")
+      || (member.role !== "lead" && member.role !== "worker" && member.role !== "reviewer")
+      || !isActivityState(member.state) || !isActivityTimestamp(member.state_at)
+      || !isActivityTimestamp(member.updated_at) || !Array.isArray(member.logs)) return true;
+    // A genuine idle or blocked member has not exited; only terminal states allow cleanup.
+    if (member.state !== "completed" && member.state !== "error") return true;
+  }
+  return false;
+}
+
+/** Protects a finished board unless its activity and peer runtimes allow cleanup. */
+export async function shouldSkipBoardCleanup(options: {
+  workspaceRoot: string;
+  stateDir: string;
+  boardId: string;
+  boardDir: string;
+  home?: string;
+  signal: AbortSignal;
+}): Promise<boolean> {
+  const { workspaceRoot, stateDir, boardId, boardDir, home, signal } = options;
+  // Keep the directory checks independent of the leaf-file safety checks.
+  const directory = await resolveBoardDirectory(workspaceRoot, stateDir, boardId).catch(() => null);
+  if (directory === null || relative(directory, boardDir) !== "") return true;
+  const activity = await readBoundedActivityFile(directory, MAX_ACTIVITY_BYTES);
+  if (activity === null || (activity !== undefined && activityBlocksCleanup(activity.text, boardId))) return true;
+
+  const live = await probeRuntimeCapabilities({
+    workspaceRoot, boardId, stateDir, signal, ...(home === undefined ? {} : { home }),
+  });
+  if (live.reason === "ambiguous" || live.reason === "capability_mismatch") return true;
+  // An in-scope live descriptor that couldn't report capabilities isn't proof
+  // of inactivity. Ignore out-of-scope peers and allow the normal no-peer case.
+  if (live.candidates?.some(candidate => candidate.capabilitySupported === false
+    && (candidate.workspaceRoot === undefined || sameWorkspace(resolve(candidate.workspaceRoot), resolve(workspaceRoot)))
+    && (candidate.stateDir === undefined
+      || sameStateDir(candidate.workspaceRoot ?? workspaceRoot, candidate.stateDir, workspaceRoot, stateDir)))) return true;
+  return live.board?.members.some(member => member.status === "running" || member.status === "idle" || member.status === "blocked") === true;
 }
 
 /**

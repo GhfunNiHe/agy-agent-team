@@ -43,14 +43,13 @@ import {
   fstatSync,
   lstatSync,
   openSync,
-  readSync,
   realpathSync,
   statSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { TeamError } from "../types.js";
-import { RUNTIME_POLICY_DEFAULTS } from "../runtime-policy.js";
+import { createConfigParseCache, readConfigBytes, RUNTIME_POLICY_DEFAULTS, sameConfigVersion } from "../runtime-policy.js";
 import { isLoopbackHost } from "./configured-json.js";
 import { EXTERNAL_PROTOCOLS as PROTOCOLS, type ExternalProtocol } from "./protocols.js";
 
@@ -360,7 +359,7 @@ function defaultGlobalConfigPath(): string {
   if (home.length === 0) {
     fail("cannot resolve the global models config path: home directory is empty");
   }
-  return join(home, ...GLOBAL_CONFIG_SEGMENTS);
+  return resolve(home, ...GLOBAL_CONFIG_SEGMENTS);
 }
 
 /** Opening a workspace config with O_NOFOLLOW where the platform supports it. */
@@ -372,7 +371,7 @@ const O_NOFOLLOW: number =
  * <workspace>/.agent-team/models.json. A symbolic link, or a symlinked .agent-team
  * directory, would otherwise let a workspace load a file from outside the workspace.
  */
-function assertContainedConfigPath(filePath: string, root: string, label: ConfigLayer): void {
+function assertContainedConfigPath(filePath: string, root: string, label: ConfigLayer): string {
   let canonical: string;
   try {
     canonical = realpathSync(filePath);
@@ -400,25 +399,37 @@ function assertContainedConfigPath(filePath: string, root: string, label: Config
       path: filePath,
     });
   }
+  return canonical;
 }
 
-/**
- * Reads one models config file and returns its parsed JSON document, or undefined
- * when the file does not exist.
- *
- * The file is opened once and read from that descriptor, so the checks and the bytes
- * that are parsed cannot disagree about which file was inspected:
- *
- *   - a workspace file must be a regular file, not a symbolic link and not a
- *     hardlink (link count 1), and it must resolve to
- *     <workspace>/.agent-team/models.json;
- *   - at most MAX_CONFIG_BYTES are read, whatever the file claims about its size.
- */
-function readConfigDocument(filePath: string, label: ConfigLayer, containmentRoot?: string): unknown {
+interface ModelFile {
+  readonly document: unknown;
+  readonly entries: ReadonlyMap<string, ParsedEntry>;
+}
+
+const cachedModelFile = createConfigParseCache<ModelFile>();
+
+/** Open and recheck the file even on a hit; only the successful file-local parse is reused. */
+function readConfigDocument(filePath: string, label: ConfigLayer, containmentRoot?: string): ModelFile | undefined {
+  return cachedModelFile(`${label}:${filePath}`, () => readModelFileBytes(filePath, label, containmentRoot), (body) => {
+    const text = body.charCodeAt(0) === 0xfeff ? body.slice(1) : body;
+    let document: unknown = {};
+    if (text.trim().length !== 0) {
+      try {
+        document = JSON.parse(text) as unknown;
+      } catch (error) {
+        throw invalidJsonError(label, filePath, text, error);
+      }
+    }
+    return { document, entries: parseConfigDocument(document, label, filePath) };
+  });
+}
+
+function readModelFileBytes(filePath: string, label: ConfigLayer, containmentRoot?: string) {
   const isWorkspace = containmentRoot !== undefined;
   let linkStats;
   try {
-    linkStats = lstatSync(filePath, { throwIfNoEntry: false });
+    linkStats = lstatSync(filePath, { bigint: true, throwIfNoEntry: false });
   } catch (error) {
     if (isMissingPathError(error)) return undefined;
     fail(`${label} models config path could not be inspected`, {
@@ -428,15 +439,17 @@ function readConfigDocument(filePath: string, label: ConfigLayer, containmentRoo
     });
   }
   if (linkStats === undefined) return undefined;
-  if (isWorkspace && linkStats.isSymbolicLink()) {
+  const isLink = linkStats.isSymbolicLink();
+  if (isWorkspace && isLink) {
     fail(`${label} models config must not be a symbolic link`, {
       field: `${label}_models_config`,
       path: filePath,
     });
   }
-  let descriptor = -1;
+  let descriptor: number;
   try {
-    descriptor = openSync(filePath, fsConstants.O_RDONLY | (isWorkspace ? O_NOFOLLOW : 0));
+    const nonblock = process.platform === "win32" ? 0 : fsConstants.O_NONBLOCK;
+    descriptor = openSync(filePath, fsConstants.O_RDONLY | nonblock | (isWorkspace ? O_NOFOLLOW : 0));
   } catch (error) {
     if (isMissingPathError(error)) return undefined;
     fail(`${label} models config could not be opened`, {
@@ -446,7 +459,7 @@ function readConfigDocument(filePath: string, label: ConfigLayer, containmentRoo
     });
   }
   try {
-    const stats = fstatSync(descriptor);
+    const stats = fstatSync(descriptor, { bigint: true });
     if (!stats.isFile()) {
       fail(`${label} models config path is not a regular file`, {
         field: `${label}_models_config`,
@@ -457,41 +470,33 @@ function readConfigDocument(filePath: string, label: ConfigLayer, containmentRoo
       fail(`${label} models config is larger than ${MAX_CONFIG_BYTES} bytes`, {
         field: `${label}_models_config`,
         path: filePath,
-        size: stats.size,
+        size: Number(stats.size),
       });
     }
-    if (isWorkspace && stats.nlink !== 1) {
+    if (isWorkspace && stats.nlink !== 1n) {
       fail(`${label} models config must not be a hardlink`, {
         field: `${label}_models_config`,
         path: filePath,
       });
     }
-    if (containmentRoot !== undefined) assertContainedConfigPath(filePath, containmentRoot, label);
-    const buffer = Buffer.allocUnsafe(MAX_CONFIG_BYTES + 1);
-    let bytesRead: number;
-    try {
-      bytesRead = readSync(descriptor, buffer, 0, buffer.length, 0);
-    } catch (error) {
-      fail(`${label} models config could not be read`, {
-        field: `${label}_models_config`,
-        path: filePath,
-        code: errorCode(error),
+    let canonical: string | undefined;
+    if (containmentRoot !== undefined) {
+      canonical = assertContainedConfigPath(filePath, containmentRoot, label);
+    } else if (!isLink && linkStats.isFile() && stats.nlink === 1n) {
+      // Global links are supported, but never reused as stable file snapshots.
+      try {
+        const resolved = realpathSync(filePath);
+        if (process.platform === "win32" ? resolved.toLowerCase() === filePath.toLowerCase() : resolved === filePath) {
+          canonical = resolved;
+        }
+      } catch { /* Do not cache a global file whose canonical path is unknown. */ }
+    }
+    if (!isLink && !sameConfigVersion(linkStats, stats)) {
+      fail(`${label} models config changed while it was being opened`, {
+        field: `${label}_models_config`, path: filePath,
       });
     }
-    if (bytesRead > MAX_CONFIG_BYTES) {
-      fail(`${label} models config is larger than ${MAX_CONFIG_BYTES} bytes`, {
-        field: `${label}_models_config`,
-        path: filePath,
-      });
-    }
-    let text = buffer.subarray(0, bytesRead).toString("utf8");
-    if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
-    if (text.trim().length === 0) return {};
-    try {
-      return JSON.parse(text) as unknown;
-    } catch (error) {
-      throw invalidJsonError(label, filePath, text, error);
-    }
+    return readConfigBytes(descriptor, stats, canonical);
   } catch (error) {
     if (error instanceof TeamError) throw error;
     fail(`${label} models config could not be read`, {
@@ -1171,20 +1176,16 @@ export function loadModelRegistry(
     options.globalConfigPath === undefined ? defaultGlobalConfigPath() : normalizeConfigPathOption(options.globalConfigPath);
   const workspacePath = join(root, ...WORKSPACE_CONFIG_SEGMENTS);
 
-  const globalDocument = readConfigDocument(globalPath, "global");
+  const globalFile = readConfigDocument(globalPath, "global");
   // Only the workspace layer is containment-checked: the global path is a caller
   // choice (a test fixture or a portable setup) and is not under the workspace root.
-  const workspaceDocument = readConfigDocument(workspacePath, "workspace", root);
-  const globalEntries =
-    globalDocument === undefined ? new Map<string, ParsedEntry>() : parseConfigDocument(globalDocument, "global", globalPath);
-  const workspaceEntries =
-    workspaceDocument === undefined
-      ? new Map<string, ParsedEntry>()
-      : parseConfigDocument(workspaceDocument, "workspace", workspacePath);
+  const workspaceFile = readConfigDocument(workspacePath, "workspace", root);
+  const globalEntries = globalFile?.entries ?? new Map<string, ParsedEntry>();
+  const workspaceEntries = workspaceFile?.entries ?? new Map<string, ParsedEntry>();
 
   const guard = workspaceModelGuard(
     Array.from(globalEntries, ([alias, entry]) => [alias, entryTarget(entry)] as const),
-    globalProviderTargets(globalDocument),
+    globalProviderTargets(globalFile?.document),
   );
   for (const [alias, entry] of workspaceEntries) guard(entryTarget(entry), alias);
 
@@ -1196,7 +1197,7 @@ export function loadModelRegistry(
     if (entry.apiKeyLiteral !== undefined) secrets.push(entry.apiKeyLiteral);
     if (entry.apiKeyEnv !== undefined) envNames.add(entry.apiKeyEnv);
   }
-  for (const document of [globalDocument, workspaceDocument]) {
+  for (const document of [globalFile?.document, workspaceFile?.document]) {
     const provider = providerCredentials(document);
     for (const secret of provider.secrets) secrets.push(secret);
     for (const name of provider.envNames) envNames.add(name);

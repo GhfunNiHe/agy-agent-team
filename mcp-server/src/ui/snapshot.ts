@@ -243,32 +243,50 @@ function clipIfNeeded(value: string, maxChars: number, maxBytes: number): string
   return clipText(value, maxChars, maxBytes);
 }
 
-function clipText(value: string, maxChars: number, maxBytes: number): string {
-  const collapsed = value
+function collapseText(value: string): string {
+  return value
     .replace(/[\u0000-\u001f\u007f-\u009f]+/gu, " ")
     .replace(/[ \t\u00a0]+/gu, " ")
     .trim();
-  return clipBySize(collapsed, maxChars, maxBytes);
 }
 
-function clipBySize(value: string, maxChars: number, maxBytes: number): string {
-  let output = "";
+function clipText(value: string, maxChars: number, maxBytes: number): string {
+  return clipBySize(collapseText(value), maxChars, maxBytes);
+}
+
+/** Bound by Unicode code points and UTF-8 bytes; only slice at code point boundaries. */
+export function clipBySize(value: string, maxChars: number, maxBytes: number): string {
+  // A UTF-16 code unit costs at most three UTF-8 bytes (surrogate pairs cost four together).
+  if (value.length <= maxChars && value.length * 3 <= maxBytes) return value;
+  const marker = "...".slice(0, Math.max(0, maxBytes));
+  const prefixBytes = maxBytes - marker.length;
+  let offset = 0;
   let chars = 0;
   let bytes = 0;
-  for (const char of value) {
-    if (chars >= maxChars) break;
-    const size = Buffer.byteLength(char, "utf8");
-    if (bytes + size > maxBytes) break;
-    output += char;
+  let prefixEnd = 0;
+  while (offset < value.length) {
+    const code = value.codePointAt(offset)!;
+    const size = code <= 0x7f ? 1 : code <= 0x7ff ? 2 : code <= 0xffff ? 3 : 4;
+    if (chars >= maxChars || bytes + size > maxBytes) return value.slice(0, prefixEnd) + marker;
+    offset += size === 4 ? 2 : 1;
     chars += 1;
     bytes += size;
+    if (bytes <= prefixBytes) prefixEnd = offset;
   }
-  return output.length < value.length ? output + "..." : output;
+  return value;
+}
+
+function safeRedact(value: string, redact: Redactor): string {
+  try {
+    const safe: unknown = redact(value);
+    if (typeof safe === "string") return safe;
+  } catch { /* The configured redactor is best effort. */ }
+  return conservativeRedact(value);
 }
 
 /** Preserve Markdown line breaks, tabs and indentation. Redact before taking a prefix. */
 function markdownText(value: string, redact: Redactor): string {
-  return redact(value).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/gu, " ");
+  return safeRedact(value, redact).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/gu, " ");
 }
 
 function markdownPreview(value: string, redact: Redactor): string {
@@ -327,15 +345,8 @@ function redactText(
   maxChars: number,
   maxBytes: number,
 ): string {
-  let redacted: string;
-  try {
-    redacted = redact(value);
-  } catch {
-    redacted = conservativeRedact(value);
-  }
-  if (typeof redacted !== "string") redacted = "";
-  const clipped = clipText(redacted, maxChars, maxBytes);
-  return clipped.length > 0 ? clipped : clipText(conservativeRedact(value), maxChars, maxBytes);
+  const collapsed = collapseText(safeRedact(value, redact));
+  return clipBySize(collapsed || collapseText(conservativeRedact(value)), maxChars, maxBytes);
 }
 
 /**
@@ -349,15 +360,9 @@ function boundedPreviewText(
   maxBytes: number,
 ): { text: string; omitted: boolean } {
   if (typeof value !== "string") return { text: "", omitted: true };
-  let redacted: unknown = value;
-  try {
-    redacted = redact(value);
-  } catch {
-    redacted = conservativeRedact(value);
-  }
-  const safe = typeof redacted === "string" ? redacted : conservativeRedact(value);
-  const omitted = safe.length > maxChars || Buffer.byteLength(safe, "utf8") > maxBytes;
-  return { text: redactText(value, redact, maxChars, maxBytes), omitted };
+  const collapsed = collapseText(safeRedact(value, redact)) || collapseText(conservativeRedact(value));
+  const text = clipBySize(collapsed, maxChars, maxBytes);
+  return { text, omitted: text !== collapsed };
 }
 
 function isoOrNull(value: unknown): string | null {

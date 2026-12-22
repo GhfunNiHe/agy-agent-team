@@ -5,11 +5,12 @@
  * redirected before the bridge reads global avatar locations. No real board,
  * config, models, or backup files are touched.
  */
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { ACTIVITY_FILE_NAME, updateBoardActivity } from '../src/activity.js';
+import { ACTIVITY_COMPLETED_MS, ACTIVITY_FILE_NAME, MAX_ACTIVITY_BYTES, MAX_ACTIVITY_MEMBERS, updateBoardActivity } from '../src/activity.js';
+import { startRuntimeControlServer } from '../src/runtime-control.js';
 import { createSidecarWebBridge } from '../src/sidecar-web-bridge.js';
 import type { SidecarWebBridge } from '../src/sidecar-web-bridge.js';
 import { TaskBoard } from '../src/task-board.js';
@@ -61,7 +62,7 @@ async function createCompletedBoard(workspace: string, boardId: string): Promise
 }
 
 async function addExternalMember(workspace: string, boardId: string, memberId: string, state: ExternalMemberState): Promise<void> {
-  const at = new Date().toISOString();
+  const at = new Date(Date.now() - 2 * ACTIVITY_COMPLETED_MS).toISOString();
   await updateBoardActivity({ workspaceRoot: workspace, stateDir: STATE_DIR, boardId }, (document) => {
     document.members.push({
       member_id: memberId,
@@ -94,19 +95,74 @@ afterAll(() => {
 });
 
 describe('E2-4 sidecar board cleanup', () => {
-  it('skips only the finished board whose activity cannot be read', async () => {
+  it('skips unsafe or malformed raw activity without a peer, but archives other finished boards', async () => {
     const workspace = makeWorkspace('uncertain-');
     const bridge = makeBridge(workspace);
     try {
-      await createCompletedBoard(workspace, 'uncertain');
-      await createCompletedBoard(workspace, 'finished');
-      writeFileSync(join(workspace, STATE_DIR, 'uncertain', ACTIVITY_FILE_NAME), '{');
+      const at = new Date().toISOString();
+      const member = {
+        member_id: 'ext:worker', label: 'Worker', kind: 'external', role: 'worker',
+        state: 'completed', state_at: at, updated_at: at, logs: [],
+      };
+      const invalidActivity = {
+        'invalid-json': '{',
+        'invalid-root': '[]',
+        'invalid-members': '{"members":null}',
+        'invalid-member': '{"members":[[]]}',
+        'missing-member-id': '{"members":[{"kind":"external","state":"coding"}]}',
+        'invalid-member-id': JSON.stringify({ members: [{ ...member, member_id: 'not an id' }] }),
+        'invalid-kind': JSON.stringify({ members: [{ ...member, kind: 'unknown' }] }),
+        'invalid-role': JSON.stringify({ members: [{ ...member, role: 'unknown' }] }),
+        'invalid-state': JSON.stringify({ members: [{ ...member, state: 'unknown' }] }),
+        'invalid-tail': JSON.stringify({ members: [
+          ...Array.from({ length: MAX_ACTIVITY_MEMBERS }, (_, i) => ({ ...member, member_id: `ext:worker-${i}` })),
+          { ...member, state_at: 'invalid' },
+        ] }),
+        'oversize': '{"members":[]}' + ' '.repeat(MAX_ACTIVITY_BYTES),
+      };
+      const kept = [...Object.keys(invalidActivity), 'non-regular', 'hard-linked'];
+      const archived = ['finished', 'no-members'];
+      for (const boardId of [...kept, ...archived]) await createCompletedBoard(workspace, boardId);
+      const activityPath = (boardId: string) => join(workspace, STATE_DIR, boardId, ACTIVITY_FILE_NAME);
+      for (const [boardId, content] of Object.entries(invalidActivity)) writeFileSync(activityPath(boardId), content);
+      mkdirSync(activityPath('non-regular'));
+      const shared = join(workspace, 'shared-activity.json');
+      writeFileSync(shared, '{"members":[]}');
+      linkSync(shared, activityPath('hard-linked'));
+      writeFileSync(activityPath('no-members'), '{}');
+
       const result = await bridge.handleTool('team_ui_boards_cleanup', { workspace_root: workspace }, { workspaceRoots: [workspace] });
-      expect(result.skipped).toEqual(['uncertain']);
-      expect(result.archived).toEqual(['finished']);
-      expect(existsSync(join(workspace, STATE_DIR, 'uncertain', 'archive.json'))).toBe(false);
+      expect(stringList(result.skipped).sort()).toEqual(kept.sort());
+      expect(stringList(result.archived).sort()).toEqual(archived.sort());
+      for (const boardId of kept) expect(existsSync(join(workspace, STATE_DIR, boardId, 'archive.json'))).toBe(false);
+      for (const boardId of archived) expect(existsSync(join(workspace, STATE_DIR, boardId, 'archive.json'))).toBe(true);
     } finally {
       await bridge.close();
+    }
+  });
+
+  it('skips a board when multiple live runtimes claim it with conflicting member evidence', async () => {
+    const workspace = makeWorkspace('conflicting-');
+    const bridge = makeBridge(workspace);
+    const peers: Awaited<ReturnType<typeof startRuntimeControlServer>>[] = [];
+    try {
+      await createCompletedBoard(workspace, 'conflicting');
+      await createCompletedBoard(workspace, 'finished');
+      for (const status of ['error', 'killed']) {
+        peers.push(await startRuntimeControlServer({
+          home: SESSION_HOME, workspaceRoot: workspace, stateDir: STATE_DIR, version: '1.0.0',
+          handler: async () => ({}),
+          describe: ({ boardId }) => boardId === 'conflicting' ? {
+            board_id: boardId, workspace_root: workspace, members: [{ member_id: 'ext:peer', status }],
+          } : undefined,
+        }));
+      }
+      const result = await bridge.handleTool('team_ui_boards_cleanup', { workspace_root: workspace }, { workspaceRoots: [workspace] });
+      expect(result.skipped).toEqual(['conflicting']);
+      expect(result.archived).toEqual(['finished']);
+      expect(existsSync(join(workspace, STATE_DIR, 'conflicting', 'archive.json'))).toBe(false);
+    } finally {
+      await Promise.all([...peers.map(peer => peer.close()), bridge.close()]);
     }
   });
 

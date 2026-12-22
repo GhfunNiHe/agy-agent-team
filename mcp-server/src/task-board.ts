@@ -55,6 +55,7 @@ import {
   normalizeReplacementArtifactPaths,
   appendArtifactHistory,
   buildArtifactHistoryEntry,
+  createTaskViewIndex,
   mergeArtifactPaths,
   recordArtifactSources,
   normalizeMaxReviewRounds,
@@ -67,6 +68,7 @@ import {
   taskReady,
   toCompactTaskView,
   toDeletedTaskReceipt,
+  toIndexedCompactTaskView,
   toPlanView,
 } from "./task-view.js";
 
@@ -681,8 +683,9 @@ export class TaskBoard {
         ? undefined
         : filtered.filter((task) => taskIdNumber(task.id) > afterTaskNumber);
       const page = remaining === undefined ? filtered.slice(cursor, cursor + limit) : remaining.slice(0, limit);
+      const index = createTaskViewIndex(allTasks);
       const views = page.map((task) => {
-        const view = toCompactTaskView(task, allTasks, { includeDescription: false });
+        const view = toIndexedCompactTaskView(task, index);
         // Keep the legacy output and omit only a duplicate author note on list pages.
         if (view.author_output && (view.output === view.author_output || view.output?.startsWith(view.author_output + "\n"))) {
           delete view.author_output;
@@ -1505,6 +1508,7 @@ export class TaskBoard {
   async readSnapshot(): Promise<TaskBoardSnapshot> {
     return this.journal.transact((tx) => {
       const allTasks = [...tx.tasks.values()];
+      const index = createTaskViewIndex(allTasks);
       let updatedAt: string | null = null;
       for (const task of allTasks) {
         if (task.status === "deleted") continue;
@@ -1517,7 +1521,7 @@ export class TaskBoard {
         .filter((task) => task.status !== "deleted")
         .sort((left, right) => taskIdNumber(left.id) - taskIdNumber(right.id))
         .map((task) => ({
-          ...toCompactTaskView(task, allTasks, { includeDescription: false }),
+          ...toIndexedCompactTaskView(task, index),
           updated_at: task.updatedAt,
         }));
       return {

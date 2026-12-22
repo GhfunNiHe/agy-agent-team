@@ -801,7 +801,9 @@ export function registerUiTools(context: ToolContext) {
           }
           if (args.task_list) {
             const { readTaskListPage } = await import('../ui/snapshot.js');
-            return uiResult(await readTaskListPage(board, args.task_list, context.providerEnv));
+            const page = await readTaskListPage(board, args.task_list, context.providerEnv);
+            const { task_id, revision, field, offset, total, items } = page;
+            return uiResult(page, { text: { task_id, revision, field, offset, total, item_count: items.length } });
           }
           const [snapshot, marker] = await Promise.all([
             makeUiSnapshot(board, true),
@@ -869,7 +871,7 @@ export function registerUiTools(context: ToolContext) {
         const { view_token } = validateExternal(uiBoundArgs, rawArgs);
         const board = requireView(view_token);
         assertActive(signal);
-        const { cleanupCompletedBoards } = await import('../ui/board-recovery.js');
+        const { cleanupCompletedBoards, shouldSkipBoardCleanup } = await import('../ui/board-recovery.js');
         let active: Set<string> | undefined;
         if (context.currentRuntime !== undefined) {
           try {
@@ -878,8 +880,9 @@ export function registerUiTools(context: ToolContext) {
             active = undefined;
           }
         }
-        const result = await cleanupCompletedBoards(board.workspaceRoot, board.stateDir, signal, active);
-        return uiResult({ ...result });
+        const result = await cleanupCompletedBoards(board.workspaceRoot, board.stateDir, signal, active, (boardId, boardDir) =>
+          shouldSkipBoardCleanup({ workspaceRoot: board.workspaceRoot, stateDir: board.stateDir, boardId, boardDir, signal }));
+        return uiResult({ ...result }, { text: { archived_count: result.archived.length, skipped_count: result.skipped.length } });
       }
       case 'team_ui_member_transcript': {
         const args = validateExternal(uiTranscriptArgs, rawArgs);
@@ -914,7 +917,8 @@ export function registerUiTools(context: ToolContext) {
       case 'team_ui_runtime_policy_get': {
         const args = validateExternal(uiScopeArgs, rawArgs);
         const board = requireView(args.view_token);
-        return uiResult({ ...loadRuntimePolicySettings(args.scope, board.workspaceRoot) });
+        const policy = loadRuntimePolicySettings(args.scope, board.workspaceRoot);
+        return uiResult({ ...policy }, { text: { scope: policy.scope, model_policy_count: Object.keys(policy.modelPolicies).length } });
       }
       case 'team_ui_runtime_policy_save': {
         const args = validateExternal(uiRuntimePolicySaveArgs, rawArgs);
@@ -928,7 +932,7 @@ export function registerUiTools(context: ToolContext) {
             ? {}
             : { modelPolicies: args.modelPolicies as Record<string, RuntimePolicyPatch | null> }),
         });
-        return uiResult({ ...saved });
+        return uiResult({ ...saved }, { text: { scope: saved.scope, model_policy_count: Object.keys(saved.modelPolicies).length } });
       }
       case 'team_ui_doctor': {
         const { view_token } = validateExternal(uiBoundArgs, rawArgs);

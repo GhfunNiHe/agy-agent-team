@@ -882,6 +882,57 @@ describe('Antigravity stdio MCP task board', () => {
     30_000,
   );
 
+  it('returns complete task list pages in structured content and only page metadata in text', async () => {
+    const { workspace, session } = await newSession();
+    const board = { workspace_root: workspace, board_id: 'paged-task' };
+    const client = await connect({ home: session, roots: [workspace], uiHost: true });
+    const scopes = Array.from({ length: 34 }, (_, i) => `src/module-${i}/${'nested/'.repeat(12)}file.ts`);
+    expect(await call(client, 'team_task_create', { ...board, ...task, write_scopes: scopes }))
+      .toMatchObject({ error: false, body: { id: 'task-1', revision: 1 } });
+    const opened = await client.callTool({ name: 'team_ui_open', arguments: board });
+    const view_token = opened._meta?.view_token;
+    expect(view_token).toEqual(expect.any(String));
+    const request = { id: 'task-1', revision: 1, field: 'write_scopes' };
+    for (const offset of [0, 32]) {
+      const result = await client.callTool({
+        name: 'team_ui_get_snapshot', arguments: { view_token, task_list: { ...request, offset } },
+      });
+      const items = scopes.slice(offset, offset + 32);
+      const page = { task_id: request.id, revision: request.revision, field: request.field, offset, total: scopes.length };
+      expect(result.isError).not.toBe(true);
+      expect(result.structuredContent).toEqual({ ...page, items });
+      expect(result.content).toEqual([{ type: 'text', text: JSON.stringify({ ...page, item_count: items.length }) }]);
+    }
+    expect(await call(client, 'team_ui_get_snapshot', { view_token, task_list: { ...request, offset: 32, revision: 2 } }))
+      .toMatchObject({ error: true, body: { error: { code: 'TEAM_TASK_STALE_REVISION' } } });
+  });
+
+  it('keeps scoped runtime policy settings in structured content and summarizes get and save in text', async () => {
+    const { workspace, session } = await newSession();
+    const client = await connect({ home: session, roots: [workspace], uiHost: true });
+    const opened = await client.callTool({ name: 'team_ui_open', arguments: { workspace_root: workspace, board_id: 'policy' } });
+    const view_token = opened._meta?.view_token;
+    expect(view_token).toEqual(expect.any(String));
+    const scoped = { view_token, scope: 'workspace' };
+    const patch = { continueTurnIncrement: 41 };
+    const modelPolicies = { 'fixture/worker': { defaultMaxTurns: 42 } };
+    const saved = await client.callTool({ name: 'team_ui_runtime_policy_save', arguments: { ...scoped, patch, modelPolicies } });
+    const loaded = await client.callTool({ name: 'team_ui_runtime_policy_get', arguments: scoped });
+    for (const result of [saved, loaded]) {
+      expect(result.isError).not.toBe(true);
+      expect(result.structuredContent).toEqual({
+        scope: 'workspace',
+        defaults: expect.objectContaining({ continueTurnIncrement: 30 }),
+        effective: expect.objectContaining(patch),
+        globalPatch: {},
+        workspacePatch: { ...patch, modelPolicies },
+        modelPolicies,
+      });
+      expect(result.content).toEqual([{ type: 'text', text: '{"scope":"workspace","model_policy_count":1}' }]);
+    }
+    expect(loaded.structuredContent).toEqual(saved.structuredContent);
+  });
+
   it('delivers built-in pixel avatars and scoped bindings only to the app view', async () => {
     const { workspace, session } = await newSession();
     await mkdir(join(workspace, '.agent-team'));
@@ -957,9 +1008,11 @@ describe('Antigravity stdio MCP task board', () => {
         claude: { displayMode: 'sprite', rendering: 'smooth' },
         deepseek: { displayMode: 'sprite', rendering: 'smooth', src: expect.stringMatching(/^data:image\/png;base64,/) },
       },
-      nextCursor: expect.any(Number),
     });
-    expect(JSON.stringify(preview.content)).not.toContain('data:image');
+    const avatarKeys = ['claude', 'deepseek', 'gemini', 'grok', 'kimi', 'llama', 'minimax', 'openai', 'qwen', 'zai'];
+    expect(preview.structuredContent).toHaveProperty('avatars', Object.fromEntries(avatarKeys.map(key => [key, expect.any(Object)])));
+    expect(preview.structuredContent).not.toHaveProperty('nextCursor');
+    expect(preview.content).toEqual([{ type: 'text', text: '{"avatars":10}' }]);
     const selected = await appCall('team_ui_avatar_bindings_save', {
       scope: 'workspace', active_pack_id: 'chibi-doll', bindings: { 'model:fixture/echo': 'kimi' },
     });
@@ -1219,6 +1272,27 @@ describe('Antigravity stdio MCP task board', () => {
     expect(await snapshot()).toMatchObject({ board_id: 'first', archived: true });
     expect(await archive({ archived: false })).toMatchObject({ error: false, body: { board_id: 'first', archived: false } });
     expect(await snapshot()).toMatchObject({ board_id: 'first', archived: false });
+  });
+
+  it('returns board cleanup IDs in structured content and only counts in text', async () => {
+    const { workspace, session } = await newSession();
+    const client = await connect({ home: session, roots: [workspace], uiHost: true });
+    const current = { workspace_root: workspace, board_id: 'current' };
+    const finished = { workspace_root: workspace, board_id: 'finished' };
+    for (const board of [current, finished]) {
+      expect(await call(client, 'team_task_create', { ...board, ...task })).toMatchObject({ error: false });
+    }
+    const update = { ...finished, task_id: 'task-1', caller: 'lead', caller_role: 'lead' };
+    expect(await call(client, 'team_task_update', { ...update, action: 'claim', expected_revision: 1 })).toMatchObject({ error: false });
+    expect(await call(client, 'team_task_update', { ...update, action: 'complete', expected_revision: 2, output: 'Done' }))
+      .toMatchObject({ error: false, body: { accepted: true } });
+    const opened = await client.callTool({ name: 'team_ui_open', arguments: current });
+    const view_token = opened._meta?.view_token;
+    expect(view_token).toEqual(expect.any(String));
+    const result = await client.callTool({ name: 'team_ui_boards_cleanup', arguments: { view_token } });
+    expect(result.isError).not.toBe(true);
+    expect(result.structuredContent).toEqual({ archived: ['finished'], skipped: ['current'] });
+    expect(result.content).toEqual([{ type: 'text', text: '{"archived_count":1,"skipped_count":1}' }]);
   });
 
   it('restores an explicitly opened empty board without creating one on bootstrap', async () => {

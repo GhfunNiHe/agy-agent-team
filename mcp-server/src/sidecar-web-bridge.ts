@@ -39,7 +39,7 @@ import type { Redactor } from "./external/config.js";
 import { executionDirectory, scanExecutionSnapshots, type ExecutionSnapshot } from "./external/execution-registry.js";
 import { TranscriptStore } from "./external/transcripts.js";
 import { createWebRedactor, type WebConfigChange, type WebDraft } from "./external/web-config.js";
-import { ACTIVITY_FILE_NAME, ACTIVE_ACTIVITY_STATES, NATIVE_BINDINGS_FILE_NAME, readBoardActivity } from "./activity.js";
+import { ACTIVITY_FILE_NAME, NATIVE_BINDINGS_FILE_NAME, readBoardActivity } from "./activity.js";
 import { PLUGIN_VERSION, type UiNode } from "./ui/contract.js";
 import { applyDoctorFix, runTeamDoctor, type DoctorFixActionId } from "./doctor.js";
 import {
@@ -74,6 +74,7 @@ import {
   rememberBoard,
   sameWorkspace,
   scanWorkspaceBoards,
+  shouldSkipBoardCleanup,
   type AvailableBoard,
 } from "./ui/board-recovery.js";
 import { AVATAR_KEY_PATTERN, AVATAR_PACK_ID_PATTERN, AVATAR_PACK_LIMITS } from "./ui/contract.js";
@@ -1288,21 +1289,8 @@ export function createSidecarWebBridge(options: SidecarWebBridgeOptions = {}): S
           const root = requireRoot(values.workspace_root);
           const signal = signalOf(context);
           // Check only finished candidates, immediately before archiving, without the board menu cap.
-          return plain(await cleanupCompletedBoards(root, stateDir, signal, undefined, async (boardId, boardDir) => {
-            const activity = await readBoardActivity(root, stateDir, boardId);
-            if (activity === null) {
-              // An absent activity file is normal. A damaged or unreadable one cannot establish inactivity.
-              const absent = await lstat(join(boardDir, ACTIVITY_FILE_NAME)).then(
-                () => false, (error: NodeJS.ErrnoException) => error.code === "ENOENT",
-              );
-              if (!absent) return true;
-            } else if (activity.members.some(member => ACTIVE_ACTIVITY_STATES.includes(member.state)
-              || (member.kind === "external" && member.state !== "completed" && member.state !== "error"))) {
-              return true;
-            }
-            const live = await probeRuntimeBoardMembers({ workspaceRoot: root, boardId, stateDir, home, signal });
-            return live.members.some(member => member.status === "running" || member.status === "idle" || member.status === "blocked");
-          }));
+          return plain(await cleanupCompletedBoards(root, stateDir, signal, undefined, (boardId, boardDir) =>
+            shouldSkipBoardCleanup({ workspaceRoot: root, stateDir, boardId, boardDir, home, signal })));
         }
         case "team_ui_models_list":
         case "team_ui_models_save":
