@@ -14,12 +14,13 @@ import { createTranscriptView, renderTranscriptPreview, type TranscriptTab, type
 import { readerSection, readingToggle, refreshReaderCopy, setReaderCopy, updateReadingToggle } from "./reading-mode.js";
 import { createMarkdownElement } from "./markdown.js";
 import { payloadOf, readRecord, readString } from "./snapshot-reader.js";
-import { actionButton, cacheMetrics, chip, compactTokens, effectiveCostUsd, el, formatLogTime, formatUsd, KIND_LABEL, note, section, setText, shortId } from "./view-utils.js";
+import { actionButton, cacheMetrics, chip, compactTokens, copyText, effectiveCostUsd, el, formatLogTime, formatUsd, KIND_LABEL, note, section, setText, shortId } from "./view-utils.js";
 
 
 const MAX_MESSAGE_LENGTH = 500;
 const MAX_RELAY_LENGTH = 500;
 const KILL_ARM_MS = 4_000;
+const NATIVE_CONVERSATION_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu;
 
 
 // DraftStash copies keys verbatim across board switches. Include an incarnation
@@ -104,6 +105,7 @@ export function createMemberView(ctx: ViewContext, actions: {
   let renderedActionNodeId = "";
   let renderedActionGeneration: string | undefined;
   let renderedSession: number | undefined;
+  let nativeLinkMount: { wrap: HTMLElement; composer: HTMLElement; link?: { uri: string; row: HTMLElement } } | undefined;
   const continueControls = new WeakMap<HTMLElement, { increment: number; quick: boolean; revision: number }>();
 
   function memberTarget(node: UiNode) {
@@ -386,14 +388,61 @@ export function createMemberView(ctx: ViewContext, actions: {
     if (input.scrollHeight) input.style.height = input.scrollHeight + 2 + "px";
   }
 
+  function nativeConversationUri(node: UiNode): string | undefined {
+    return node.kind !== "external" && node.conversation_id && NATIVE_CONVERSATION_ID.test(node.conversation_id)
+      ? "conversation://" + node.conversation_id : undefined;
+  }
+
+  // A native binding can change within the lifetime of the same member. Sync
+  // only the row so focus and unsent input in the relay composer are untouched.
+  function syncNativeConversationLink(node: UiNode): void {
+    const mount = nativeLinkMount;
+    if (!mount) return;
+    const uri = state.statusKind === "none" ? nativeConversationUri(node) : undefined;
+    if (mount.link?.uri === uri) return;
+    mount.link?.row.remove();
+    mount.link = undefined;
+    if (!uri) return;
+
+    const row = el("div", "member-quick-row");
+    const link = { uri, row };
+    mount.link = link;
+    const { id } = node;
+    const key = draftKey(node), token = state.token, session = state.sessionGeneration;
+    const current = () => {
+      if (nativeLinkMount !== mount || mount.link !== link || state.destroyed || state.surface !== "member"
+        || state.selectedNodeId !== id || state.token !== token || state.sessionGeneration !== session
+        || state.statusKind !== "none") return false;
+      const live = findNode(id);
+      return !!live && draftKey(live) === key && nativeConversationUri(live) === uri;
+    };
+    const fallback = setReaderCopy(note(""), null, () => t("memberDetail.openNative.manually", { uri }));
+    fallback.hidden = true;
+    fallback.setAttribute("role", "status");
+    const jumpBtn = setReaderCopy(actionButton("", async () => {
+      if (!current()) return;
+      try {
+        if (app?.getHostCapabilities?.()?.openLinks && typeof app.openLink === "function") {
+          const result = await app.openLink({ url: uri });
+          if (result?.isError !== true) return;
+        }
+      } catch { /* Offer the URI instead of sending an unnegotiated host message. */ }
+      if (!current()) return;
+      const copied = await copyText(uri);
+      if (!current()) return;
+      if (copied) showToast(t("memberDetail.openNative.copied"), "ok");
+      else fallback.hidden = false;
+    }, "btn btn-ghost"), null, () => t("memberDetail.buildNodeActions.jumpBtn"));
+    jumpBtn.dataset.nativeConversation = "true";
+    row.append(jumpBtn, fallback);
+    mount.wrap.insertBefore(row, mount.composer);
+  }
+
   function buildNodeActions(node: UiNode): HTMLElement {
+    nativeLinkMount = undefined;
     const key = draftKey(node);
     const session = state.sessionGeneration;
     const wrap = el("div", "action-section");
-    if (state.standaloneMember !== null) {
-      wrap.append(setReaderCopy(note(""), null, () => t("memberDetail.buildNodeActions.note")));
-      return wrap;
-    }
     if (state.statusKind !== "none") {
       wrap.append(setReaderCopy(note(""), null, () => t("memberDetail.buildNodeActions.note2")));
       return wrap;
@@ -490,16 +539,6 @@ export function createMemberView(ctx: ViewContext, actions: {
     } else if (external) {
       wrap.append(setReaderCopy(note(""), null, () => t("memberDetail.buildNodeActions.note5")));
     } else {
-      if (node.conversation_id) {
-        const linkRow = el("div", "member-quick-row");
-        const jumpBtn = setReaderCopy(actionButton("", () => {
-          const uri = "conversation://" + node.conversation_id;
-          if (state.sidecarBridge) state.sidecarBridge.openDeepLink(uri);
-          else window.parent?.postMessage({ type: "open-uri", uri }, "*");
-        }, "btn btn-ghost"), null, () => t("memberDetail.buildNodeActions.jumpBtn"));
-        linkRow.append(jumpBtn);
-        wrap.append(linkRow);
-      }
       const composer = el("div", "composer");
       const barRow = el("div", "member-bar-row");
       const input = el("textarea", "member-bar-input");
@@ -515,7 +554,7 @@ export function createMemberView(ctx: ViewContext, actions: {
         resizeComposer(input);
       });
       input.addEventListener("keydown", (event) => {
-        if (event.key === "Enter" && !event.shiftKey && !event.isComposing && canSendHostMessage(app, state.sidecarBridge)) {
+        if (event.key === "Enter" && !event.shiftKey && !event.isComposing && canSendHostMessage(app)) {
           event.preventDefault();
           void relayToLead(node);
         }
@@ -530,6 +569,7 @@ export function createMemberView(ctx: ViewContext, actions: {
       const relayHint = note("");
       relayHint.classList.add("member-relay-hint");
       wrap.append(composer, relayHint);
+      nativeLinkMount = { wrap, composer };
     }
     if (external && node.can_kill) {
       const zone = el("div", "danger-zone");
@@ -556,10 +596,10 @@ export function createMemberView(ctx: ViewContext, actions: {
     const controls = elements.memberActions.querySelectorAll<HTMLElement>(`[${MEMBER_ACTION_ATTR}]`);
     const external = node.kind === "external";
     const runtimeConnected = state.snapshot?.runtime_connected !== false;
-    const interactive = state.standaloneMember === null && state.statusKind === "none";
+    const interactive = state.statusKind === "none";
     const canOperate = interactive && external && runtimeConnected;
     // Host relay works even with no external runtime attached.
-    const hostRelay = canSendHostMessage(app, state.sidecarBridge);
+    const hostRelay = canSendHostMessage(app);
     const canRelay = interactive && (node.kind === "lead" || node.kind === "native") && hostRelay;
     const setDisabled = (action: string, disabled: boolean): void => {
       for (const control of controls) {
@@ -646,7 +686,7 @@ export function createMemberView(ctx: ViewContext, actions: {
   let manualSignature = "";
   function syncMemberWorktree(): void {
     const node = findNode(state.selectedNodeId);
-    const tasks = state.showManualWorktreeMerge && state.standaloneMember === null && node?.kind === "external"
+    const tasks = state.showManualWorktreeMerge && node?.kind === "external"
       ? node.task_ids.map(findTask).filter((task): task is UiTask => task?.owner === node.id) : [];
     const scopeKey = JSON.stringify([state.workspaceRoot ?? "", state.boardId, state.sessionGeneration ?? 0]);
     const selectionKey = scopeKey + ":" + (node?.id ?? "");
@@ -695,6 +735,7 @@ export function createMemberView(ctx: ViewContext, actions: {
   function closeMember(): void {
     manualSignature = "";
     worktree = undefined;
+    nativeLinkMount = undefined;
     resetKillArm();
     resetDetailAvatar();
     disposeTranscript();
@@ -777,19 +818,18 @@ export function createMemberView(ctx: ViewContext, actions: {
 
   function selectLatestMetricTask(taskId: string): void {
     const task = findTask(taskId);
-    if (task && state.standaloneMember === null) selectTask(task);
+    if (task) selectTask(task);
   }
 
   function updateMetrics(node: UiNode, force: boolean, restoreFocus: boolean): void {
     const locale = getLocale();
     const runtimeConnected = state.snapshot?.runtime_connected !== false;
     updateHeadMeta(node, locale, runtimeConnected, force);
-    const standalone = state.standaloneMember !== null;
     const blocked = isBlocked(node);
     const failed = node.state === "error" && !blocked;
     const recoveryReason = blocked || failed ? extractNodeErrorSummary(node) : "";
     const live = runtimeConnected ? node.runtime_live ?? (node.can_continue || node.can_switch_model ? true : undefined) : undefined;
-    const jumps = (blocked || failed) && !standalone ? node.task_ids.slice(0, 2).filter(id => findTask(id)) : [];
+    const jumps = blocked || failed ? node.task_ids.slice(0, 2).filter(id => findTask(id)) : [];
     const current = expanded ? undefined : node.task_ids.find(id => findTask(id)?.status === "in_progress") ?? node.task_ids[0];
     const tasks = (expanded ? node.task_ids : current ? [current] : []).map(id => [id, findTask(id)] as const);
     const logs = expanded ? node.logs.map(log => [log.at, log.state,
@@ -797,7 +837,7 @@ export function createMemberView(ctx: ViewContext, actions: {
     const continuation = node.kind === "external" ? continuationExplanation(node, runtimeConnected) : [];
     const usage = node.usage;
     const showWorktree = node.kind === "external" && Boolean(state.token && state.snapshot?.runtime_connected);
-    const key = JSON.stringify([locale, expanded, standalone, node.kind, blocked, failed, recoveryReason,
+    const key = JSON.stringify([locale, expanded, node.kind, blocked, failed, recoveryReason,
       blocked || failed ? [node.can_message, node.can_continue, live, jumps] : null, showWorktree, continuation,
       usage && [usage.input_tokens, usage.output_tokens, usage.cache_read_tokens, usage.cache_write_tokens, node.cost_usd, node.cost_partial],
       node.task_ids.length, tasks.map(([id, task]) => [id, task?.subject, task?.status]), logs]);
@@ -838,11 +878,9 @@ export function createMemberView(ctx: ViewContext, actions: {
           setReaderCopy(hint, null, () => t("memberDetail.updateMetrics.hintTextContent4"));
         }
         recovery.append(hint);
-        if (state.standaloneMember === null) {
-          const back = setReaderCopy(actionButton("", () => setSurface("main"), "btn btn-ghost"), null, () => t("drawer.detailClose.closeTitle2"));
-          back.dataset.metricKey = "back";
-          rActions.append(back);
-        }
+        const back = setReaderCopy(actionButton("", () => setSurface("main"), "btn btn-ghost"), null, () => t("drawer.detailClose.closeTitle2"));
+        back.dataset.metricKey = "back";
+        rActions.append(back);
       }
       for (const taskId of jumps) {
         const jump = setReaderCopy(actionButton("", () => selectLatestMetricTask(taskId), "btn btn-ghost"), null, () => t("memberDetail.updateMetrics.jump", { taskId: shortId(taskId) }));
@@ -907,7 +945,7 @@ export function createMemberView(ctx: ViewContext, actions: {
         const subjectSpan = el("span", "chip-subject");
         setReaderCopy(subjectSpan, null, () => task ? task.subject : t("drawer.buildTaskDetail.subjectSpanTextContent", { taskId: shortId(taskId) }));
         chipEl.append(idSpan, subjectSpan);
-        chipEl.disabled = !task || state.standaloneMember !== null;
+        chipEl.disabled = !task;
         chipEl.addEventListener("click", () => selectLatestMetricTask(taskId));
         chips.append(chipEl);
       }
@@ -961,38 +999,21 @@ export function createMemberView(ctx: ViewContext, actions: {
 
   function renderMemberView(force = false, localeOnly = false): void {
     if (state.surface !== "member") return;
-    toggle.hidden = state.standaloneMember !== null;
     const node = findNode(state.selectedNodeId);
     if (!node) {
       clearHeadMeta();
-      if (state.standaloneMember !== null) {
-        closeMember();
-        elements.memberMini.replaceChildren();
-        elements.memberMini.hidden = true;
-        elements.memberStatus.hidden = true;
-        elements.memberTabsGroup.hidden = true;
-        elements.memberModel.title = "";
-        elements.memberModel.hidden = false;
-        setText(elements.memberName, state.standaloneMember.memberId);
-        setReaderCopy(elements.memberModel, null, () => t("memberDetail.renderMemberView.setText"));
-        elements.memberOpen.hidden = true;
-        elements.memberBack.hidden = true;
-        elements.memberActions.hidden = true;
-        return;
-      }
       setSurface("main");
       return;
     }
-    elements.memberBack.hidden = state.standaloneMember !== null;
     elements.memberMini.hidden = false;
     elements.memberStatus.hidden = false;
-    if (state.standaloneMember === null && elements.memberShell.hidden) {
+    if (elements.memberShell.hidden) {
       const source = [...elements.graphCanvas.querySelectorAll<HTMLElement>(".node")]
         .find(card => card.dataset.nodeId === node.id) ?? null;
       openSharedTransition(ctx, elements.memberShell, elements.viewMember, source);
     }
     const wasExpanded = expanded;
-    expanded = state.readingExpanded || state.standaloneMember !== null;
+    expanded = state.readingExpanded;
     updateReadingToggle(toggle, state.readingExpanded);
     setText(elements.memberName, node.label);
     const modelText = node.model_alias ?? node.model_name ?? KIND_LABEL[node.kind];
@@ -1002,14 +1023,6 @@ export function createMemberView(ctx: ViewContext, actions: {
     elements.memberModel.title = modelText;
     elements.memberStatus.dataset.state = node.state;
     setText(elements.memberStatusLabel, STATE_LABEL[node.state]);
-    const showPopout = state.sidecarBridge !== null && state.standaloneMember === null && node.kind === "external" && state.boardId !== "";
-    elements.memberOpen.hidden = !showPopout;
-    if (showPopout) {
-      elements.memberOpen.onclick = () => {
-        const url = state.sidecarBridge!.memberStandaloneUrl(state.boardId, node.id, state.workspaceRoot || undefined);
-        window.open(url, "_blank", "noopener,noreferrer");
-      };
-    }
     const hasTranscript = node.kind === "external" && Boolean(state.token);
     const sameNode = renderedActionNodeId === node.id && renderedActionGeneration === node.created_at
       && memberAvatar?.token === state.token && renderedSession === state.sessionGeneration;
@@ -1043,7 +1056,7 @@ export function createMemberView(ctx: ViewContext, actions: {
       (node as UiNode & { reason_i18n?: unknown; block_reason_i18n?: unknown }).reason_i18n,
       (node as UiNode & { block_reason_i18n?: unknown }).block_reason_i18n, node.can_message, node.can_kill, node.can_continue,
       node.can_switch_model, node.model_alias, state.killArmedNodeId, state.statusKind, state.availableModelAliases,
-      state.snapshot?.runtime_connected, state.snapshot?.continue_turn_increment, state.standaloneMember !== null,
+      state.snapshot?.runtime_connected, state.snapshot?.continue_turn_increment,
       node.continue_turn_increment, node.budget_exhausted, node.budget_cost_reason,
     ]);
     const activeEl = document.activeElement;
@@ -1061,6 +1074,7 @@ export function createMemberView(ctx: ViewContext, actions: {
       // Update existing controls now; rebuild any missing controls once focus leaves.
       renderedActionSignature = "";
     }
+    syncNativeConversationLink(node);
     syncActionAvailability(node);
     syncMemberWorktree();
     if (rebuild || expanded !== wasExpanded) {
@@ -1247,8 +1261,8 @@ export function createMemberView(ctx: ViewContext, actions: {
   async function relayToLead(node: UiNode): Promise<void> {
     if (state.destroyed || state.statusKind !== "none" || state.relaySending) return;
     const live = findNode(node.id);
-    if (!live || live.kind === "external" || live.created_at !== node.created_at || state.standaloneMember !== null) return;
-    if (!canSendHostMessage(app, state.sidecarBridge)) return;
+    if (!live || live.kind === "external" || live.created_at !== node.created_at) return;
+    if (!canSendHostMessage(app)) return;
     const token = state.token;
     if (!token) return;
     const key = draftKey(node);
@@ -1271,7 +1285,7 @@ export function createMemberView(ctx: ViewContext, actions: {
     let sentOk = false;
     try {
       const text = t("memberDetail.relayPrompt", { member: node.label, draft: draft.slice(0, MAX_RELAY_LENGTH) });
-      if (!await deliverHostMessage(app, state.sidecarBridge, text)) throw new Error("unavailable");
+      if (!await deliverHostMessage(app, text)) throw new Error("unavailable");
       sentOk = true;
       if (state.destroyed || !sameMember()) return;
       showToast(t("memberDetail.relayToLead.showToast2"), "ok");

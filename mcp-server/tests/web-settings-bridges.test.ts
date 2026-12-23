@@ -3,7 +3,6 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createSidecarWebBridge } from '../src/sidecar-web-bridge.js';
 import { createToolContext } from '../src/tools/context.js';
 import { registerUiTools } from '../src/tools/ui-tools.js';
 
@@ -48,23 +47,21 @@ function fixture() {
   return { home, workspace, env, file, original, access };
 }
 
-describe('Web settings bridge credential authorization (no transport)', () => {
-  it.each(['MCP Apps', 'Sidecar'] as const)('%s cannot turn its global scope selection into authorization', async (entry) => {
+describe('MCP App Web settings credential authorization', () => {
+  it('cannot turn a global scope selection into authorization', async () => {
     const f = fixture();
     const server = new Server({ name: 'web-bridge-test', version: '1' });
     vi.spyOn(server, 'getClientCapabilities').mockReturnValue({ extensions: { 'io.modelcontextprotocol/ui': {} } });
     const context = createToolContext(server, false);
     const { dispatchUiTool } = registerUiTools({ ...context, providerEnv: f.env });
-    const sidecar = createSidecarWebBridge({ home: f.home, env: f.env });
     const signal = new AbortController().signal;
     try {
       const rootArgs = { workspace_root: f.workspace };
-      const opened = entry === 'MCP Apps' ? await dispatchUiTool('team_ui_open', rootArgs, signal) : undefined;
+      const opened = await dispatchUiTool('team_ui_open', rootArgs, signal);
       const token = opened?._meta?.view_token;
-      if (entry === 'MCP Apps') expect(typeof token).toBe('string');
+      expect(typeof token).toBe('string');
       const call = async (suffix: string, args: Record<string, unknown>) => {
         const name = 'team_ui_web_config_' + suffix;
-        if (entry === 'Sidecar') return sidecar.handleTool(name, { ...rootArgs, scope: 'global', ...args });
         const result = await dispatchUiTool(name, { view_token: token, scope: 'global', ...args }, signal);
         expect(result.isError).not.toBe(true);
         expect(result.content).toEqual([{ type: 'text', text: JSON.stringify(result.structuredContent) }]);
@@ -89,7 +86,6 @@ describe('Web settings bridge credential authorization (no transport)', () => {
       await expect(call('test', { draft: DRAFT })).resolves.toEqual({ ok: true, count: 1 });
       expect(wire.mock.calls.at(-1)?.[1]?.headers).toEqual({ Authorization: `Bearer ${SECRET}` });
     } finally {
-      await sidecar.close();
       await context.closeBoards();
       await server.close();
     }

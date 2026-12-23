@@ -12,7 +12,6 @@
 .member-head { flex-wrap: wrap; }
 #member-shell .member-head .member-id { min-width: 4em; }
 .member-head .member-tabs { order: 1; }
-.member-head .member-open { order: 2; }
 .member-head .reading-toggle, .member-head .member-back { flex: none; }
 .member-art { display: inline-flex; flex: none; align-items: center; gap: 4px; }
 .member-art .detail-portrait-toggle[aria-pressed="true"] { border-color: var(--gold); }

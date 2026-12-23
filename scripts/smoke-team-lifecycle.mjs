@@ -8,7 +8,6 @@ import { randomUUID } from "node:crypto";
 import { once, EventEmitter } from "node:events";
 import { mkdir, mkdtemp, readFile, realpath, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
-import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, parse } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -114,7 +113,10 @@ const client = new Client({ name: "local-team-lifecycle", version: "1" }, {
 });
 client.setRequestHandler(ListRootsRequestSchema, () => ({ roots: [{ uri: pathToFileURL(workspace).href }] }));
 const drive = parse(home).root.slice(0, 2);
-const observer = new Client({ name: "independent-reader", version: "1" });
+const observer = new Client({ name: "independent-reader", version: "1" }, {
+  capabilities: { roots: {}, extensions: { "io.modelcontextprotocol/ui": {} } },
+});
+observer.setRequestHandler(ListRootsRequestSchema, () => ({ roots: [{ uri: pathToFileURL(workspace).href }] }));
 const launch = {
   command: process.execPath, args: [join(project, "dist", "mcp-server", "index.js")], cwd: workspace,
   env: {
@@ -126,8 +128,8 @@ const launch = {
 const transport = new StdioClientTransport(launch);
 const observerTransport = new StdioClientTransport(launch);
 
-async function tool(name, args, expectedError) {
-  const result = await client.callTool({ name, arguments: args }, undefined, { timeout: 8_000 });
+async function tool(name, args, expectedError, peer = client) {
+  const result = await peer.callTool({ name, arguments: args }, undefined, { timeout: 8_000 });
   assertScrubbed(result, name);
   const body = result.structuredContent ?? JSON.parse(result.content[0].text);
   if (expectedError) {
@@ -429,29 +431,23 @@ async function exerciseLifecycle() {
   }
   const textTranscript = JSON.parse(transcript.content[0].text);
   assert.deepEqual(textTranscript.entries, transcript.body.entries);
-  // Keep the independent stdio observer connected while the Sidecar reads the same board.
-  // Its empty runtime must not hide the active owner or receive any control action.
-  const { createSidecarWebBridge } = createRequire(import.meta.url)(join(project, "dist/sidecar/web-bridge.cjs"));
-  const bridge = createSidecarWebBridge({ home, env: launch.env, stateDir: launch.env.AGENT_TEAM_STATE_DIR });
-  try {
-    const context = { workspaceRoots: [workspace], conversationId };
-    const side = await bridge.handleTool("team_ui_bootstrap", {}, context);
-    assert.equal(side.sidecar_mode, true);
-    assert.equal(side.board_id, board.board_id);
-    assert.equal(side.runtime_connected, true);
-    const via = await bridge.handleTool("team_ui_get_snapshot", board, context);
-    assert.equal(via.tasks.find(t => t.id === task.id)?.status, "completed");
-    const owner = via.nodes.find(n => n.id === member.member_id);
-    assert.equal(owner?.can_kill, true);
-    assert.equal(Date.parse(owner.created_at), generation);
-    await assert.rejects(bridge.handleTool("team_ui_member_action", { ...board, member_id: member.member_id,
-      action: "kill", expected_created_at: generation - 1 }, context), { code: "TEAM_CONFLICT" });
-    assert.equal((await tool("team_ui_get_snapshot", { view_token: token })).body.nodes
-      .find(n => n.id === member.member_id)?.can_kill, true);
-    console.log("Sidecar replay passed: live owner retained alongside an independent observer, stale action rejected.");
-  } finally {
-    await bridge.close();
-  }
+  // The independent MCP App observes the same persisted board, not the active
+  // owner process. A view token and live action capability cannot cross processes.
+  const observed = await tool("team_ui_bootstrap", { conversation_id: conversationId }, undefined, observer);
+  assert.equal(observed.body.board_id, board.board_id);
+  assert.equal(typeof observed.token, "string");
+  assert.notEqual(observed.token, token);
+  await tool("team_ui_get_snapshot", { view_token: token }, "TEAM_UI_VIEW_EXPIRED", observer);
+  const via = await tool("team_ui_get_snapshot", { view_token: observed.token }, undefined, observer);
+  assert.equal(via.body.tasks.find(t => t.id === task.id)?.status, "completed");
+  const observedMember = via.body.nodes.find(n => n.id === member.member_id);
+  assert.equal(Date.parse(observedMember?.created_at), generation);
+  assert.notEqual(observedMember?.can_kill, true);
+  await tool("team_ui_member_action", { view_token: token, member_id: member.member_id,
+    action: "kill", expected_created_at: generation - 1 }, "TEAM_CONFLICT");
+  assert.equal((await tool("team_ui_get_snapshot", { view_token: token })).body.nodes
+    .find(n => n.id === member.member_id)?.can_kill, true);
+  console.log("MCP replay passed: independent view retained persisted evidence without inheriting live actions.");
   await checkConcurrentVerification();
   await checkCliReview();
 }

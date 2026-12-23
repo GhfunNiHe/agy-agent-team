@@ -130,27 +130,6 @@ export function createAppearanceView(ctx: ViewContext) {
     applyTheme();
   }
 
-  function onThemeChange(theme: "light" | "dark", cssVariables?: Record<string, string>): void {
-    if (cssVariables !== undefined) {
-      hostContext = {
-        ...(hostContext ?? {}),
-        theme,
-        styles: {
-          ...(hostContext?.styles ?? {}),
-          variables: cssVariables as unknown as NonNullable<NonNullable<McpUiHostContext["styles"]>["variables"]>,
-        },
-      };
-    } else {
-      const prevStyles = hostContext?.styles;
-      hostContext = {
-        ...(hostContext ?? {}),
-        theme,
-        ...(prevStyles ? { styles: { ...prevStyles, variables: undefined } } : {}),
-      };
-    }
-    applyTheme();
-  }
-
   function syncThemeSettingsUi(): void {
     const { theme, source } = resolveTheme();
     for (const button of elements.themeModeButtons) {
@@ -411,5 +390,5 @@ export function createAppearanceView(ctx: ViewContext) {
     setText(elements.appearanceStatus, describeSurfaceStatus(state.surfaceStyle));
   }
 
-  return { refreshAppearanceLocale, setHostContext, onThemeChange, syncThemeSettingsUi, applySurfaceStyle, calibrateSurfaceStyle, disposeAppearance };
+  return { refreshAppearanceLocale, setHostContext, syncThemeSettingsUi, applySurfaceStyle, calibrateSurfaceStyle, disposeAppearance };
 }

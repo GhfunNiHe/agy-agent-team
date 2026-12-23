@@ -160,7 +160,6 @@ function mount() {
     selectedTaskId: "A", selectedPlan: false, surface: "main", drawerOpen: true, readingExpanded: false,
     selectionVersion: 2, owner: task.owner, lists: {} as Record<string, string[] | number>,
     reviewEligibility: undefined as string | undefined, reviewSource: undefined as string | undefined,
-    sidecarBridge: { openDeepLink: vi.fn() },
     snapshot: { board_id: scope.boardId, nodes: [],
       plan: { status: "draft", revision: 3, task_count: 2, draft_tasks: [{ subject: "one" }, { subject: "two" }] } },
     availableModelAliases: [{ alias: "model-a" }, { alias: "model-b" }],
@@ -169,13 +168,15 @@ function mount() {
   const call = vi.fn<(name: string, args: Record<string, unknown>, opts: unknown) => Promise<unknown>>();
   const showToast = vi.fn();
   const poll = vi.fn(async () => {});
-  const drawer = create({ state, callServerTool: call, showToast,
+  const openLink = vi.fn().mockResolvedValue({});
+  const app = { getHostCapabilities: () => ({ openLinks: {} }), openLink };
+  const drawer = create({ state, app, callServerTool: call, showToast,
     findTask: (id: string) => state.selectedPlan ? null : { ...task, ...state.lists, id, owner: state.owner, revision: state.revision,
       review_eligibility: state.reviewEligibility, review_source: state.reviewSource },
     elements: { drawerPanel: panel, scrim: new Control(), viewMain: new Control(), drawer: new Control(),
       board: new Control(), app: new Control(), planPill: new Control() },
   }, { runPoll: poll, setReadingExpanded(expanded: boolean) { state.readingExpanded = expanded; drawer.renderDrawer(); } });
-  return { panel, state, call, drawer, options, reveal, showToast, destroyed, poll };
+  return { panel, state, call, drawer, options, reveal, showToast, destroyed, poll, openLink };
 }
 
 describe("live task drawer", () => {
@@ -426,7 +427,7 @@ describe("live task drawer", () => {
   );
 
   it("keeps deep links for verified independent trees and legacy workspace summaries", async () => {
-    const { drawer, state, call, options } = mount();
+    const { drawer, state, call, options, openLink } = mount();
     call.mockResolvedValueOnce(wire({ worktree: true, worktree_path: "/wt/one", files: [{ path: file }] }))
       .mockResolvedValueOnce(wire({ files: [{ path: file }] }));
     drawer.renderDrawer(); await setImmediate();
@@ -435,7 +436,7 @@ describe("live task drawer", () => {
     state.selectedTaskId = "B";
     drawer.renderDrawer(); await setImmediate();
     options[1]!.openFile!(file);
-    expect(state.sidecarBridge.openDeepLink.mock.calls).toEqual([["file:///wt/one/src/app.ts"], ["file:///a/src/app.ts"]]);
+    expect(openLink.mock.calls).toEqual([[{ url: "file:///wt/one/src/app.ts" }], [{ url: "file:///a/src/app.ts" }]]);
   });
 
   it.each([{ available: false }, { available: true, partial: true }])(

@@ -25,7 +25,8 @@ import {
 import { avatarUploadArgs, uiAvatarPng } from '../ui/avatar-upload-schema.js';
 import {
   AVATAR_BINDING_KEY_PATTERN, AVATAR_KEY_PATTERN, AVATAR_PACK_ID_PATTERN, AVATAR_PACK_LIMITS,
-  PLUGIN_VERSION, UI_MIME_TYPE, UI_NAME, UI_RESOURCE_URI, type AvatarSettings, type UiNode,
+  PLUGIN_VERSION, SNAPSHOT_IDLE_MAX_MS, UI_MIME_TYPE, UI_NAME, UI_REFRESH_MS, UI_RESOURCE_URI,
+  type AvatarSettings, type UiNode, type UiSnapshotUnchanged,
 } from '../ui/contract.js';
 import { uiI18n } from '../ui/display-helpers.js';
 import { boardFields, deferTool, externalMemberId, toolResult, validateExternal } from './shared.js';
@@ -43,7 +44,8 @@ const taskListPage = z.strictObject({
 }).optional();
 const planDetailPage = z.strictObject({ revision: z.number().int().positive(), offset: z.number().int().nonnegative() }).optional();
 const snapshotPages = { task_list: taskListPage, plan_detail: planDetailPage };
-const uiSnapshotArgs = z.union([uiBoundArgs.extend(snapshotPages), uiOpenArgs]);
+const snapshotConditional = { since_version: z.string().min(1).max(128).optional() };
+const uiSnapshotArgs = z.union([uiBoundArgs.extend({ ...snapshotPages, ...snapshotConditional }), uiOpenArgs.extend(snapshotConditional)]);
 const uiBootstrapArgs = z.strictObject({
   view_token: opaqueViewToken.optional(),
   conversation_id: z.string().max(64).optional(),
@@ -154,8 +156,8 @@ export const uiTools: Tool[] = [
     ui: { resourceUri: UI_RESOURCE_URI, visibility: ['model'] },
     [AGY_UI_EXTENSION]: { entrypoints: [{ type: 'aux_pane', title: UI_NAME }, { type: 'global', title: UI_NAME }] },
   }),
-  appTool('team_ui_get_snapshot', 'Board snapshot: CLI uses workspace/board, app uses view token.',
-    z.strictObject({ ...boardFields, view_token: opaqueViewToken.optional(), ...snapshotPages }), true),
+  appTool('team_ui_get_snapshot', 'Board snapshot: CLI uses workspace/board, app uses view token and may send its last snapshot version.',
+     z.strictObject({ ...boardFields, view_token: opaqueViewToken.optional(), ...snapshotPages, ...snapshotConditional }), true),
   appTool('team_ui_bootstrap', 'Discover boards and restore the app view.', uiBootstrapArgs, true),
   appTool('team_ui_select_board', 'Select an available board and issue a view token.', uiSelectBoardArgs),
   appTool('team_ui_approval_get', 'Read effective and saved approval modes.', uiBoundArgs, true),
@@ -207,7 +209,14 @@ export const uiTools: Tool[] = [
 const controlNames = new Set(controlTools.map(({ name }) => name));
 export const providerProbeTools = new Set(['team_ui_models_fetch', 'team_ui_models_test', 'team_ui_web_config_test']);
 
-interface ViewSession { board: TaskBoard; expiresAt: number }
+interface SnapshotObservation {
+  version: string;
+  evidence: string;
+  observedAt: number;
+  expiresAt: number;
+}
+
+interface ViewSession { board: TaskBoard; expiresAt: number; snapshot?: SnapshotObservation }
 const MAX_VIEWS = 32;
 const VIEW_TTL_MS = 30 * 60_000;
 const MAX_APP_ASSET_BYTES = 800 * 1024;
@@ -356,7 +365,7 @@ export function registerUiTools(context: ToolContext) {
     return token;
   }
 
-  function requireView(token: string): TaskBoard {
+  function requireViewSession(token: string): ViewSession {
     const session = viewerSessions.get(token);
     const now = Date.now();
     if (!hasUiHost() || !session || session.expiresAt <= now) {
@@ -365,14 +374,24 @@ export function registerUiTools(context: ToolContext) {
     }
     // Touch the entry in LRU order; closing a pane does not send teardown.
     viewerSessions.delete(token);
-    viewerSessions.set(token, { board: session.board, expiresAt: now + VIEW_TTL_MS });
-    return session.board;
+    session.expiresAt = now + VIEW_TTL_MS;
+    viewerSessions.set(token, session);
+    return session;
   }
 
-  async function makeUiSnapshot(board: TaskBoard, withActions: boolean) {
+  function requireView(token: string): TaskBoard {
+    return requireViewSession(token).board;
+  }
+
+  type SnapshotModule = typeof import('../ui/snapshot.js');
+  async function makeUiSnapshot(board: TaskBoard, withActions: boolean,
+    prepared?: Awaited<ReturnType<SnapshotModule['prepareUiSnapshot']>>,
+    observation?: Parameters<SnapshotModule['buildUiSnapshot']>[3],
+    policy?: ReturnType<typeof resolveRuntimePolicy>,
+  ) {
     const { buildUiSnapshot } = await import('../ui/snapshot.js');
-    const snapshot = await buildUiSnapshot(board, context.providerEnv);
-    const policy = resolveRuntimePolicy({ workspaceRoot: board.workspaceRoot });
+    const snapshot = await buildUiSnapshot(board, context.providerEnv, prepared, observation);
+    policy ??= resolveRuntimePolicy({ workspaceRoot: board.workspaceRoot });
     snapshot.runtime_connected = false;
     snapshot.continue_turn_increment = policy.continueTurnIncrement;
     if (!withActions || context.currentRuntime === undefined) return snapshot;
@@ -391,6 +410,60 @@ export function registerUiTools(context: ToolContext) {
       }
     } catch { /* Stale activity stays read-only. */ }
     return snapshot;
+  }
+
+  async function snapshotForApp(session: ViewSession, since: string | undefined, signal: AbortSignal) {
+    const { board } = session;
+    const { prepareUiSnapshot } = await import('../ui/snapshot.js');
+    let uncertain = false;
+    const doubt = () => { uncertain = true; };
+    const policy = resolveRuntimePolicy({ workspaceRoot: board.workspaceRoot, onLayerReadError: doubt });
+    const [prepared, marker, journal] = await Promise.all([
+      prepareUiSnapshot(board, context.providerEnv),
+      isBoardArchived(board.workspaceRoot, stateDir, board.boardId, doubt).catch(() => { doubt(); return null; }),
+      board.readSnapshotRevision?.().catch(() => { doubt(); return undefined; }),
+    ]);
+    const configuredRoot = process.env.AGENT_TEAM_WORKSPACE_ROOT;
+    const activeHint = configuredRoot === undefined ? readActiveWorkspace(undefined, doubt) : null;
+    const activeHintWorkspace = activeHint ? appWorkspace(activeHint.workspace_root) : undefined;
+    if (activeHint && activeHintWorkspace === undefined) doubt();
+    let workspaceChanged = false;
+    if (activeHintWorkspace !== undefined && !sameWorkspace(activeHintWorkspace, board.workspaceRoot)) {
+      const hostScope = await hostRoots(signal);
+      if (hostScope.kind === 'unavailable') doubt();
+      workspaceChanged = hostScope.kind === 'rootless';
+    }
+    assertActive(signal);
+    const evidence = uncertain || workspaceChanged || journal === undefined || prepared.version === undefined
+      ? undefined : JSON.stringify([journal, prepared.version, marker, policy, configuredRoot, activeHintWorkspace]);
+    const previous = session.snapshot;
+    const now = Date.now();
+    const nextRefreshMs = (expiresAt: number, at: number) => Math.max(0, Math.min(SNAPSHOT_IDLE_MAX_MS, expiresAt - at));
+    if (since !== undefined && previous?.version === since && evidence !== undefined && evidence === previous.evidence
+      && context.currentRuntime === undefined && prepared.now >= previous.observedAt && now >= prepared.now
+      && Math.min(previous.expiresAt, prepared.expiresAt) - now > UI_REFRESH_MS) {
+      const result: UiSnapshotUnchanged = { unchanged: true, version: previous.version,
+        nextRefreshMs: nextRefreshMs(Math.min(previous.expiresAt, prepared.expiresAt), now) };
+      return uiResult({ ...result });
+    }
+
+    const observation = { expiresAt: Infinity, mayHaveLiveReview: false };
+    const snapshot = await makeUiSnapshot(board, true, prepared, observation, policy);
+    // Bracket the projection with the journal fence. A concurrent append must
+    // not associate the full payload with an older proof on the next poll.
+    let version: string | undefined;
+    session.snapshot = undefined;
+    if (evidence !== undefined && !observation.mayHaveLiveReview && context.currentRuntime === undefined
+      && await board.readSnapshotRevision().catch(() => undefined) === journal) {
+      const observedAt = Date.now();
+      if (observedAt >= prepared.now && observation.expiresAt > observedAt && context.currentRuntime === undefined) {
+        version = randomBytes(18).toString('base64url');
+        session.snapshot = { version, evidence, observedAt: prepared.now, expiresAt: observation.expiresAt };
+      }
+    }
+    assertActive(signal);
+    return uiResult({ ...snapshot, archived: marker?.archived === true, ...(workspaceChanged ? { workspace_changed: true } : {}),
+      ...(version === undefined ? {} : { version }), nextRefreshMs: nextRefreshMs(observation.expiresAt, Date.now()) });
   }
 
   async function availableBoards(
@@ -808,7 +881,11 @@ export function registerUiTools(context: ToolContext) {
       case 'team_ui_get_snapshot': {
         const args = validateExternal(uiSnapshotArgs, rawArgs);
         if ('view_token' in args) {
-          const board = requireView(args.view_token);
+          const session = requireViewSession(args.view_token);
+          const { board } = session;
+          if (args.since_version !== undefined && (args.plan_detail || args.task_list)) {
+            throw new TeamError('TEAM_INVALID_ARGUMENT', 'A conditional version can only be used with the main snapshot.');
+          }
           if (args.plan_detail) {
             if (args.task_list) throw new TeamError('TEAM_INVALID_ARGUMENT', 'Request only one snapshot page.');
             const { readPlanDetail } = await import('../ui/snapshot.js');
@@ -820,17 +897,7 @@ export function registerUiTools(context: ToolContext) {
             const page = await readTaskListPage(board, args.task_list, context.providerEnv);
             return uiResult(page);
           }
-          const [snapshot, marker] = await Promise.all([
-            makeUiSnapshot(board, true),
-            isBoardArchived(board.workspaceRoot, stateDir, board.boardId).catch(() => null),
-          ]);
-          const configuredRoot = process.env.AGENT_TEAM_WORKSPACE_ROOT;
-          const activeHint = configuredRoot === undefined ? readActiveWorkspace() : null;
-          const activeHintWorkspace = activeHint ? appWorkspace(activeHint.workspace_root) : undefined;
-          const workspaceChanged = activeHintWorkspace !== undefined
-            && !sameWorkspace(activeHintWorkspace, board.workspaceRoot)
-            && (await hostRoots(signal)).kind === 'rootless';
-          return uiResult({ ...snapshot, archived: marker?.archived === true, ...(workspaceChanged ? { workspace_changed: true } : {}) });
+          return snapshotForApp(session, args.since_version, signal);
         }
         if (hasUiHost()) throw new TeamError('TEAM_INVALID_ARGUMENT', 'Open the view first to select a board.');
         return toolResult(await makeUiSnapshot(await boardFor(args, signal), false));

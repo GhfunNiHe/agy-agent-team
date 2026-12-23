@@ -14,9 +14,10 @@ import {
   NATIVE_BINDINGS_FILE_NAME,
   readBoardActivity,
   type ActivityMember as StoredActivityMember,
+  type ActivityReadObservation,
 } from "../activity.js";
 import { MAX_MODEL_ALIAS_LENGTH, loadModelRegistry } from "../external/config.js";
-import { conservativeRedact, type Redactor } from "../external/redaction-shapes.js";
+import { conservativeRedact, type Redactor, type RedactionRuleObserver } from "../external/redaction-shapes.js";
 import { activeReviewTaskIds } from "../review-execution.js";
 import { createWebRedactor } from "../external/web-config.js";
 import { accentForKey } from "./avatars.js";
@@ -305,19 +306,19 @@ function markdownPreview(value: string, redact: Redactor): string {
  * no Google/GitHub patterns, and different assignment separators, thresholds
  * and value alphabets. Keep the ordered conservative rules for candidates.
  */
-function resolveRedactor(workspaceRoot: string, env: NodeJS.ProcessEnv | undefined): Redactor {
+function resolveRedactor(workspaceRoot: string, env: NodeJS.ProcessEnv | undefined, observeRules?: RedactionRuleObserver): Redactor {
   let model: Redactor | undefined;
   try {
-    const { redact } = loadModelRegistry(workspaceRoot, { env: env ?? process.env });
+    const { redact } = loadModelRegistry(workspaceRoot, { env: env ?? process.env, observeRules });
     if (typeof redact === "function") model = redact;
-  } catch { /* Model configuration is optional. */ }
+  } catch { observeRules?.(""); /* Model configuration is optional. */ }
   // Web replaces its literals, calls this continuation, then checks for
   // remaining model settings secrets (including encoded copies). Preserve
   // that order so the registry can remove literal keys without losing context.
   const modelSafe: Redactor = model === undefined ? (value) => value : (value) => tryRedact(value, model) ?? value;
   let web: Redactor | undefined;
-  try { web = createWebRedactor({ workspaceRoot, env }, modelSafe); }
-  catch { /* Web configuration is optional. */ }
+  try { web = createWebRedactor({ workspaceRoot, env }, modelSafe, observeRules); }
+  catch { observeRules?.(""); /* Web configuration is optional. */ }
   if (web === undefined && model === undefined) return conservativeRedact;
   return (text) => conservativeRedact((web === undefined ? undefined : tryRedact(text, web)) ?? modelSafe(text));
 }
@@ -827,12 +828,13 @@ function dedupeMessages(messages: readonly ActivityMessage[]): ActivityMessage[]
   return [...unique.values()];
 }
 
-async function readActivity(board: TaskBoard, redact: Redactor): Promise<ActivityData | null> {
+async function readActivity(board: TaskBoard, redact: Redactor, observe?: ActivityReadObservation): Promise<ActivityData | null> {
   const document = await readBoardActivity(
     board.workspaceRoot,
     board.stateDir,
     board.boardId,
     redact,
+    observe,
   );
   if (document === null) return null;
   const documentUpdatedAt = isoOrNull(document.updated_at);
@@ -858,19 +860,21 @@ async function readActivity(board: TaskBoard, redact: Redactor): Promise<Activit
  * The file is optional state: a missing, unsafe or malformed index simply means
  * no deep link, never a failed snapshot.
  */
-async function readNativeConversationIds(board: TaskBoard): Promise<ReadonlyMap<string, string>> {
+async function readNativeConversationIds(board: TaskBoard, onVerified?: () => void): Promise<ReadonlyMap<string, string>> {
   const ids = new Map<string, string>();
+  let opened = false;
   try {
     const file = join(board.stateDir, NATIVE_BINDINGS_FILE_NAME);
-    const before = await lstat(file);
-    if (before.isSymbolicLink() || !before.isFile() || before.nlink !== 1
-      || before.size > MAX_BINDINGS_BYTES) return ids;
+    const before = await lstat(file, { bigint: true });
+    opened = true;
+    if (before.isSymbolicLink() || !before.isFile() || before.nlink !== 1n
+      || before.size > BigInt(MAX_BINDINGS_BYTES)) return ids;
     const handle = await open(file, BINDINGS_FILE_FLAGS);
     try {
-      const stats = await handle.stat();
-      if (!stats.isFile() || stats.nlink !== 1 || stats.dev !== before.dev || stats.ino !== before.ino
-        || stats.size > MAX_BINDINGS_BYTES) return ids;
-      const buffer = Buffer.alloc(stats.size);
+      const stats = await handle.stat({ bigint: true });
+      if (!stats.isFile() || stats.nlink !== 1n || stats.dev !== before.dev || stats.ino !== before.ino
+        || stats.size > BigInt(MAX_BINDINGS_BYTES)) return ids;
+      const buffer = Buffer.alloc(Number(stats.size));
       let offset = 0;
       while (offset < buffer.length) {
         const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset);
@@ -879,6 +883,16 @@ async function readNativeConversationIds(board: TaskBoard): Promise<ReadonlyMap<
       }
       const parsed: unknown = JSON.parse(buffer.toString("utf8"));
       if (!isRecord(parsed) || !Array.isArray(parsed.bindings)) return ids;
+      if (onVerified && offset === buffer.length) {
+        // Verify that the actual name still denotes this bounded private file.
+        const stable = (entry: typeof stats) => entry.isFile() && entry.nlink === 1n
+          && entry.dev === stats.dev && entry.ino === stats.ino && entry.size === stats.size
+          && entry.mtimeNs === stats.mtimeNs && entry.ctimeNs === stats.ctimeNs;
+        try {
+          const [end, named] = await Promise.all([handle.stat({ bigint: true }), lstat(file, { bigint: true })]);
+          if (stable(end) && stable(named)) onVerified();
+        } catch { /* The snapshot can still show the same best-effort links as before. */ }
+      }
       for (const item of parsed.bindings.slice(0, MAX_BINDING_ENTRIES)) {
         if (!isRecord(item)) continue;
         const conversation = item.conversation_id;
@@ -893,7 +907,8 @@ async function readNativeConversationIds(board: TaskBoard): Promise<ReadonlyMap<
     } finally {
       await handle.close().catch(() => undefined);
     }
-  } catch {
+  } catch (error) {
+    if (!opened && (error as NodeJS.ErrnoException)?.code === "ENOENT") onVerified?.();
     // Deep links are optional; the board itself never depends on them.
   }
   return ids;
@@ -1718,6 +1733,37 @@ function nodeBlockReason(
   return null;
 }
 
+export async function prepareUiSnapshot(board: TaskBoard, env: NodeJS.ProcessEnv | undefined) {
+  const now = Date.now();
+  const rules: string[] = [];
+  const redact = resolveRedactor(board.workspaceRoot, env, (rule) => rules.push(rule));
+  let activityVerified = false;
+  let bindingsVerified = false;
+  let expiresAt = Infinity;
+  const noteExpiry = (at: number) => { expiresAt = Math.min(expiresAt, at); };
+  const [activity, nativeConversations] = await Promise.all([
+    readActivity(board, redact, { now, onVerified: () => { activityVerified = true; }, onExpiry: noteExpiry })
+      .catch(() => { activityVerified = false; return null; }),
+    readNativeConversationIds(board, () => { bindingsVerified = true; }),
+  ]);
+  const version = rules.length === 3 && rules.every(Boolean) && activityVerified && bindingsVerified
+    ? createHash("sha256").update(JSON.stringify([rules, activity, [...nativeConversations]])).digest("base64url")
+    : undefined;
+  return { now, redact, activity, nativeConversations, version, expiresAt };
+}
+
+type PreparedUiSnapshot = Awaited<ReturnType<typeof prepareUiSnapshot>>;
+
+function noteWindow(timestamp: string | null, now: number, windowMs: number, observe: (at: number) => void): void {
+  if (!timestamp) return;
+  const at = Date.parse(timestamp);
+  if (!Number.isFinite(at)) return;
+  const begins = at - FUTURE_TOLERANCE_MS;
+  const ends = at + windowMs + 1; // Existing display window includes its last millisecond.
+  if (now < begins) observe(begins);
+  else if (now < ends) observe(ends);
+}
+
 /**
  * Builds one board snapshot. Activity is best effort; the board itself is
  * authoritative and a missing activity file only weakens the visual detail.
@@ -1725,15 +1771,28 @@ function nodeBlockReason(
 export async function buildUiSnapshot(
   board: TaskBoard,
   env?: NodeJS.ProcessEnv,
+  prepared?: PreparedUiSnapshot,
+  observation?: { expiresAt: number; mayHaveLiveReview: boolean },
 ): Promise<LocalizedSnapshot> {
-  const redact = resolveRedactor(board.workspaceRoot, env ?? process.env);
-  const now = Date.now();
-
+  const redact = prepared?.redact ?? resolveRedactor(board.workspaceRoot, env ?? process.env);
+  const now = prepared?.now ?? Date.now();
   const [boardData, activity, nativeConversations] = await Promise.all([
     readBoardData(board),
-    readActivity(board, redact).catch(() => null),
-    readNativeConversationIds(board),
+    prepared ? prepared.activity : readActivity(board, redact).catch(() => null),
+    prepared?.nativeConversations ?? readNativeConversationIds(board),
   ]);
+  if (observation) {
+    const note = (at: number) => { observation.expiresAt = Math.min(observation.expiresAt, at); };
+    observation.expiresAt = prepared?.expiresAt ?? Infinity;
+    for (const task of boardData.tasks) {
+      if (task.reviewStatus === "in_review") observation.mayHaveLiveReview = true;
+      if (task.status === "completed") noteWindow(task.updatedAt, now, RECENT_COMPLETION_MS, note);
+    }
+    if (boardData.plan?.status === "approved") {
+      noteWindow(boardData.plan.updatedAt ?? boardData.updatedAt, now, RECENT_COMPLETION_MS, note);
+    }
+    for (const message of activity?.messages ?? []) noteWindow(message.at, now, MESSAGE_WINDOW_MS, note);
+  }
 
   const tasksById = new Map<string, NormalizedTask>();
   const liveCandidates = new Map<string, number>();

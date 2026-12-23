@@ -2,20 +2,21 @@ import {
   applyStaticI18n, localizeText, LocaleCalibration, onLocaleChange, readStartupLocaleHints,
   resolveInitialLocale, setLocale, t, type I18nKey, type LocalePreference,
 } from "./i18n/index.js";
-import { createSidecarHttpTransport, HostPostMessageTransport } from "./host-transport.js";
+import { HostPostMessageTransport } from "./host-transport.js";
+import { SnapshotPolling } from "./snapshot-poll.js";
 import { loadAvatarPages, type LoadedAvatarPages } from "./avatar-view.js";
 import { attentionScopePrefix, collectAttentionItems, resolveCrewCompact, budgetNotice, verifyNotice } from "./attention.js";
 import { createTaskBoardView, findTaskOwner, isRunningNode } from "./board-view.js";
 import { createTopology } from "./topology.js";
-import { UI_REFRESH_MS } from "../src/ui/contract.js";
+import { UI_REFRESH_MS, type UiSnapshotUnchanged } from "../src/ui/contract.js";
 import {
   createViewContext, store, freshApproval, MAX_TOP_SIZE, MIN_TOP_SIZE, TOP_SIZE_KEY, CREW_COMPACT_KEY,
   VIEW_MODE_KEY, persistDismissedAttentionKeys, type ViewMode,
 } from "./view-context.js";
 import { DraftStash, boardDraftKey, hasUnsentDraft } from "./draft-stash.js";
 import {
-  payloadOf, parseJsonText, readRecord, readString, readContentText, readSnapshot, readOpenResult, readToken,
-  readBoards, readWorkspaces, readNativeActivity, type BoardSummary, type UiSnapshotView,
+  payloadOf, parseJsonText, readRecord, readString, readContentText, readSnapshot, readSnapshotUnchanged, readOpenResult, readToken,
+  readBoards, readWorkspaces, type BoardSummary, type UiSnapshotView,
 } from "./snapshot-reader.js";
 import { clamp } from "./view-utils.js";
 import { createActivityView } from "./activity-view.js";
@@ -27,10 +28,6 @@ import { flipLayout, swapSurface } from "./interaction-motion.js";
 import { MANUAL_WORKTREE_EVENT } from "./worktree-preference.js";
 import { createSettingsView } from "./settings-view.js";
 
-const POLL_BACKOFF_MIN_MS = 1_200;
-const POLL_BACKOFF_MAX_MS = 6_000;
-const SSE_POLL_MS = 6_000;
-const SSE_RETRY_MS = 6_000;
 const BOOTSTRAP_FALLBACK_MS = 500;
 
 const localeHints = readStartupLocaleHints();
@@ -46,7 +43,6 @@ const { state, elements, app, callServerTool, showToast, announce, avatarFor, fi
 const { renderMemberView, refreshMemberLocale, syncMemberWorktree, syncComposerDraft, resetKillArm, closeMember, continueBlockedNode } = createMemberView(ctx, {
   setSurface, runPoll, setReadingExpanded,
   selectTask: task => {
-    if (state.standaloneMember !== null) return;
     drawer.focusTask(task.id);
   },
 });
@@ -68,13 +64,11 @@ const settings = createSettingsView(ctx, {
   restartAvatarRequest, setBoardMenu, setWorkspaceMenu, setSurface, renderTopology, recoverBoard, runPoll, cleanupFinishedBoards,
 });
 const {
-  setHostContext, onThemeChange, showSettings, updateSettingsPanels, updateAvatarSettings, connectionShown,
+  setHostContext, showSettings, updateSettingsPanels, updateAvatarSettings, connectionShown,
   acceptConnectionNavigation, finishConnectionNavigation, loadApproval, loadRuntimePolicy, invalidateRuntimePolicy,
   hasUnsavedSettingsDraft, disposeSettings, calibrateSurfaceStyle,
 } = settings;
 
-let stopSidecarEvents: (() => void) | null = null;
-let stopSidecarHostEvents: (() => void) | null = null;
 // Unsent composer text is kept per board so automatic or explicit board switches
 // never silently drop what the user typed. Bounded: old boards are evicted first.
 const draftStash = new DraftStash();
@@ -90,7 +84,6 @@ function updateHostContext(context: Parameters<typeof setHostContext>[0]): void 
 }
 
 function preferenceArgs(): Record<string, unknown> | null {
-  if (state.sidecarBridge !== null) return {};
   return state.token ? { view_token: state.token } : null;
 }
 
@@ -162,13 +155,20 @@ function bindDisplayLanguage(): void {
   });
 }
 
-async function fetchSnapshot(token: string, signal: AbortSignal): Promise<UiSnapshotView> {
-  const result = await callServerTool("team_ui_get_snapshot", { view_token: token }, { signal, timeout: 15_000 });
+async function fetchSnapshot(token: string, signal: AbortSignal, since?: string): Promise<UiSnapshotView | UiSnapshotUnchanged> {
+  const result = await callServerTool("team_ui_get_snapshot", { view_token: token, ...(since === undefined ? {} : { since_version: since }) },
+    { signal, timeout: 15_000 });
   const payload = result.structuredContent ?? parseJsonText(readContentText(result.content));
   if (result.isError) {
     const error = readRecord(readRecord(payload)?.error);
     if (error?.code === "TEAM_UI_VIEW_EXPIRED") throw new Error(TOKEN_EXPIRED_MESSAGE);
     throw new Error("snapshot_unavailable");
+  }
+  const record = readRecord(payload);
+  if (record?.unchanged === true) {
+    const unchanged = readSnapshotUnchanged(record, since);
+    if (!unchanged) throw new Error("snapshot_unavailable");
+    return unchanged;
   }
   const snapshot = readSnapshot(payload);
   if (!snapshot) throw new Error("snapshot_unavailable");
@@ -230,13 +230,25 @@ let pollStopped = false;
 let pollInFlight = false;
 let pollAbort: AbortController | null = null;
 let pollGeneration = 0;
-let pollFailures = 0;
-let sidecarEventsHealthy = false;
+const snapshotPolling = new SnapshotPolling();
+let pollToken: string | null = null;
+let pollDueAt = 0;
 
 function pollDelay(): number {
-  if (sidecarEventsHealthy) return SSE_POLL_MS;
-  if (pollFailures > 0) return Math.min(POLL_BACKOFF_MAX_MS, POLL_BACKOFF_MIN_MS * Math.pow(2, pollFailures - 1));
-  return UI_REFRESH_MS;
+  return snapshotPolling.delay();
+}
+
+function activatePolling(): void {
+  snapshotPolling.activate();
+  if (pollInFlight && pollAbort && !pollAbort.signal.aborted) {
+    // Fence a request that started before the interaction. Its late result
+    // cannot install an obsolete timer or view.
+    pollGeneration += 1;
+    pollAbort?.abort();
+  }
+  const delay = pollDelay();
+  if (pollTimer !== null && pollDueAt > Date.now() + delay) clearPollTimer();
+  schedulePoll(delay);
 }
 
 function startPolling(): void {
@@ -264,10 +276,11 @@ function stopPolling(): void {
 
 function schedulePoll(delay: number): void {
   if (pollStopped || document.hidden || !state.token || pollTimer !== null) return;
+  pollDueAt = Date.now() + delay;
   pollTimer = window.setTimeout(() => {
     pollTimer = null;
     void runPoll();
-  }, Math.max(UI_REFRESH_MS, delay));
+  }, delay);
 }
 
 async function runPoll(): Promise<void> {
@@ -276,23 +289,34 @@ async function runPoll(): Promise<void> {
   if (pollInFlight) {
     // A previous request can still be unwinding after a visibility or token
     // change. Never lose the only scheduled refresh for the current view.
-    schedulePoll(UI_REFRESH_MS);
+    schedulePoll(Math.min(UI_REFRESH_MS, pollDelay()));
     return;
   }
   const token = state.token;
   if (!token) return;
+  if (token !== pollToken) {
+    snapshotPolling.reset();
+    pollToken = token;
+  }
   pollInFlight = true;
   const generation = ++pollGeneration;
   const controller = new AbortController();
   pollAbort = controller;
   try {
-    const snapshot = await fetchSnapshot(token, controller.signal);
+    const requestStartedAt = Date.now();
+    const reply = await fetchSnapshot(token, controller.signal, state.snapshot ? snapshotPolling.version : undefined);
     if (generation !== pollGeneration || document.hidden || controller.signal.aborted) return;
     if (token !== state.token) return;
     const recovered = state.statusKind === "error";
-    const initial = state.snapshot === null;
-    pollFailures = 0;
-    applySnapshot(snapshot, initial);
+    if ("unchanged" in reply) {
+      const snapshot = state.snapshot;
+      if (!snapshot || reply.version !== snapshotPolling.version) throw new Error("snapshot_unavailable");
+      snapshotPolling.success(reply, requestStartedAt);
+      applySnapshot(snapshot, false, true);
+    } else {
+      snapshotPolling.success(reply, requestStartedAt);
+      applySnapshot(reply, state.snapshot === null);
+    }
     if (recovered) showToast(t("chrome.sync.recovered"), "ok");
   } catch (error) {
     if (generation !== pollGeneration || token !== state.token) return;
@@ -303,7 +327,7 @@ async function runPoll(): Promise<void> {
       void recoverBoard();
       return;
     }
-    pollFailures += 1;
+    snapshotPolling.failure();
     showSyncError("chrome.sync.snapshotUnavailable");
     if (state.surface === "member") renderMemberView(true);
     else renderDrawer(true);
@@ -464,17 +488,16 @@ function installBoardResult(result: unknown, ownership?: { explicitOpen?: boolea
   if (!record || record.isError === true) return false;
   const payload = payloadOf(result);
   const open = readOpenResult(payload);
-  const rawToken = readToken(readRecord(record._meta)?.view_token);
+  const token = readToken(readRecord(record._meta)?.view_token);
   const root = readString(payload?.workspace_root).trim();
   const workspaceRoot = root.includes("\u0000") ? "" : root;
-  const token = rawToken ?? (state.sidecarBridge !== null && open?.board_id ? "sidecar:" + open.board_id + "@" + workspaceRoot : null);
   if (!open || (!(token && open.board_id) && !open.needs_selection)) return false;
   updateBoardDirectory(payload);
   if (token && open.board_id) {
-    if (ownership?.explicitOpen && rawToken) state.openedExplicitly = true;
+    if (ownership?.explicitOpen) state.openedExplicitly = true;
     if (ownership?.manualWorkspaceRoot) state.pinnedWorkspaceRoot = workspaceRoot || ownership.manualWorkspaceRoot;
     const sameBinding = token === state.token && open.board_id === state.boardId;
-    if (sameBinding && rawToken && state.sidecarBridge === null && !state.workspaceRoot && workspaceRoot) {
+    if (sameBinding && !state.workspaceRoot && workspaceRoot) {
       // The compact open already started this view. A bound reply can confirm
       // its root without restarting the snapshot, member or settings session.
       confirmWorkspaceRoot(workspaceRoot);
@@ -497,7 +520,7 @@ function installBoardResult(result: unknown, ownership?: { explicitOpen?: boolea
       }
       // Bootstrap may report a surface style saved elsewhere; adopt it once per board.
       void calibrateSurfaceStyle();
-      if (state.sidecarBridge === null) void calibrateLocale();
+      void calibrateLocale();
       void saveLocalePreference();
     } else {
       state.workspaceRoot = workspaceRoot || state.workspaceRoot;
@@ -509,110 +532,39 @@ function installBoardResult(result: unknown, ownership?: { explicitOpen?: boolea
     const switchedWorkspace = payload?.workspace_changed === true;
     const activeRoot = readString(payload?.active_workspace_root);
     if (switchedWorkspace && ownership?.manualWorkspaceRoot) state.pinnedWorkspaceRoot = activeRoot || ownership.manualWorkspaceRoot;
-    if (state.sidecarBridge !== null || switchedWorkspace) clearSessionState();
+    if (switchedWorkspace) clearSessionState();
     if (switchedWorkspace && activeRoot) state.workspaceRoot = activeRoot;
     if (!state.token || switchedWorkspace) {
-      showNeedsSelection(switchedWorkspace
-        ? "chrome.recover.projectEmpty"
-        : state.sidecarBridge !== null
-          ? "chrome.recover.workspaceEmpty"
-          : "chrome.recover.none");
+      showNeedsSelection(switchedWorkspace ? "chrome.recover.projectEmpty" : "chrome.recover.none");
     } else updateHeader();
     return true;
   }
   return false;
 }
 
+// MCP App discovery uses its view token; host context carries no conversation identity.
 function bootstrapArgs(boundToken?: string): Record<string, unknown> {
   const args: Record<string, unknown> = {};
-  if (boundToken && state.sidecarBridge === null) args.view_token = boundToken;
-  const convId = state.conversationId ?? state.sidecarBridge?.getConversationId();
-  if (convId) args.conversation_id = convId;
+  if (boundToken) args.view_token = boundToken;
   if (state.includeArchived) args.include_archived = true;
   return args;
 }
 
 function stopLiveSync(): void {
   stopPolling();
-  sidecarEventsHealthy = false;
-  if (stopSidecarEvents !== null) {
-    stopSidecarEvents();
-    stopSidecarEvents = null;
-  }
+  snapshotPolling.reset();
+  pollToken = null;
 }
 
 function startLiveSync(): void {
-  stopLiveSync();
+  stopPolling();
+  if (state.token !== pollToken) {
+    snapshotPolling.reset();
+    pollToken = state.token;
+  } else {
+    snapshotPolling.activate();
+  }
   startPolling();
-  const bridge = state.sidecarBridge;
-  if (bridge === null || !state.workspaceRoot || !state.boardId) return;
-  const params = {
-    workspaceRoot: state.workspaceRoot,
-    boardId: state.boardId,
-    conversationId: state.conversationId ?? bridge.getConversationId(),
-  };
-  let closed = false;
-  let attempt = 0;
-  let unsubscribe: (() => void) | undefined;
-  let retryTimer: number | null = null;
-  const clearRetry = () => {
-    if (retryTimer !== null) window.clearTimeout(retryTimer);
-    retryTimer = null;
-  };
-  const subscribe = () => {
-    const current = ++attempt;
-    const isCurrent = () => !closed && current === attempt;
-    const onOpen = () => {
-      if (!isCurrent() || sidecarEventsHealthy) return;
-      clearRetry();
-      sidecarEventsHealthy = true;
-      clearPollTimer();
-      schedulePoll(pollDelay());
-    };
-    unsubscribe?.();
-    unsubscribe = bridge.subscribeEvents(params, {
-      onOpen,
-      onSnapshotChanged: () => {
-        if (!isCurrent()) return;
-        onOpen(); // An event also proves an auto-reconnected stream is live.
-        void runPoll();
-      },
-      onBoardsChanged: () => {
-        if (!isCurrent()) return;
-        onOpen();
-        void refreshBoardsForAutoFollow();
-      },
-      onNativeActivity: (data) => {
-        if (!isCurrent()) return;
-        onOpen();
-        const rec = readRecord(data);
-        const groups = readNativeActivity(rec?.activity);
-        if (groups && state.snapshot) {
-          state.snapshot = { ...state.snapshot, native_activity: groups };
-          renderActivity();
-        }
-      },
-      onError: () => {
-        if (!isCurrent() || retryTimer !== null) return;
-        sidecarEventsHealthy = false;
-        clearPollTimer();
-        schedulePoll(UI_REFRESH_MS);
-        // The transport reports onOpen once per EventSource. Give native
-        // reconnect a chance to deliver an event, then re-subscribe so a quiet
-        // reconnect (or the fetch fallback) can confirm health as well.
-        retryTimer = window.setTimeout(() => {
-          retryTimer = null;
-          if (isCurrent()) subscribe();
-        }, SSE_RETRY_MS);
-      },
-    });
-  };
-  stopSidecarEvents = () => {
-    closed = true;
-    clearRetry();
-    unsubscribe?.();
-  };
-  subscribe();
 }
 
 function hasCurrentRunningMembers(): boolean {
@@ -650,11 +602,6 @@ function pickAutoFollowCandidate(boards: readonly BoardSummary[]): BoardSummary 
   const visible = boards.filter((board) => board.archived !== true);
   if (visible.length === 0) return null;
   const byUpdated = (a: BoardSummary, b: BoardSummary) => (b.updated_at ?? "").localeCompare(a.updated_at ?? "");
-  const conv = (state.conversationId ?? state.sidecarBridge?.getConversationId())?.toLowerCase();
-  if (conv) {
-    const matched = visible.filter((board) => board.lead_conversation_id?.toLowerCase() === conv).sort(byUpdated)[0];
-    if (matched) return matched;
-  }
   const withRunning = visible.filter((board) => (board.running_member_count ?? 0) > 0).sort(byUpdated)[0];
   if (withRunning) return withRunning;
   const withActive = visible.filter((board) => (board.active_task_count ?? 0) > 0).sort(byUpdated)[0];
@@ -663,12 +610,10 @@ function pickAutoFollowCandidate(boards: readonly BoardSummary[]): BoardSummary 
   return nonEmpty ?? null;
 }
 
-let workspaceGeneration = 0;
-
 function beginBoardBootstrap(boundToken?: string) {
   const args = bootstrapArgs(boundToken);
   const directory = ++directoryVersion;
-  const navigation = navigationVersion, workspace = workspaceGeneration;
+  const navigation = navigationVersion;
   const { token, boardId, workspaceRoot, draftVersions } = state;
   const provisional = token && args.view_token === token && boardId && !workspaceRoot
     ? boardDraftKey("", boardId, token) : null;
@@ -677,7 +622,7 @@ function beginBoardBootstrap(boundToken?: string) {
   return {
     args, token, boardId, provisional, sameView,
     current: () => !state.destroyed && directory === directoryVersion && navigation === navigationVersion
-      && workspace === workspaceGeneration && sameView(),
+      && sameView(),
   };
 }
 
@@ -710,7 +655,7 @@ function bootstrapReply(request: ReturnType<typeof beginBoardBootstrap>, result:
 }
 
 async function refreshBoardsForAutoFollow(allowSelection = true): Promise<void> {
-  if (state.destroyed || state.standaloneMember !== null || state.selectingBoardVersion !== undefined) return;
+  if (state.destroyed || state.selectingBoardVersion !== undefined) return;
   try {
     const request = beginBoardBootstrap(state.token ?? undefined);
     const result = await callServerTool("team_ui_bootstrap", request.args, { timeout: 10_000 });
@@ -752,11 +697,8 @@ async function refreshBoardsForAutoFollow(allowSelection = true): Promise<void> 
     }
     const same = candidate.board_id === state.boardId && candidate.workspace_root === state.workspaceRoot;
     if (same) return;
-    const conv = (state.conversationId ?? state.sidecarBridge?.getConversationId())?.toLowerCase();
-    const matchedConv = conv !== undefined && candidate.lead_conversation_id?.toLowerCase() === conv;
-    if (!matchedConv && !workspaceChanged && hasCurrentRunningMembers()) return;
-    const isFreshActivity = matchedConv
-      || workspaceChanged
+    if (!workspaceChanged && hasCurrentRunningMembers()) return;
+    const isFreshActivity = workspaceChanged
       || serverPreferred !== null
       || (candidate.running_member_count ?? 0) > 0
       || (candidate.active_task_count ?? 0) > 0
@@ -778,7 +720,7 @@ async function recoverBoard(boundToken?: string): Promise<void> {
     const result = await callServerTool("team_ui_bootstrap", request.args);
     const reply = bootstrapReply(request, result);
     if (reply && boundToken) {
-      // A bound refresh never switches projects, even on Sidecar (no MCP token).
+      // A bound refresh never switches projects.
       if (discoveredWorkspaceChange(reply.payload).workspaceChanged) {
         syncWorkspaceOptions(reply.payload);
         return;
@@ -841,7 +783,7 @@ async function selectBoard(option: BoardSummary, opts: { manual?: boolean } = {}
   else if (state.surface === "settings" && state.settingsTab === "appearance") updateAvatarSettings();
   try {
     const result = await callServerTool("team_ui_select_board", {
-      workspace_root: option.workspace_root, board_id: option.board_id, ...(token && state.sidecarBridge === null ? { view_token: token } : {}),
+      workspace_root: option.workspace_root, board_id: option.board_id, ...(token ? { view_token: token } : {}),
     });
     if (state.destroyed || version !== navigationVersion) return;
     // A poll can make the current board active without changing the navigation version.
@@ -849,10 +791,7 @@ async function selectBoard(option: BoardSummary, opts: { manual?: boolean } = {}
       if (hasUnsavedDraft()) return;
       if (option.workspace_root.toLowerCase() !== state.workspaceRoot.toLowerCase()) {
         if (protectsCurrentWorkspace()) return;
-      } else if (hasCurrentRunningMembers()) {
-        const conv = (state.conversationId ?? state.sidecarBridge?.getConversationId())?.toLowerCase();
-        if (conv === undefined || option.lead_conversation_id?.toLowerCase() !== conv) return;
-      }
+      } else if (hasCurrentRunningMembers()) return;
     }
     if (installBoardResult(result, opts.manual ? { manualWorkspaceRoot: option.workspace_root } : undefined)) return;
   } catch { /* Retain the current view if selection fails. */ }
@@ -892,7 +831,7 @@ function clearSessionState(): void {
   // runs when switching boards, and installBoardResult restores the new board's text.
   draftStash.stow(boardDraftKey(state.workspaceRoot, state.boardId, state.token), state);
   resetSharedTransition();
-  if (state.surface === "member" && state.standaloneMember === null) setSurface("main", true);
+  if (state.surface === "member") setSurface("main", true);
   stopLiveSync();
   state.token = null;
   // Invalidate armed confirmations, cached panels and in-flight replies from the old session.
@@ -915,7 +854,6 @@ function clearSessionState(): void {
   state.approval = freshApproval();
   setActivityOpen(false);
   invalidateAvatarRequest();
-  pollFailures = 0;
   clearFocus(false);
   renderTopology();
   renderBoard();
@@ -939,79 +877,86 @@ function showSyncError(message: I18nKey): void {
 
 let autoFollowPollTick = 0;
 
-function applySnapshot(snapshot: UiSnapshotView, initial: boolean): void {
-  const prevSnapshot = state.snapshot;
-  const prior = prevSnapshot?.plan;
-  const statusChanged = state.statusKind !== "none";
-  const boardChanged = !prevSnapshot || prevSnapshot.board_id !== snapshot.board_id;
-  state.snapshot = snapshot;
-  state.boardId = snapshot.board_id || state.boardId;
-  state.statusKind = "none";
-  state.statusMessage = null;
-  if (boardChanged) {
-    // A board switch can reuse the workspace, board-scoped IDs and Sidecar view token;
-    // advance the generation so the newly installed board never inherits old state.
-    state.sessionGeneration = (state.sessionGeneration ?? 0) + 1;
-    state.attentionExpanded = false;
-  }
-  const { workspaceRoot, dismissedAttentionKeys } = state;
-  const boardId = snapshot.board_id;
-  if (workspaceRoot && boardId && dismissedAttentionKeys.size > 0) {
-    const prefix = attentionScopePrefix(workspaceRoot, boardId);
-    const activeSignatures = new Set(collectAttentionItems(snapshot, { workspaceRoot, boardId }).map(item => item.signature));
-    const removed: string[] = [];
-    for (const signature of dismissedAttentionKeys) {
-      if (signature.startsWith(prefix) && !activeSignatures.has(signature)) {
-        dismissedAttentionKeys.delete(signature);
-        removed.push(signature);
+function applySnapshot(snapshot: UiSnapshotView, initial: boolean, unchanged = false): void {
+  if (unchanged) {
+    if (state.statusKind !== "none") {
+      state.statusKind = "none";
+      state.statusMessage = null;
+      renderStatus();
+      updateHeader();
+      if (state.surface === "member") renderMemberView();
+      else renderDrawer();
+    }
+  } else {
+    const prevSnapshot = state.snapshot;
+    const prior = prevSnapshot?.plan;
+    const statusChanged = state.statusKind !== "none";
+    const boardChanged = !prevSnapshot || prevSnapshot.board_id !== snapshot.board_id;
+    state.snapshot = snapshot;
+    state.boardId = snapshot.board_id || state.boardId;
+    state.statusKind = "none";
+    state.statusMessage = null;
+    if (boardChanged) {
+      // A board switch can reuse the workspace and board-scoped IDs;
+      // advance the generation so the newly installed board never inherits old state.
+      state.sessionGeneration = (state.sessionGeneration ?? 0) + 1;
+      state.attentionExpanded = false;
+    }
+    const { workspaceRoot, dismissedAttentionKeys } = state;
+    const boardId = snapshot.board_id;
+    if (workspaceRoot && boardId && dismissedAttentionKeys.size > 0) {
+      const prefix = attentionScopePrefix(workspaceRoot, boardId);
+      const activeSignatures = new Set(collectAttentionItems(snapshot, { workspaceRoot, boardId }).map(item => item.signature));
+      const removed: string[] = [];
+      for (const signature of dismissedAttentionKeys) {
+        if (signature.startsWith(prefix) && !activeSignatures.has(signature)) {
+          dismissedAttentionKeys.delete(signature);
+          removed.push(signature);
+        }
+      }
+      if (removed.length > 0) persistDismissedAttentionKeys({ removed });
+    }
+    const plan = snapshot.plan;
+    if (prior && plan?.status === "approved" && (prior.status !== "approved" || prior.revision < plan.revision)) {
+      showToast(t("chrome.plan.approvedSummary", { revision: plan.revision, count: plan.task_count }), "ok");
+      announce(t("chrome.plan.approvedAnnouncement"));
+    }
+    // 4 Key-Event Lightweight Toasts (only on transitions, zero noise on routine logs)
+    if (prevSnapshot && prevSnapshot.board_id === snapshot.board_id) {
+      if ((snapshot.blocked_budget_count ?? 0) > (prevSnapshot.blocked_budget_count ?? 0)) {
+        showToast(budgetNotice(snapshot, prevSnapshot), "error");
+      } else if ((snapshot.blocked_verify_count ?? 0) > (prevSnapshot.blocked_verify_count ?? 0)) {
+        showToast(verifyNotice(snapshot, prevSnapshot), "error");
+      } else if ((snapshot.interrupted_count ?? 0) > (prevSnapshot.interrupted_count ?? 0)) {
+        showToast(t("board.task.interruptedToast"), "info");
+      } else if (snapshot.all_completed === true && prevSnapshot.all_completed !== true) {
+        showToast(t("board.task.allDone"), "ok");
       }
     }
-    if (removed.length > 0) persistDismissedAttentionKeys({ removed });
-  }
-  const plan = snapshot.plan;
-  if (prior && plan?.status === "approved" && (prior.status !== "approved" || prior.revision < plan.revision)) {
-    showToast(t("chrome.plan.approvedSummary", { revision: plan.revision, count: plan.task_count }), "ok");
-    announce(t("chrome.plan.approvedAnnouncement"));
-  }
-  // 4 Key-Event Lightweight Toasts (only on transitions, zero noise on routine logs)
-  if (prevSnapshot && prevSnapshot.board_id === snapshot.board_id) {
-    if ((snapshot.blocked_budget_count ?? 0) > (prevSnapshot.blocked_budget_count ?? 0)) {
-      showToast(budgetNotice(snapshot, prevSnapshot), "error");
-    } else if ((snapshot.blocked_verify_count ?? 0) > (prevSnapshot.blocked_verify_count ?? 0)) {
-      showToast(verifyNotice(snapshot, prevSnapshot), "error");
-    } else if ((snapshot.interrupted_count ?? 0) > (prevSnapshot.interrupted_count ?? 0)) {
-      showToast(t("board.task.interruptedToast"), "info");
-    } else if (snapshot.all_completed === true && prevSnapshot.all_completed !== true) {
-      showToast(t("board.task.allDone"), "ok");
+    if (state.focusedMemberId && !findNode(state.focusedMemberId)) state.focusedMemberId = null;
+    if (state.focusTaskId && !findTask(state.focusTaskId)) state.focusTaskId = null;
+    if (state.surface === "main" && ((state.selectedTaskId && !findTask(state.selectedTaskId)) || (state.selectedPlan && !plan))) {
+      closeDrawer(false);
     }
+    renderTopology();
+    renderBoard();
+    renderAttentionBanner();
+    if (state.surface === "member") renderMemberView();
+    else renderDrawer();
+    // Activity labels and filtering use event content, member identities, and task
+    // subjects/owners, but not routine node logs, usage or the snapshot timestamp.
+    const activityInputs = (view: UiSnapshotView) => JSON.stringify([
+      view.events,
+      view.nodes.map(node => [node.id, node.label, node.kind]),
+      view.tasks.map(task => [task.id, task.subject, task.owner]),
+    ]);
+    if (boardChanged || activityInputs(prevSnapshot) !== activityInputs(snapshot)) renderActivity();
+    if (boardChanged || statusChanged) renderStatus();
+    updateHeader();
+    if (initial) announce(t("chrome.sync.connected"));
+    // Settings already refresh on surface, binding and selection transitions.
+    if (boardChanged) updateAvatarSettings();
   }
-  if (state.standaloneMember !== null && state.surface !== "member") {
-    state.selectedNodeId = state.standaloneMember.memberId;
-    setSurface("member");
-  }
-  if (state.focusedMemberId && !findNode(state.focusedMemberId)) state.focusedMemberId = null;
-  if (state.focusTaskId && !findTask(state.focusTaskId)) state.focusTaskId = null;
-  if (state.surface === "main" && ((state.selectedTaskId && !findTask(state.selectedTaskId)) || (state.selectedPlan && !plan))) {
-    closeDrawer(false);
-  }
-  renderTopology();
-  renderBoard();
-  renderAttentionBanner();
-  if (state.surface === "member") renderMemberView();
-  else renderDrawer();
-  // Activity labels and filtering use event content, member identities, and task
-  // subjects/owners, but not routine node logs, usage or the snapshot timestamp.
-  const activityInputs = (view: UiSnapshotView) => JSON.stringify([
-    view.events,
-    view.nodes.map(node => [node.id, node.label, node.kind]),
-    view.tasks.map(task => [task.id, task.subject, task.owner]),
-  ]);
-  if (boardChanged || activityInputs(prevSnapshot) !== activityInputs(snapshot)) renderActivity();
-  if (boardChanged || statusChanged) renderStatus();
-  updateHeader();
-  if (initial) announce(t("chrome.sync.connected"));
-  // Settings already refresh on surface, binding and selection transitions.
-  if (boardChanged) updateAvatarSettings();
   void ensureAvatars();
   autoFollowPollTick += 1;
   if (snapshot.workspace_changed === true && state.surface !== "settings") {
@@ -1121,7 +1066,7 @@ function setSurface(surface: "main" | "member" | "settings", immediate = false):
   const origin = settingsChange ? (returning ? elements.settingsBack : elements.settings) : null;
   const before = origin?.getBoundingClientRect();
   const leavingMember = state.surface === "member" && surface !== "member";
-  if (leavingMember && state.standaloneMember === null) {
+  if (leavingMember) {
     if (!immediate && surface === "main") {
       closeSharedTransition(() => setSurface(surface, true), drawer.undock);
       return;
@@ -1146,7 +1091,7 @@ function setSurface(surface: "main" | "member" | "settings", immediate = false):
   }
   if (leavingMember) closeMember();
   state.surface = surface;
-  const showBoard = surface === "main" || (surface === "member" && state.standaloneMember === null);
+  const showBoard = surface === "main" || surface === "member";
   elements.viewMode.hidden = !showBoard;
   elements.viewMain.hidden = !showBoard;
   elements.viewMember.hidden = surface !== "member";
@@ -1192,7 +1137,7 @@ function updateWidth(): void {
     state.crewCompact = nextCompact;
     renderTopology();
   }
-  if (state.surface === "member" && state.standaloneMember === null) {
+  if (state.surface === "member") {
     if (!elements.memberShell.classList.contains("is-closing")) alignSidebar(ctx, elements.memberShell, true);
   } else renderDrawer();
   if (!elements.scrim.hidden && elements.app.contains(document.activeElement)) {
@@ -1215,7 +1160,7 @@ function onDocumentKeydown(event: KeyboardEvent): void {
     else if (state.activityOpen) { setActivityOpen(false); elements.activityToggle.focus(); }
     else if (state.killArmedNodeId) { resetKillArm(); renderMemberView(true); }
     else if (state.drawerOpen) clearFocus();
-    else if (state.surface === "member" && state.standaloneMember === null) setSurface("main");
+    else if (state.surface === "member") setSurface("main");
     else if (state.surface === "settings") acceptConnectionNavigation(() => setSurface("main"));
     else if (state.focusedMemberId || state.focusTaskId) clearFocus();
     else return;
@@ -1232,11 +1177,8 @@ function onDocumentKeydown(event: KeyboardEvent): void {
 }
 
 async function boot(): Promise<void> {
-  if (state.standaloneMember === null) {
-    // Only the board goes inert. Keep the standalone read-only window in the stage.
-    elements.viewMember.classList.add("morph-inner");
-    elements.memberShell.append(elements.viewMember);
-  }
+  elements.viewMember.classList.add("morph-inner");
+  elements.memberShell.append(elements.viewMember);
   const disposeSplitter = bindSplitter();
   renderLayout();
   renderTopology();
@@ -1278,6 +1220,7 @@ async function boot(): Promise<void> {
   document.addEventListener(MANUAL_WORKTREE_EVENT, syncManualControls);
   document.addEventListener("keydown", () => { document.documentElement.dataset.navigation = "keyboard"; }, true);
   document.addEventListener("keydown", onDocumentKeydown);
+  for (const event of ["pointerdown", "keydown", "change"]) document.addEventListener(event, activatePolling, true);
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) stopLiveSync();
     else if (state.token && !state.destroyed) { startLiveSync(); void runPoll(); }
@@ -1293,14 +1236,11 @@ async function boot(): Promise<void> {
     stopLocaleRefresh();
     drawer.dispose();
     document.removeEventListener(MANUAL_WORKTREE_EVENT, syncManualControls);
+    for (const event of ["pointerdown", "keydown", "change"]) document.removeEventListener(event, activatePolling, true);
     resetSharedTransition();
     disposeSettings();
     cancelBootstrap();
     stopLiveSync();
-    if (stopSidecarHostEvents !== null) {
-      stopSidecarHostEvents();
-      stopSidecarHostEvents = null;
-    }
     closeMember();
     taskBoardView.dispose();
     topology.dispose();
@@ -1308,54 +1248,6 @@ async function boot(): Promise<void> {
     invalidateAvatarRequest();
     observer.disconnect();
   };
-
-  if (state.sidecarMode) {
-    state.sidecarBridge = createSidecarHttpTransport();
-    void calibrateLocale();
-    stopSidecarHostEvents = state.sidecarBridge.onHostEvent({
-      onThemeChange,
-      onConversationChange: (conversationId) => {
-        state.conversationId = conversationId;
-        if (state.autoFollowLatestBoard) void refreshBoardsForAutoFollow();
-      },
-      onWorkspaceChange: (roots) => {
-        // Bump generation so any in-flight auto-follow reply from the old workspace is discarded.
-        workspaceGeneration += 1;
-        state.sidecarBridge?.setWorkspaceRoots(roots);
-        if (protectsCurrentWorkspace()) {
-          void refreshBoardsForAutoFollow(false);
-          return;
-        }
-        clearSessionState();
-        state.boards = [];
-        state.autoFollowLatestBoard = true;
-        void recoverBoard();
-      },
-    });
-    window.addEventListener("pagehide", teardownAll, { once: true });
-    if (state.standaloneMember !== null) {
-      state.selectedNodeId = state.standaloneMember.memberId;
-      state.autoFollowLatestBoard = false;
-      if (state.standaloneMember.workspaceRoot) {
-        state.sidecarBridge.setWorkspaceRoots([state.standaloneMember.workspaceRoot]);
-        await selectBoard({
-          workspace_root: state.standaloneMember.workspaceRoot,
-          board_id: state.standaloneMember.boardId,
-          task_count: 0,
-        });
-      } else {
-        await recoverBoard();
-        const routeBoard = state.boards.find((b) => b.board_id === state.standaloneMember?.boardId);
-        if (routeBoard && (routeBoard.board_id !== state.boardId || routeBoard.workspace_root !== state.workspaceRoot)) {
-          await selectBoard(routeBoard);
-        }
-      }
-      setSurface("member");
-    } else {
-      await recoverBoard();
-    }
-    return;
-  }
 
   app.onhostcontextchanged = (context) => updateHostContext(app.getHostContext() ?? context);
   app.ontoolresult = handleToolResult;

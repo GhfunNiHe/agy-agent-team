@@ -1678,6 +1678,62 @@ describe("P1-08 a sent or cleared last draft never resurrects after a board roun
       if (workspaceChanged) expect(f.state.boards).toBe(boards);
     });
 
+    it.each(["running", "active", "nonempty", "none"] as const)(
+      "uses the board directory fallback without a host conversation (%s)", async expected => {
+        const f = draftFixture({ useRealReaders: true });
+        const current = { ...a, task_count: 0 };
+        const nonempty = { ...a, board_id: "nonempty", updated_at: "2026-04-02T00:00:04.000Z" };
+        const active = { ...a, board_id: "active", updated_at: "2026-04-02T00:00:03.000Z", active_task_count: 1 };
+        const running = { ...a, board_id: "running", updated_at: "2026-04-02T00:00:02.000Z", running_member_count: 1 };
+        const archived = { ...running, board_id: "archived", archived: true, updated_at: "2026-04-02T00:00:05.000Z",
+          lead_conversation_id: "00000000-0000-4000-8000-000000000098" };
+        const directory = [current, archived];
+        if (expected !== "none") directory.push(nonempty);
+        if (expected === "active" || expected === "running") directory.push(active);
+        if (expected === "running") directory.push(running);
+        expect(f.api.installBoardResult(reply(current, tokenA))).toBe(true);
+        f.api.applySnapshot(f.views.readSnapshot({
+          board_id: a.board_id, nodes: [idle], updatedAt: "2026-04-02T00:00:01.000Z",
+        }), true);
+        f.state.autoFollowLatestBoard = true;
+        f.state.includeArchived = true;
+        f.callServerTool.mockClear();
+        // A recommended board can be outside the capped directory. The existing
+        // scoped directory fallback must work without any conversation metadata.
+        f.callServerTool.mockResolvedValueOnce(reply(current, tokenA, {
+          boards: directory, recommended_board_id: "outside-directory", recommended_workspace_root: a.workspace_root,
+        }));
+        if (expected !== "none") f.callServerTool.mockResolvedValueOnce(reply({ ...a, board_id: expected }, tokenB));
+        await f.api.refreshBoardsForAutoFollow();
+        expect(f.callServerTool).toHaveBeenNthCalledWith(1, "team_ui_bootstrap", { view_token: tokenA, include_archived: true }, { timeout: 10_000 });
+        if (expected === "none") {
+          expect(f.callServerTool).toHaveBeenCalledTimes(1);
+          expect(f.state.boardId).toBe(current.board_id);
+        } else {
+          expect(f.callServerTool).toHaveBeenCalledTimes(2);
+          expect(f.callServerTool).toHaveBeenLastCalledWith("team_ui_select_board", {
+            workspace_root: a.workspace_root, board_id: expected, view_token: tokenA,
+          });
+          expect(f.state.boardId).toBe(expected);
+        }
+      },
+    );
+
+    it("never leaves a running board for a same-project automatic recommendation", async () => {
+      const f = draftFixture({ useRealReaders: true });
+      const target = { ...b, workspace_root: a.workspace_root };
+      expect(f.api.installBoardResult(reply(a, tokenA))).toBe(true);
+      f.api.applySnapshot(f.views.readSnapshot({ board_id: a.board_id, nodes: [{ ...ALICE, state: "coding" }] }), true);
+      f.state.autoFollowLatestBoard = true;
+      f.callServerTool.mockClear();
+      f.callServerTool.mockResolvedValueOnce(reply(a, tokenA, {
+        boards: [a, target], recommended_board_id: target.board_id, recommended_workspace_root: target.workspace_root,
+      }));
+      await f.api.refreshBoardsForAutoFollow();
+      expect(f.callServerTool).toHaveBeenCalledTimes(1);
+      expect(f.state).toMatchObject({ boardId: a.board_id, token: tokenA });
+    });
+
     it("still follows a background workspace change in an idle default-opened panel", async () => {
       const f = draftFixture({ useRealReaders: true });
       expect(f.api.installBoardResult(reply(a, tokenA))).toBe(true);

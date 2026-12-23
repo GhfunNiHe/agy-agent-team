@@ -320,6 +320,7 @@ export async function readBoardActivity(
   stateDir: string,
   boardId: string,
   redact?: Redactor,
+  observe?: ActivityReadObservation,
 ): Promise<ActivityDocument | null> {
   try {
     if (typeof workspaceRoot !== "string" || workspaceRoot.length === 0) return null;
@@ -331,7 +332,7 @@ export async function readBoardActivity(
     if (!(await verifyStateDirectory(root, state))) return null;
     const boardDir = path.join(state, board);
     if (!(await verifyStateDirectory(state, boardDir))) return null;
-    return await readActivityFile(path.join(boardDir, ACTIVITY_FILE_NAME), board, redact);
+    return await readActivityFile(path.join(boardDir, ACTIVITY_FILE_NAME), board, redact, observe);
   } catch {
     return null;
   }
@@ -763,12 +764,13 @@ interface PrivateActivityFile {
   stats: nodeFs.BigIntStats;
 }
 
-async function readPrivateFile(filePath: string, maxBytes: number, swapsLeft = 3): Promise<PrivateActivityFile | null> {
+async function readPrivateFile(filePath: string, maxBytes: number, swapsLeft = 3, onMissing?: () => void): Promise<PrivateActivityFile | null> {
   let stats: nodeFs.BigIntStats;
   try {
     stats = await nodeFsp.lstat(filePath, { bigint: true });
   } catch (error) {
     const code = errorCodeOf(error);
+    if (code === "ENOENT") onMissing?.();
     if (code === "ENOENT" || code === "ELOOP" || code === "ENOTDIR") return null;
     throw persistenceFailure("read", filePath, error);
   }
@@ -829,12 +831,19 @@ function sameActivityFileVersion(a: nodeFs.BigIntStats, b: nodeFs.BigIntStats): 
 const MAX_ACTIVITY_CACHE_ENTRIES = 64;
 const activityParseCache = new Map<string, { stats: nodeFs.BigIntStats; digest: string; value: unknown }>();
 
+export interface ActivityReadObservation {
+  readonly now: number;
+  onVerified(): void;
+  onExpiry(at: number): void;
+}
+
 async function readActivityFile(
   filePath: string,
   boardId: string,
   redact?: Redactor,
+  observe?: ActivityReadObservation,
 ): Promise<ActivityDocument | null> {
-  const raw = await readPrivateFile(filePath, MAX_ACTIVITY_BYTES);
+  const raw = await readPrivateFile(filePath, MAX_ACTIVITY_BYTES, 3, observe && (() => observe.onVerified()));
   if (raw === null) return null;
   // Callers have already checked the real directory chain. Fold Windows casing
   // just as the path checks do; compare both metadata and the actual bytes.
@@ -857,20 +866,22 @@ async function readActivityFile(
 
   // Never cache caller-specific redaction or time-dependent states. The
   // normalizer builds fresh members, logs, messages and model usage buckets.
-  return normalizeActivityDocument(entry.value, boardId, redact);
+  const result = normalizeActivityDocument(entry.value, boardId, redact, observe);
+  if (result && normalizeTimestamp(isRecord(entry.value) ? entry.value.updated_at : undefined, "")) observe?.onVerified();
+  return result;
 }
 
-function normalizeActivityDocument(value: unknown, boardId: string, redact?: Redactor): ActivityDocument | null {
+function normalizeActivityDocument(value: unknown, boardId: string, redact?: Redactor, observe?: ActivityReadObservation): ActivityDocument | null {
   if (!isRecord(value) || !Array.isArray(value.members)) return null;
   const storedBoard = typeof value.board_id === "string" ? value.board_id : null;
   if (storedBoard !== null && storedBoard !== boardId) return null;
   const updatedAt = normalizeTimestamp(value.updated_at, nowIso());
-  const now = Date.now();
+  const now = observe?.now ?? Date.now();
   const members: ActivityMember[] = [];
   for (const candidate of value.members) {
     // Keep routing identities intact for the UI's opaque-id projection; only
     // model metadata needs the reader's redactor before its storage limits.
-    const member = normalizeActivityMember(candidate, updatedAt, undefined, true, now, redact);
+    const member = normalizeActivityMember(candidate, updatedAt, undefined, true, now, redact, observe);
     if (member !== null) members.push(member);
   }
   const messages: ActivityMessage[] = [];
@@ -896,6 +907,7 @@ function normalizeActivityMember(
   refresh = false,
   now = Date.now(),
   modelRedact = redact,
+  observe?: ActivityReadObservation,
 ): ActivityMember | null {
   if (!isRecord(value)) return null;
   const memberId =
@@ -942,18 +954,20 @@ function normalizeActivityMember(
     const modelName = sanitizeModelText(value.model_name, MAX_MODEL_NAME_LENGTH, modelRedact);
     if (modelName !== null) member.model_name = modelName;
   }
-  return refresh ? refreshMember(member, now) : member;
+  return refresh ? refreshMember(member, now, observe) : member;
 }
 
-function refreshMember(member: ActivityMember, now: number): ActivityMember {
+function refreshMember(member: ActivityMember, now: number, observe?: ActivityReadObservation): ActivityMember {
   const stateAt = Date.parse(member.state_at);
-  if (member.state === "completed" && Number.isFinite(stateAt) && now - stateAt >= ACTIVITY_COMPLETED_MS) {
-    return { ...member, state: "idle", state_at: member.updated_at };
+  if (member.state === "completed" && Number.isFinite(stateAt)) {
+    if (now - stateAt >= ACTIVITY_COMPLETED_MS) return { ...member, state: "idle", state_at: member.updated_at };
+    observe?.onExpiry(stateAt + ACTIVITY_COMPLETED_MS);
   }
   if ((member.kind === "native" || member.kind === "lead") && ACTIVE_ACTIVITY_STATES.includes(member.state)) {
     const updatedAt = Date.parse(member.updated_at);
-    if (Number.isFinite(updatedAt) && now - updatedAt > ACTIVITY_STALE_MS) {
-      return { ...member, state: "idle", state_at: member.updated_at };
+    if (Number.isFinite(updatedAt)) {
+      if (now - updatedAt > ACTIVITY_STALE_MS) return { ...member, state: "idle", state_at: member.updated_at };
+      observe?.onExpiry(updatedAt + ACTIVITY_STALE_MS + 1);
     }
   }
   return member;

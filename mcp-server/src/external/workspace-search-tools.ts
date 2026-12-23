@@ -100,10 +100,10 @@ export const PROTECTED_FILE_PATTERN =
   /^(?:\.env(?:\..*)?|.*\.env|.*\.pem|.*\.key|.*\.p12|.*\.pfx|.*\.keystore|.*\.jks|.*\.ppk|id_(?:rsa|dsa|ecdsa|ed25519)|.*\.npmrc|.*\.netrc|_netrc|.*\.pypirc|.*\.git-credentials|.*\.htpasswd|credentials|credentials\.json|secrets\.json|secrets\.ya?ml)$/iu;
 
 /**
- * Directories no traversal enters, on top of the protected ones. find_files also
- * skips the protected ones, so it never reports a path the other tools refuse.
+ * Directory names skipped while walking descendants, not explicit search roots.
+ * The protected-path checks still apply to both.
  */
-export const SKIPPED_DIRECTORY_NAMES: readonly string[] = ["node_modules"];
+export const SKIPPED_DIRECTORY_NAMES: readonly string[] = ["node_modules", "dist", "build", ".next", "target", ".venv", "coverage"];
 
 /** Nested worktrees live under .agent-team/worktrees; they are never traversed twice. */
 const WORKTREES_SEGMENT = "worktrees";
@@ -1669,7 +1669,7 @@ class SearchSlice {
   }
 }
 
-/** Directory names that are never entered during a traversal. */
+/** Descendants of the selected search root that are not entered. */
 function isSkippedDirectory(name: string): boolean {
   const lowered = name.toLowerCase();
   return SKIPPED_DIRECTORY_NAMES.includes(lowered) || lowered === WORKTREES_SEGMENT;

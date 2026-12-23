@@ -211,15 +211,17 @@ async function requireSameDirectory(directory: CheckedDirectory): Promise<void> 
 }
 
 /** Reads the archive marker of one board directory; null means no valid marker. */
-async function readArchiveMarker(directory: CheckedDirectory): Promise<{ archivedAt?: string } | null> {
-  return (await readCheckedBoardFile(directory, BOARD_ARCHIVE_FILE, MAX_ARCHIVE_BYTES, async (handle, opened) => {
+async function readArchiveMarker(directory: CheckedDirectory, onUncertain?: () => void): Promise<{ archivedAt?: string } | null> {
+  const marker = await readCheckedBoardFile(directory, BOARD_ARCHIVE_FILE, MAX_ARCHIVE_BYTES, async (handle, opened) => {
     const buffer = await readSizedBytes(handle, Number(opened.size));
     if (buffer === null) return null;
     const parsed: unknown = JSON.parse(buffer.toString("utf8"));
     if (!isJsonObject(parsed) || parsed.archived !== true) return null;
     const at = typeof parsed.archived_at === "string" ? Date.parse(parsed.archived_at) : Number.NaN;
     return Number.isFinite(at) ? { archivedAt: new Date(at).toISOString() } : {};
-  })) ?? null;
+  });
+  if (marker === null) onUncertain?.();
+  return marker ?? null;
 }
 
 interface BoardTaskCounts {
@@ -687,10 +689,11 @@ export async function isBoardArchived(
   workspaceRoot: string,
   stateDir: string,
   boardId: string,
+  onUncertain?: () => void,
 ): Promise<BoardArchiveState> {
   const directory = await resolveBoardDirectory(workspaceRoot, stateDir, boardId);
-  if (directory === null) return { archived: false };
-  const marker = await readArchiveMarker(directory);
+  if (directory === null) { onUncertain?.(); return { archived: false }; }
+  const marker = await readArchiveMarker(directory, onUncertain);
   if (marker === null) return { archived: false };
   return marker.archivedAt === undefined
     ? { archived: true }

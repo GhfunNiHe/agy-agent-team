@@ -191,33 +191,6 @@ function isExplicitLoopback(address) {
   return !!match && match[0] === address && Number(match[1]) >= 1 && Number(match[1]) <= 65535;
 }
 
-// The host injects this variable only when the unified Aux Pane Web UI is
-// enabled; a missing, empty or invalid value keeps the Sidecar in the
-// documented headless wake-only mode.
-const SIDECAR_WEB_PORT_ENV = "ANTIGRAVITY_SIDECAR_WEB_PORT";
-// The board state directory decides which instance owns a member; the Aux Pane
-// bridge must forward with the same value the MCP runtime was started with.
-const STATE_DIR_ENV = "AGENT_TEAM_STATE_DIR";
-
-/** Valid Aux Pane port (1..65535), or undefined for headless wake-only mode. */
-export function parseSidecarWebPort(value) {
-  if (typeof value === "number") {
-    return Number.isInteger(value) && value >= 1 && value <= 65535 ? value : undefined;
-  }
-  if (typeof value !== "string") return undefined;
-  const text = value.trim();
-  if (!/^[0-9]{1,5}$/u.test(text)) return undefined;
-  const port = Number(text);
-  return port >= 1 && port <= 65535 ? port : undefined;
-}
-
-/** Explicit board state directory injected by the host, or undefined for the default. */
-export function parseSidecarStateDir(value) {
-  if (typeof value !== "string") return undefined;
-  const text = value.trim();
-  return text.length > 0 ? text : undefined;
-}
-
 export function agentapiEnv(host, platform = process.platform) {
   const env = {};
   for (const name of AGENTAPI_ENV_KEYS) {
@@ -591,7 +564,7 @@ export function createWakeConsumer(options = {}) {
       checkDirectories(directory);
       await mkdir(directory, { recursive: true, mode: 0o700 });
       checkDirectories(directory);
-      // A standby keeps its Aux Pane alive but cannot flush or stamp state.
+      // A standby cannot flush or stamp state.
       // Restore the cursor only after the previous owner has drained its writes.
       let restored;
       while (!cancelled()) {
@@ -649,44 +622,16 @@ async function main() {
   const authStatus = env[AGENTAPI_CSRF] ? "available for loopback" : "not forwarded";
   log(`Agent API startup context: address ${addressStatus}; host authentication ${authStatus}.`);
   const consumer = createWakeConsumer();
-  // The unified Aux Pane Web UI is strictly opt-in: it binds only when the host
-  // injected a valid port, so a plain headless Sidecar never opens a listener.
-  const webServer = await startAuxPaneWebServer(
-    parseSidecarWebPort(process.env[SIDECAR_WEB_PORT_ENV]),
-    parseSidecarStateDir(process.env[STATE_DIR_ENV]),
-  );
   let closing = false;
   const shutdown = () => {
     if (closing) return;
     closing = true;
     void consumer.stop().catch(() => undefined);
-    if (webServer !== undefined) void webServer.close().catch(() => undefined);
     setTimeout(() => process.exit(0), AGENTAPI_TIMEOUT_MS + 500).unref();
   };
   process.on("SIGTERM", shutdown);
   process.on("SIGINT", shutdown);
   await consumer.run();
-}
-
-/** Starts the loopback Aux Pane server; undefined keeps wake-only mode. */
-async function startAuxPaneWebServer(port, stateDir) {
-  if (port === undefined) return undefined;
-  try {
-    const { createSidecarWebServer } = await import("./web-ui.mjs");
-    const server = createSidecarWebServer({
-      port,
-      ...(stateDir === undefined ? {} : { stateDir }),
-    });
-    const started = await server.start();
-    log(`Aux Pane Web UI listening on 127.0.0.1:${started.port}`);
-    return server;
-  } catch (error) {
-    const reason = error !== null && typeof error === "object" && typeof error.message === "string"
-      ? safeSummary(error.message) : "unknown error";
-    // A missing or busy port must never break lead-wake delivery.
-    log(`Could not start the Aux Pane Web UI: ${reason}`);
-    return undefined;
-  }
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))) {

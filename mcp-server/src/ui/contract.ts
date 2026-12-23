@@ -1,8 +1,8 @@
 import type { MemberContinuationEvidence, MemberRuntimeEvidence } from "../external/member-capabilities.js";
 import type { PlanDecisionSource, ReviewDecisionSource, ReviewEligibility } from "../types.js";
 
-/** Shared plugin version constant used across MCP Server and Sidecar Web Bridge. */
-export const PLUGIN_VERSION = "1.1.2";
+/** Shared plugin version used by the MCP server and App. */
+export const PLUGIN_VERSION = "1.2.0";
 
 /** The canonical and experimental names of this plugin, not arbitrary owner prefixes. */
 export const AGENT_TEAM_PLUGIN_NAMES = ["agent-team", "rein1t--agent-team"] as const;
@@ -276,7 +276,18 @@ export interface UiPlanDetailPage {
   draft_tasks: UiPlanDetailTask[];
 }
 
+export const SNAPSHOT_IDLE_MAX_MS = 5_000;
+
+/** A selected App view already holds the exact payload for this opaque version. */
+export interface UiSnapshotUnchanged {
+  unchanged: true;
+  version: string;
+  nextRefreshMs: number;
+}
+
 export interface UiSnapshot {
+  version?: string;
+  nextRefreshMs?: number;
   board_id: string;
   nodes: UiNode[];
   edges: UiEdge[];

@@ -41,7 +41,7 @@ export function createSettingsView(ctx: ViewContext, actions: {
   let avatarSettings: ReturnType<typeof createAvatarSettingsPanel> | undefined;
   let runtimePolicy: ReturnType<typeof createRuntimePolicyView> | undefined;
 
-  const { refreshAppearanceLocale, setHostContext, onThemeChange, applySurfaceStyle, syncThemeSettingsUi, calibrateSurfaceStyle, disposeAppearance } = createAppearanceView(ctx);
+  const { refreshAppearanceLocale, setHostContext, applySurfaceStyle, syncThemeSettingsUi, calibrateSurfaceStyle, disposeAppearance } = createAppearanceView(ctx);
 
   function mountAvatarSettings() {
     if (avatarSettings) return avatarSettings;
@@ -900,7 +900,7 @@ export function createSettingsView(ctx: ViewContext, actions: {
   }
 
   return {
-    refreshLocale, setHostContext, onThemeChange, showSettings, updateSettingsPanels, updateAvatarSettings,
+    refreshLocale, setHostContext, showSettings, updateSettingsPanels, updateAvatarSettings,
     connectionShown, connectionLocked, acceptConnectionNavigation, finishConnectionNavigation, calibrateSurfaceStyle,
     loadApproval, loadRuntimePolicy, invalidateRuntimePolicy, promoteConfirmedWorkspaceDraft, hasUnsavedSettingsDraft, disposeSettings,
   };

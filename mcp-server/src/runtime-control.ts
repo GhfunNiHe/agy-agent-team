@@ -1,9 +1,8 @@
 /**
- * Sidecar <-> MCP Server Local Control Channel (v0.5.0 M1).
+ * MCP Server Local Control Channel.
  *
- * Lets the Aux Pane Sidecar Web UI forward live runtime control actions
- * (`team_ui_member_action`, `team_ui_member_switch_model`, `team_ui_task_reassign_retry`)
- * to the running MCP Server process over an authenticated loopback-only HTTP channel.
+ * Exposes runtime health, ownership and control over an authenticated
+ * loopback-only HTTP channel.
  *
  * Security invariants:
  * - Binds strictly to `127.0.0.1` on an ephemeral port (`0`).
@@ -1055,7 +1054,7 @@ export async function probeRuntimeBoardMembers(
 }
 
 /**
- * Forwards a runtime UI control tool call from the Sidecar bridge to the live MCP Server.
+ * Forwards a local runtime UI control call to its owning MCP server.
  */
 export async function forwardRuntimeControlTool(
   toolName: string,

@@ -6,7 +6,8 @@ import { describe, expect, it, vi } from "vitest";
 import { updateBoardActivity } from "../src/activity.js";
 import { memberCapability } from "../src/external/member-capabilities.js";
 import { probeRuntimeBoardMembers, startRuntimeControlServer, type RuntimeControlServerOptions } from "../src/runtime-control.js";
-import { createSidecarWebBridge } from "../src/sidecar-web-bridge.js";
+import { TaskBoard } from "../src/task-board.js";
+import { buildUiSnapshot } from "../src/ui/snapshot.js";
 import { applyLiveMemberCapabilities } from "../src/tools/ui-tools.js";
 import type { UiNode } from "../src/ui/contract.js";
 
@@ -128,13 +129,12 @@ describe("actual member continuation evidence", () => {
     })).toMatchObject({ can_continue: false, can_continue_reason: reason });
   });
 
-  it("delivers only generation-matched, validated evidence through the MCP entry and Sidecar", async () => {
-    const home = await mkdtemp(join(tmpdir(), "agent-team-03b-sidecar-"));
+  it("delivers only generation-matched, validated evidence through the MCP runtime probe and shared snapshot projection", async () => {
+    const home = await mkdtemp(join(tmpdir(), "agent-team-03b-runtime-"));
     const workspaceRoot = home;
     const stateDir = ".agent-team";
     const boardId = "default";
-    const env = { AGENT_TEAM_WORKSPACE_ROOT: workspaceRoot };
-    const bridge = createSidecarWebBridge({ home, stateDir, env });
+    const board = new TaskBoard({ workspaceRoot, boardId, stateDir });
     const start = vi.fn((options: RuntimeControlServerOptions) => startRuntimeControlServer({ ...options, home }));
     const listeners = [[process, "SIGINT"], [process, "SIGTERM"], [process.stdin, "end"]] as const;
     const original = listeners.map(([target, event]) => target.rawListeners(event));
@@ -201,12 +201,18 @@ describe("actual member continuation evidence", () => {
       await start.mock.results[0]!.value;
       await vi.waitFor(() => expect(connect).toHaveBeenCalledOnce());
 
-      const snapshot = await bridge.handleTool("team_ui_get_snapshot", { workspace_root: workspaceRoot, board_id: boardId });
-      expect(snapshot.runtime_connected).toBe(true);
-      const find = (id: string) => (snapshot.nodes as UiNode[]).find(node => node.id === id);
+      const probe = await probeRuntimeBoardMembers({ home, workspaceRoot, stateDir, boardId });
+      expect(probe.connected).toBe(true);
+      const snapshot = await buildUiSnapshot(board);
+      for (const node of snapshot.nodes) {
+        const live = probe.members.find(member => member.member_id === node.id);
+        if (live) applyLiveMemberCapabilities(node, live);
+      }
+      const find = (id: string) => snapshot.nodes.find(node => node.id === id);
       const current = find(member.member_id);
       expect(current).toMatchObject(window);
-      expect(find("ext:reused")).toMatchObject({ can_kill: false, can_continue: false });
+      expect(find("ext:reused")).toMatchObject({ can_kill: false });
+      expect(find("ext:reused")?.can_continue).not.toBe(true);
       expect(find("ext:legacy")).toMatchObject({ can_kill: true });
       expect(find("ext:invalid")).toMatchObject(window);
       expect(current).toMatchObject(evidence);
@@ -221,10 +227,10 @@ describe("actual member continuation evidence", () => {
       expect.soft(find(unpriced.member_id)).toMatchObject({ budget_cost_reason: "unmeasurable" });
       expect.soft(find(paid.member_id)).toMatchObject({ budget_cost_reason: "exhausted" });
       expect(find(costLegacy.member_id)).not.toHaveProperty("budget_cost_reason");
-      expect(find("ext:cost-stale")).toMatchObject({ can_kill: false, can_continue: false });
+      expect(find("ext:cost-stale")).toMatchObject({ can_kill: false });
+      expect(find("ext:cost-stale")?.can_continue).not.toBe(true);
       expect(find("ext:cost-stale")).not.toHaveProperty("budget_cost_reason");
       expect(JSON.stringify(snapshot)).not.toContain(privateDetail);
-      const probe = await probeRuntimeBoardMembers({ home, workspaceRoot, stateDir, boardId });
       expect(probe.members.find(m => m.member_id === unpriced.member_id)?.budget).toMatchObject({ can_continue: false });
       expect(probe.members.find(m => m.member_id === paid.member_id)?.budget).toMatchObject({ can_continue: true });
       expect(JSON.stringify(probe)).not.toContain(privateDetail);
@@ -254,9 +260,9 @@ describe("actual member continuation evidence", () => {
         expect(directConflict).toMatchObject(gate);
         expect(directConflict).not.toHaveProperty("budget_cost_reason");
         expect(JSON.stringify(directConflict)).not.toContain(privateDetail);
-        const sidecar = find(id);
-        expect.soft(sidecar, `${id}: Sidecar must not omit a known blocker`).toMatchObject(gate);
-        expect.soft(sidecar, `${id}: Sidecar must not invent a cost reason`).not.toHaveProperty("budget_cost_reason");
+        const projected = find(id);
+        expect.soft(projected, `${id}: projection must not omit a known blocker`).toMatchObject(gate);
+        expect.soft(projected, `${id}: projection must not invent a cost reason`).not.toHaveProperty("budget_cost_reason");
         expect.soft(probe.members.find(m => m.member_id === id)?.budget, `${id}: health must preserve all known blockers`)
           .toMatchObject({ exhausted: expect.arrayContaining(gate.budget_exhausted) });
       }
@@ -275,7 +281,7 @@ describe("actual member continuation evidence", () => {
       vi.doUnmock("../src/runtime-control.js");
       vi.unstubAllEnvs();
       try {
-        await bridge.close();
+        await board.close();
       } finally {
         try {
           const handle = await start.mock.results[0]?.value;

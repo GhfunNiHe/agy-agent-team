@@ -10,7 +10,7 @@
 <sub>Start with native agents, no setup required, or bring in external models from multiple providers as needed.</sub></p>
 
 <p>
-  <a href="https://github.com/rein1t/agy-agent-team/releases"><img src="https://img.shields.io/badge/version-v1.1.2-f59e0b?style=flat-square" alt="Version v1.1.2" /></a>
+  <a href="https://github.com/rein1t/agy-agent-team/releases"><img src="https://img.shields.io/badge/version-v1.2.0-f59e0b?style=flat-square" alt="Version v1.2.0" /></a>
   <a href="https://antigravity.google/"><img src="https://img.shields.io/badge/Antigravity-Plugin%20%2B%20MCP%20App-4285f4?style=flat-square" alt="Antigravity Plugin + MCP App" /></a>
   <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/Node.js-%3E%3D22.19.0-339933?style=flat-square&amp;logo=nodedotjs&amp;logoColor=white" alt="Node.js >= 22.19.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MITNC--1.0-red?style=flat-square" alt="MITNC-1.0 License" /></a>
@@ -20,9 +20,9 @@
 
 </div>
 
-Version `1.1.2`. The Lead proposes a plan; once approved, tasks appear on a shared, persistent board that tracks dependencies, revisions, and write scopes. Downstream work starts only after verification and any required independent review pass. Native members need no extra API key, while external models require explicit project-level authorization.
+Version `1.2.0`. The Lead proposes a plan; once approved, tasks appear on a shared, persistent board that tracks dependencies, revisions, and write scopes. Downstream work starts only after verification and any required independent review pass. Native members need no extra API key, while external models require explicit project-level authorization.
 
-> **Quickest start**: Download `agent-team-v1.1.2.zip` from the `v1.1.2` entry on [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) (preferred for manual installation; not Source code) → extract it into a directory that directly contains `plugin.json` and `dist/` → run `agy plugin validate . --strict` and `agy plugin install .` in that directory → restart MCP and start a new conversation. See [Installation](#installation), then copy the [example prompt](#collaboration-example) to run your first collaboration.
+> **Quickest start**: Download `agent-team-v1.2.0.zip` from the `v1.2.0` entry on [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) (preferred for manual installation; not Source code) → extract it into a directory that directly contains `plugin.json` and `dist/` → run `agy plugin validate . --strict` and `agy plugin install .` in that directory → restart MCP and start a new conversation. See [Installation](#installation), then copy the [example prompt](#collaboration-example) to run your first collaboration.
 
 <p align="center">
   <img src="assets/screenshots/en/board.png" alt="Dark-mode collaboration board with task columns and a team topology showing Team Lead, Claude-chan, DeepSeek-chan, GPT-chan, and Qwen-chan" width="100%" />
@@ -36,8 +36,8 @@ Prerequisites: Google Antigravity with a working `agy` CLI and **Node.js ≥ 22.
 
 ### Prebuilt ZIP (preferred for manual installs)
 
-1. Download `agent-team-v1.1.2.zip` from the `v1.1.2` **Assets** on [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases); **do not choose GitHub's auto-generated `Source code (zip)` or `Source code (tar.gz)`** (they are unbuilt source snapshots and omit `dist/`). The four 1.1.2 assets are fixed as `agent-team-v1.1.2.zip`, `agent-team-v1.1.2.zip.sha256`, `agent-team.tar.gz`, and `agent-team.tar.gz.sha256`.
-2. Recommended checksum check: compare `Get-FileHash .\agent-team-v1.1.2.zip -Algorithm SHA256` (or `sha256sum -c agent-team-v1.1.2.zip.sha256`) with the value in `agent-team-v1.1.2.zip.sha256` in the same folder; use `agent-team.tar.gz.sha256` for the tar.gz. Each sidecar matches only its own archive.
+1. Download `agent-team-v1.2.0.zip` from the `v1.2.0` **Assets** on [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases); **do not choose GitHub's auto-generated `Source code (zip)` or `Source code (tar.gz)`** (they are unbuilt source snapshots and omit `dist/`). The four 1.2.0 assets are fixed as `agent-team-v1.2.0.zip`, `agent-team-v1.2.0.zip.sha256`, `agent-team.tar.gz`, and `agent-team.tar.gz.sha256`.
+2. Recommended checksum check: compare `Get-FileHash .\agent-team-v1.2.0.zip -Algorithm SHA256` (or `sha256sum -c agent-team-v1.2.0.zip.sha256`) with the value in `agent-team-v1.2.0.zip.sha256` in the same folder; use `agent-team.tar.gz.sha256` for the tar.gz. Each sidecar matches only its own archive.
 3. Extract the archive into a dedicated directory and confirm that it **directly contains** `plugin.json`, `mcp_config.json`, and `dist/`. If extraction creates an extra wrapper folder, move into the inner directory first.
 4. Run the following in that directory:
 
@@ -53,7 +53,7 @@ Prerequisites: Google Antigravity with a working `agy` CLI and **Node.js ≥ 22.
 <details>
 <summary><b>Prebuilt archive contents and tar.gz details</b></summary>
 
-`agent-team.tar.gz` and `agent-team-v1.1.2.zip` are two archives of the **same payload**: after extraction they contain the same file set and identical per-file bytes. The tar.gz is for marketplaces that require a `.tar.gz` asset (ZIP remains the preferred manual install); extract it with `tar -xzf agent-team.tar.gz` and follow the same steps. It is **not** GitHub's auto-generated `Source code (tar.gz)` snapshot. At build time both archives are extracted and content-checked independently, and each gets its own standalone MCP handshake; all four files are written only after both pass, any validation or handshake failure produces no files, and existing output files are never overwritten.
+`agent-team.tar.gz` and `agent-team-v1.2.0.zip` are two archives of the **same payload**: after extraction they contain the same file set and identical per-file bytes. The tar.gz is for marketplaces that require a `.tar.gz` asset (ZIP remains the preferred manual install); extract it with `tar -xzf agent-team.tar.gz` and follow the same steps. It is **not** GitHub's auto-generated `Source code (tar.gz)` snapshot. At build time both archives are extracted and content-checked independently, and each gets its own standalone MCP handshake; all four files are written only after both pass, any validation or handshake failure produces no files, and existing output files are never overwritten.
 
 > [!NOTE]
 > Both the prebuilt ZIP and tar.gz include the complete `dist/`. **Do not** run `npm ci`, `npm run build`, or `npm test` in the extracted directory: it has no `mcp-server/src`, tests, `node_modules`, or build dependencies, and is not a source checkout. Do not replace `dist/ui/task-board.html` on its own.
@@ -71,7 +71,7 @@ npm ci
 npm run build
 ```
 
-`npm run build` type-checks both server and browser TypeScript, then outputs the MCP server, Hooks, Sidecar bridge, avatar assets, and `dist/ui/task-board.html`. Next, run `agy plugin validate . --strict`, `agy plugin install .`, and `agy plugin list --json` (same as the prebuilt ZIP), and restart MCP. After pulling source updates, rebuild, validate, reinstall, and restart MCP. For code changes or tests, see [Development and self-checks](#development-and-self-checks). Build and test dependencies and the optional `sharp` dependency are installed by `npm ci` only in a source checkout and are not in the prebuilt archives.
+`npm run build` type-checks both server and browser TypeScript, then outputs the MCP server, Hooks, avatar assets, and `dist/ui/task-board.html`. Next, run `agy plugin validate . --strict`, `agy plugin install .`, and `agy plugin list --json` (same as the prebuilt ZIP), and restart MCP. After pulling source updates, rebuild, validate, reinstall, and restart MCP. For code changes or tests, see [Development and self-checks](#development-and-self-checks). Build and test dependencies and the optional `sharp` dependency are installed by `npm ci` only in a source checkout and are not in the prebuilt archives.
 
 ## Collaboration example
 
@@ -114,7 +114,7 @@ Key operating boundaries during collaboration:
 
 ## Dashboard and settings
 
-**Entry points**: the MCP App provides both the standalone full page under **Plugins → Agent Team** in the left sidebar and the **Agent Team** panel in the right-side **Aux Pane**. The Lead can also call `team_ui_open` with the project's absolute path (`workspace_root`) and `board_id`. When enabled, the `team-wake` Sidecar runs headlessly (`has_web_ui: false`) for automatic wakeups and adds no duplicate **Agent Team** menu entry.
+**Entry points**: the MCP App provides both the standalone full page under **Plugins → Agent Team** in the left sidebar and the **Agent Team** panel in the right-side **Aux Pane**. The Lead can also call `team_ui_open` with the project's absolute path (`workspace_root`) and `board_id`. When enabled, the `team-wake` Sidecar runs headlessly (`has_web_ui: false`) for automatic wakeups. It does not serve a Web UI or add another **Agent Team** menu entry.
 
 Opening the board manually only restores already discovered boards—it never auto-creates or remembers a default board. Use the top bar to switch projects/boards, toggle **Show Archived**, or click **Retry**; if no board exists yet, specify the project and `board_id` in chat first. The standalone full page is not bound to a conversation and cannot send quick messages or relay requests, though unsent drafts stay intact so you can copy them back into chat. Live external-member actions remain governed by runtime permissions.
 
@@ -136,7 +136,7 @@ Opening the board manually only restores already discovered boards—it never au
 | **Orchestration & Policies** | Approval mode and scope, **Write config to enable** for the `team-wake` Sidecar (click again to confirm), and runtime policy. |
 | **Diagnostics & Maintenance** | **Environment Check** (use **Run check**; compares the running plugin's own `plugin.json` and `package.json` with the standalone MCP runtime version, plus the Sidecar/runtime control channel, proxy, and config), **Archive Current Board**, **Clean up completed boards**, and **Clean up leftover worktrees**. |
 
-- **Display Language**: The preference is saved globally in `~/.gemini/config/agent-team/ui-preferences.json` and shared across the MCP App and Sidecar. An explicitly saved language takes precedence. In Auto, the order is URL `?lang=` → `hostContext.locale` → browser language preferences → `zh-CN` fallback.
+- **Display Language**: The MCP App uses the global preference stored in `~/.gemini/config/agent-team/ui-preferences.json`. An explicitly saved language takes precedence. In Auto, the order is URL `?lang=` → `hostContext.locale` → browser language preferences → `zh-CN` fallback.
 
 <details>
 <summary><b>Approval precedence, protected credentials, and runtime policy details</b></summary>
@@ -174,7 +174,7 @@ For day-to-day use, the example and settings above are enough. Expand below when
 - `write_scopes` are a warning boundary, not a file lock. Edit only within your scope; if you need to go outside it, discover overlap, or find a missing interface, contact the owner or the Lead first. `output` is at most 16,384 characters; put long content in `.agent-team/artifacts/<board_id>/` and register it in `artifact_paths` (deduplicated, at most 8 entries, each 1–240 characters, workspace-relative paths; absolute paths, `..`, control characters, and links outside the workspace are forbidden). The CLI `progress` / `complete` commands accept a repeatable `--artifact <path>`.
 - The Lead sends messages only after binding native members' real session UUIDs (`team_native_bind`); do not invent UUIDs or mine session files. If a model is unavailable or unconfirmed, ask the user; do not silently substitute. Construction and review must use separate members even when they share a model. Members without MCP can use the `--board` CLI inside their existing sandbox (see [Hooks and CLI](skills/agent-team/references/hooks-and-cli.md)). When output is explicitly marked as truncated, re-read the target and state and continue in small chunks, verifying as you go; do not "fix" truncation by raising budgets.
 - **Approval, verification, and retroactive review.** `strict` accepts a decision on the current `revision` only through the board UI; models cannot approve or reject with `team_plan_decide`. Before enabling approval, the board must show every task from that revision with its full description, dependencies, write scopes, verification command and timeout, and review settings; a matching task count alone does not prove completeness. Refresh and reread if data is missing, loading fails, or the revision changes. If a previous decision was not confirmed, check the board state and, if it is still a draft, reload it in full before deciding again rather than retrying blindly. Under `follow-host`, the Lead uses `team_plan_decide` with the latest `expected_revision`, subject to host authorization; `auto` approves on proposal. Do not bypass a requested review or change approval modes on your own. Hook prompts are advisory: they do not substitute for a UI decision, rewrite `journal.jsonl`, or change host permissions. Activity events do write `activity.json`.
-- **UI decision provenance.** A UI audit source means only that the request came through the board’s MCP App or Sidecar channel. It does not prove a natural person’s identity, intent, presence, or click.
+- **UI decision provenance.** `ui` in the audit record means only that the request came through the board UI; it does not distinguish the MCP App from the legacy Sidecar or prove a natural person’s identity, intent, presence, or click.
 - **SEC-002A (closed with risk accepted).** `team_ui_approval_save`, `team_ui_plan_decide`, and `team_ui_task_review` are intended for the board UI only, not for ordinary model tools. This version accepts the residual risk and skips isolation testing in the real Antigravity host. That isolation remains unverified; local automation is not evidence of real-host enforcement.
 - **SEC-002B product boundary.** This work does not protect the plugin from tampering by same-account processes with arbitrary shell or disk-write access, nor does it provide strong identity or natural-person guarantees.
 - After a failed verification, first re-read the latest revision and fix it; after `reopen`, old verdicts are invalid and verification and review must be repeated. Independent review is required only when `review_model` is valid and the review round count is nonzero; the reviewer is fresh and read-only, receives the goal, artifacts, in-scope diff, and verification results, and does not edit the reviewed files.
@@ -195,7 +195,7 @@ For day-to-day use, the example and settings above are enough. Expand below when
 | Symptom | What to do first |
 | --- | --- |
 | Tools or pages unchanged after an update | Restart MCP and start a new conversation. Only four task tools stay loaded at all times: `team_task_create`, `team_task_get`, `team_task_list`, `team_task_update`; the rest load on demand. |
-| Right-side Aux Pane missing | The MCP App provides this entry, not the `team-wake` Sidecar. Confirm you are using the 1.1.2 package, then restart MCP and start a new conversation. |
+| Right-side Aux Pane missing | The MCP App provides this entry, not the `team-wake` Sidecar. Confirm you are using the 1.2.0 package, then restart MCP and start a new conversation. |
 | Member paused or interrupted | Check `prompt_usage`, `usage`, and `budget.exhausted` via `team_external_status`; adding turns cannot clear token, cost, verification, or review blocks; add `continue_tokens` / `continue_cost_usd` only with authorization. |
 | Automatic compaction failed | `compaction_failed` is not turn exhaustion; retry with `retry_compaction: true` + `continue_turns` as described above. |
 | Automatic wakeup unavailable | If `team_external_wait` reports `wake_inactive_reason: lead_not_bound` on a persistent board, have the Lead bind its current conversation with `team_native_bind`. The same Lead session can rebind from one board to another. End your turn to wait for wakeup only when the consumer is healthy, the Lead is bound to this board, and alerts/gaps are handled with only waiting left; otherwise use `team_external_wait` and do not poll. |

@@ -1,6 +1,5 @@
 import { readFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setImmediate } from "node:timers/promises";
@@ -18,24 +17,6 @@ import { TaskBoard } from "../src/task-board.js";
 import { applyLiveMemberCapabilities } from "../src/tools/ui-tools.js";
 import type { UiNode, UiSnapshot } from "../src/ui/contract.js";
 import { DraftStash, boardDraftKey, hasUnsentDraft } from "../ui/draft-stash.js";
-
-// P2-08: the real Sidecar host bridge (bundled from host-transport.ts) plus the
-// member view it drives, so a hostless top-level window is exercised end to end.
-interface RelayBridge {
-  sendHostPrompt(text: string): Promise<boolean>;
-  openDeepLink?(uri: string): Promise<boolean> | boolean | void;
-  memberStandaloneUrl?(boardId: string, memberId: string, workspaceRoot?: string): string;
-}
-type HostTransportFactory = (options?: { baseUrl?: string; fetchImpl?: typeof fetch }) => RelayBridge;
-let createHostTransport: HostTransportFactory | null = null;
-interface FakeHostWindow {
-  parent?: FakeHostWindow;
-  top?: FakeHostWindow;
-  postMessage?: (message: unknown, targetOrigin?: string) => void;
-  location?: { origin: string; protocol: string; hostname: string; search: string };
-  document?: { querySelector?: (selector: string) => unknown };
-  sidecar?: Record<string, unknown>;
-}
 
 // Browser bundle in an isolated document. Count detachments as well as references:
 // moving the same sprite to a freshly built parent still restarts CSS playback.
@@ -96,6 +77,7 @@ class Control {
     if (selector.startsWith("#")) return this.id === selector.slice(1);
     if (selector.startsWith(".")) return this.className.split(" ").includes(selector.slice(1));
     if (selector === "[data-member-action]") return Boolean(this.dataset.memberAction);
+    if (selector === "[data-native-conversation]") return this.dataset.nativeConversation === "true";
     return selector.split("[")[0] === this.tag;
   }
   querySelectorAll(selector: string): Control[] {
@@ -138,28 +120,12 @@ beforeAll(async () => {
     platform: "browser", target: "es2022", bundle: true, globalName: "Reader", format: "iife", write: false,
   });
   readSnapshot = new Script(reader.outputFiles[0]!.text + "\nReader.readSnapshot;").runInNewContext();
-  const transport = await build({
-    stdin: {
-      resolveDir: resolve(import.meta.dirname, "../ui"),
-      contents: 'export { createSidecarHttpTransport } from "./host-transport.ts";',
-      loader: "ts",
-    },
-    platform: "node", target: "node22", format: "cjs", bundle: true, write: false,
-  });
-  const code = transport.outputFiles[0]?.text;
-  if (code === undefined) throw new Error("the host-transport bundle is empty");
-  const holder: { exports: Record<string, unknown> } = { exports: {} };
-  const load = new Script("(function (module, exports, require) {\n" + code + "\n})").runInThisContext() as
-    (module: typeof holder, exports: Record<string, unknown>, require: NodeJS.Require) => void;
-  load(holder, holder.exports, createRequire(import.meta.url));
-  const factory = holder.exports.createSidecarHttpTransport;
-  if (typeof factory !== "function") throw new Error("the host-transport bundle has no createSidecarHttpTransport");
-  createHostTransport = factory as HostTransportFactory;
 });
 
-function mount(kind: UiNode["kind"] = "external", bridge: RelayBridge | null = null, app?: Pick<App, "sendMessage" | "getHostCapabilities">, portraitSrc?: string) {
+function mount(kind: UiNode["kind"] = "external", app?: Pick<App, "sendMessage" | "getHostCapabilities"> & Partial<Pick<App, "openLink">>, portraitSrc?: string,
+  writeText?: (text: string) => Promise<void>,) {
   doc.activeElement = null; doc.hidden = false;
-  const create = bundle.runInNewContext({ document: doc, HTMLElement: Control, AbortController, Image: class { async decode() {} }, window: { setTimeout: vi.fn(), clearTimeout: vi.fn() } }) as
+  const create = bundle.runInNewContext({ document: doc, navigator: { clipboard: writeText ? { writeText } : undefined }, HTMLElement: Control, AbortController, Image: class { async decode() {} }, window: { setTimeout: vi.fn(), clearTimeout: vi.fn() } }) as
     (context: unknown, actions: unknown) => { renderMemberView(): void; closeMember(): void };
   const head = new Control(), body = new Control(), actions = new Control(), mini = new Control();
   const back = new Control("button");
@@ -168,7 +134,7 @@ function mount(kind: UiNode["kind"] = "external", bridge: RelayBridge | null = n
   head.append(back, mini);
   const elements = {
     memberBack: back, memberMini: mini, memberBody: body, memberActions: actions, memberTabs: [],
-    memberShell: new Control(), viewMember: new Control(), memberTabsGroup: new Control(), memberOpen: new Control(),
+    memberShell: new Control(), viewMember: new Control(), memberTabsGroup: new Control(),
     memberStatus: new Control(), memberName: new Control(), memberModel: new Control(), memberStatusLabel: new Control(),
   };
   elements.viewMember.append(head, body, actions);
@@ -178,7 +144,7 @@ function mount(kind: UiNode["kind"] = "external", bridge: RelayBridge | null = n
     usage: { input_tokens: 120, output_tokens: 6 }, cost_usd: 1.5,
   };
   const state = {
-    surface: "member", standaloneMember: null as { memberId: string } | null, statusKind: "none", memberTab: "overview", sidecarBridge: bridge, sessionGeneration: 1,
+    surface: "member", statusKind: "none", memberTab: "overview", sessionGeneration: 1,
     readingExpanded: false, selectedNodeId: node.id, boardId: "test", token: "token", snapshot: { runtime_connected: false },
     workspaceRoot: "", availableModelAliases: [{ alias: "model-1" }, { alias: "model-2" }], drafts: {}, draftVersions: {},
     relayDrafts: {} as Record<string, string>, relayDraftVersions: {} as Record<string, number>, avatarPlane: { activePackId: "pack" }, relaySending: false, sending: false,
@@ -209,6 +175,124 @@ function deferred<T = unknown>() {
 function preview(text: string) {
   return { structuredContent: { entries: [{ index: 1, role: "assistant", blocks: [{ kind: "text", text }] }] } };
 }
+
+describe("MCP native conversation links", () => {
+  const conversation = "00000000-0000-4000-8000-000000000098";
+  const replacement = "00000000-0000-4000-8000-000000000099";
+  const uri = `conversation://${conversation}`;
+  const openButton = (actions: Control) => {
+    const button = actions.querySelector("[data-native-conversation]");
+    if (!button) throw new Error("missing native conversation button");
+    return button;
+  };
+
+  it("uses openLink only when the host advertises the SDK capability", async () => {
+    const openLink = vi.fn().mockResolvedValue({});
+    const copy = vi.fn().mockResolvedValue(undefined);
+    const f = mount("lead", { getHostCapabilities: () => ({ openLinks: {} }), sendMessage: vi.fn(), openLink }, undefined, copy);
+    f.node.conversation_id = conversation;
+    f.view.renderMemberView();
+    openButton(f.actions).fire("click");
+    await setImmediate();
+    expect(openLink).toHaveBeenCalledExactlyOnceWith({ url: uri });
+    expect(copy).not.toHaveBeenCalled();
+  });
+
+  it.each(["unadvertised", "rejected", "error"])("offers a safe URI for %s host actions", async (mode) => {
+    const openLink = mode === "rejected" ? vi.fn().mockRejectedValue(new Error("unsupported")) : vi.fn().mockResolvedValue({ isError: true });
+    const copy = mode === "error" ? vi.fn().mockRejectedValue(new Error("clipboard disabled")) : vi.fn().mockResolvedValue(undefined);
+    const f = mount("native", { getHostCapabilities: () => mode === "unadvertised" ? {} : { openLinks: {} },
+      sendMessage: vi.fn(), openLink }, undefined, copy);
+    f.node.conversation_id = conversation;
+    f.view.renderMemberView();
+    const button = openButton(f.actions);
+    button.fire("click");
+    await setImmediate();
+    expect(openLink).toHaveBeenCalledTimes(mode === "unadvertised" ? 0 : 1);
+    expect(copy).toHaveBeenCalledExactlyOnceWith(uri);
+    if (mode === "error") {
+      const hint = button.parentElement!.children[1]!;
+      expect(hint.hidden).toBe(false);
+      expect(hint.textContent).toContain(uri);
+    } else expect(f.showToast).toHaveBeenCalledWith(expect.any(String), "ok");
+  });
+
+  it.each([true, false])("syncs first binding, replacement, and removal without rebuilding the composer (focused: %s)", async focused => {
+    const openLink = vi.fn().mockResolvedValue({});
+    const copy = vi.fn().mockResolvedValue(undefined);
+    const app = { getHostCapabilities: () => ({ openLinks: {}, message: { text: {} } }), sendMessage: vi.fn(), openLink };
+    const f = mount("native", app, undefined, copy);
+    const node = { ...f.node, created_at: "2026-01-01T00:00:00Z" };
+    const renderBinding = (conversation_id?: string) => {
+      f.findNode.mockReturnValue({ ...node, conversation_id });
+      f.view.renderMemberView();
+    };
+    renderBinding();
+    expect(f.actions.querySelector("[data-native-conversation]")).toBeNull();
+    const input = f.actions.get("textarea");
+    if (focused) input.focus();
+    input.value = "保留已输入的草稿";
+    input.fire("input");
+    const versions = { ...f.state.relayDraftVersions };
+    const assertDraft = () => {
+      expect(f.actions.get("textarea")).toBe(input);
+      expect(input.removals).toBe(0);
+      expect(input.value).toBe("保留已输入的草稿");
+      expect(Object.values(f.state.relayDrafts)).toEqual([input.value]);
+      expect(f.state.relayDraftVersions).toEqual(versions);
+      if (focused) expect(doc.activeElement).toBe(input);
+    };
+
+    renderBinding(conversation);
+    assertDraft();
+    openButton(f.actions).fire("click");
+    await setImmediate();
+    renderBinding(replacement);
+    assertDraft();
+    const button = openButton(f.actions);
+    button.fire("click");
+    await setImmediate();
+    expect(openLink.mock.calls).toEqual([[{ url: uri }], [{ url: `conversation://${replacement}` }]]);
+
+    renderBinding();
+    assertDraft();
+    expect(f.actions.querySelector("[data-native-conversation]")).toBeNull();
+    button.fire("click"); // Even a stale detached control cannot dispatch.
+    await setImmediate();
+    expect(openLink).toHaveBeenCalledTimes(2);
+    expect(copy).not.toHaveBeenCalled();
+  });
+
+  it.each(["rebound", "unbound", "cycled"] as const)("does not offer a failed in-flight URI after the binding is %s", async change => {
+    const pending = deferred<{ isError: boolean }>();
+    const openLink = vi.fn().mockReturnValue(pending.promise);
+    const copy = vi.fn().mockRejectedValue(new Error("clipboard disabled"));
+    const f = mount("native", { getHostCapabilities: () => ({ openLinks: {} }), sendMessage: vi.fn(), openLink }, undefined, copy);
+    const node = { ...f.node, created_at: "2026-01-01T00:00:00Z" };
+    const renderBinding = (conversation_id?: string) => {
+      f.findNode.mockReturnValue({ ...node, conversation_id });
+      f.view.renderMemberView();
+    };
+    renderBinding(conversation);
+    const original = openButton(f.actions);
+    const oldHint = original.parentElement!.children[1]!;
+    f.actions.get("textarea").focus();
+    original.fire("click");
+    expect(openLink).toHaveBeenCalledExactlyOnceWith({ url: uri });
+
+    renderBinding(change === "unbound" ? undefined : replacement);
+    if (change === "cycled") renderBinding(conversation);
+    if (change === "unbound") pending.resolve({ isError: true });
+    else pending.reject(new Error("host rejected old URI"));
+    await setImmediate();
+
+    expect(copy).not.toHaveBeenCalled();
+    expect(f.showToast).not.toHaveBeenCalled();
+    expect(oldHint.hidden).toBe(true);
+    if (change === "unbound") expect(f.actions.querySelector("[data-native-conversation]")).toBeNull();
+    else expect(openButton(f.actions).parentElement!.children[1]!.hidden).toBe(true);
+  });
+});
 
 describe("member reading modes", () => {
   describe.each(["continue", "switch-model", "kill"])("late %s result", action => {
@@ -241,34 +325,6 @@ describe("member reading modes", () => {
         expect(body.get(".task-chip") === chip).toBe(true);
       }
     });
-  });
-
-  it("clears an absent standalone member and rejects late transcript replies before a replacement appears", async () => {
-    const { view, node, state, body, mini, head, elements, callServerTool, findNode } = mount();
-    state.standaloneMember = { memberId: node.id };
-    const pending = deferred();
-    callServerTool.mockReturnValueOnce(pending.promise);
-    view.renderMemberView();
-    const previous = body.get(".tr");
-    const meta = head.get("#member-head-meta");
-    expect(meta.hidden).toBe(false);
-    const signal = callServerTool.mock.calls[0]?.[2]?.signal;
-    findNode.mockReturnValue(null);
-    view.renderMemberView();
-    expect(signal?.aborted).toBe(true);
-    expect(body.childElementCount).toBe(0);
-    expect(mini.childElementCount).toBe(0);
-    expect(meta).toMatchObject({ hidden: true, childElementCount: 0 });
-    expect(elements.memberModel.textContent).toBe("等待成员数据…");
-    expect(elements.memberStatus.hidden).toBe(true);
-    findNode.mockReturnValue(node);
-    view.renderMemberView();
-    expect(body.get(".tr")).not.toBe(previous);
-    expect(meta.hidden).toBe(false);
-    expect(elements.memberStatus.hidden).toBe(false);
-    pending.resolve(preview("old reply"));
-    await setImmediate();
-    expect(body.textContent).not.toContain("old reply");
   });
 
   it("keeps another member’s draft on the same board when an incarnation is replaced", () => {
@@ -903,8 +959,8 @@ describe("member reading modes", () => {
     expect(mini.querySelector(".sprite-strip")).toBeNull();
   });
 
-  it("keeps portrait and metadata in the same header in floating, expanded and standalone modes", async () => {
-    const f = mount("external", null, undefined, "original.png");
+  it("keeps portrait and metadata in the same header in floating and expanded modes", async () => {
+    const f = mount("external", undefined, "original.png");
     f.node.model_alias = f.node.label;
     f.node.protocol = "example" as typeof f.node.protocol;
     f.node.read_only = true;
@@ -927,7 +983,6 @@ describe("member reading modes", () => {
     f.head.get(".reading-toggle").fire("click");
     expect(f.head.get("#member-head-meta")).toBe(meta);
     expect(meta.get(".member-turn-progress").max).toBe(30);
-    f.state.standaloneMember = { memberId: f.node.id };
     f.node.model_alias = "different-model";
     f.view.renderMemberView();
     expect(f.head.get(".detail-portrait-toggle")).toBe(portrait);
@@ -959,38 +1014,6 @@ describe("member reading modes", () => {
 });
 
 describe("P2-08 relay requires a real host", () => {
-  const unreachable = async (): Promise<Response> => { throw new Error("unexpected fetch"); };
-  function frame(posted: unknown[], extra: Partial<FakeHostWindow> = {}): FakeHostWindow {
-    return {
-      location: { origin: "http://127.0.0.1:9", protocol: "http:", hostname: "127.0.0.1", search: "" },
-      document: { querySelector: () => null },
-      postMessage: (message: unknown) => { posted.push(message); },
-      ...extra,
-    };
-  }
-  function hostBridge(view: FakeHostWindow): RelayBridge {
-    if (createHostTransport === null) throw new Error("the host-transport bundle did not load");
-    vi.stubGlobal("window", view);
-    return createHostTransport({ baseUrl: "http://127.0.0.1:9", fetchImpl: unreachable as unknown as typeof fetch });
-  }
-  it.each(["accepted", "unsupported", "declined", "rejected"] as const)("reports a %s Sidecar URI without posting to the parent", async mode => {
-    const posted: unknown[] = [];
-    const parentPosted: unknown[] = [];
-    const openUri = vi.fn(async (_uri: string) => {
-      if (mode === "rejected") throw new Error("open failed");
-      if (mode === "declined") return false;
-    });
-    const host = frame(posted, { sidecar: mode === "unsupported" ? {} : { openUri } });
-    host.parent = host.top = frame(parentPosted);
-    try {
-      const uri = "file:///workspace/src/example.ts";
-      const bridge = hostBridge(host);
-      expect(await bridge.openDeepLink!(uri)).toBe(mode === "accepted");
-      expect(openUri.mock.calls).toEqual(mode === "unsupported" ? [] : [[uri]]);
-      expect([...posted, ...parentPosted]).toEqual([]);
-    } finally { vi.unstubAllGlobals(); }
-  });
-
   function relayButton(actions: Control): Control {
     return actions.querySelectorAll("[data-member-action]").find(c => c.dataset.memberAction === "relay")!;
   }
@@ -1017,25 +1040,12 @@ describe("P2-08 relay requires a real host", () => {
   }
 
   type RelayFixture = ReturnType<typeof mount>;
-  const relayPaths = ["Sidecar", "MCP App"] as const;
-  async function withRelayHost(path: typeof relayPaths[number], decide: (text: string) => Promise<boolean>, run: (fixture: RelayFixture) => Promise<void>) {
-    if (path === "MCP App") {
-      await withMcpApp(async ({ content }) => {
-        const block = content[0];
-        if (block?.type !== "text") throw new Error("expected a relay text block");
-        return { isError: !(await decide(block.text)) };
-      }, (app) => run(mount("native", null, app)));
-      return;
-    }
-    const posted: unknown[] = [];
-    const parentPosted: unknown[] = [];
-    const host = frame(posted, { sidecar: { agent: { sendMessage: decide } } });
-    host.parent = host.top = frame(parentPosted);
-    try {
-      await run(mount("native", hostBridge(host)));
-      expect(posted).toEqual([]);
-      expect(parentPosted).toEqual([]);
-    } finally { vi.unstubAllGlobals(); }
+  async function withRelayHost(decide: (text: string) => Promise<boolean>, run: (fixture: RelayFixture) => Promise<void>) {
+    await withMcpApp(async ({ content }) => {
+      const block = content[0];
+      if (block?.type !== "text") throw new Error("expected a relay text block");
+      return { isError: !(await decide(block.text)) };
+    }, (app) => run(mount("native", app)));
   }
 
   const workspaceA = "/workspace-a", workspaceB = "/workspace-b";
@@ -1068,10 +1078,10 @@ describe("P2-08 relay requires a real host", () => {
     return restored;
   }
 
-  describe.each(relayPaths)("%s relay settlement", (path) => {
+  describe("MCP App relay settlement", () => {
     it("reports an explicit refusal and keeps the exact current draft", async () => {
       const decide = vi.fn(async (_text: string) => false);
-      await withRelayHost(path, decide, async fixture => {
+      await withRelayHost(decide, async fixture => {
         const { actions, node, state, showToast } = fixture;
         prepareRelay(fixture);
         const original = "  原始转达草稿\n";
@@ -1091,7 +1101,7 @@ describe("P2-08 relay requires a real host", () => {
     it("does not delete the original board cache when the host refuses after leaving", async () => {
       const pending = deferred<boolean>();
       const decide = vi.fn((_text: string) => pending.promise);
-      await withRelayHost(path, decide, async fixture => {
+      await withRelayHost(decide, async fixture => {
         const { actions, node, state, showToast } = fixture;
         const stash = new DraftStash();
         prepareRelay(fixture);
@@ -1123,7 +1133,7 @@ describe("P2-08 relay requires a real host", () => {
       const old = deferred<boolean>(), current = deferred<boolean>();
       const decide = vi.fn<(text: string) => Promise<boolean>>()
         .mockReturnValueOnce(old.promise).mockReturnValueOnce(current.promise);
-      await withRelayHost(path, decide, async fixture => {
+      await withRelayHost(decide, async fixture => {
         const { actions, node, state, showToast } = fixture;
         const stash = new DraftStash();
         prepareRelay(fixture);
@@ -1183,7 +1193,7 @@ describe("P2-08 relay requires a real host", () => {
     { kind: "empty result", result: {} },
     { kind: "isError: false", result: { isError: false } },
   ])("hands off through the MCP App on a successful $kind", async ({ result }) => {
-    await withMcpApp(async () => result, app => expectAppRelayHandover(mount("native", null, app)));
+    await withMcpApp(async () => result, app => expectAppRelayHandover(mount("native", app)));
   });
 
   it.each([
@@ -1193,7 +1203,7 @@ describe("P2-08 relay requires a real host", () => {
     await withMcpApp(undefined, async app => {
       const sendMessage = vi.spyOn(app, "sendMessage");
       const updateModelContext = vi.spyOn(app, "updateModelContext");
-      const fixture = mount("native", null, app);
+      const fixture = mount("native", app);
       const { view, actions, node, state, showToast } = fixture;
       prepareRelay(fixture);
       typeRelay(fixture, "不经宿主发送的草稿");
@@ -1228,7 +1238,7 @@ describe("P2-08 relay requires a real host", () => {
     const reply = deferred<never>();
     const handleMessage = vi.fn(() => reply.promise);
     await withMcpApp(handleMessage, async app => {
-      const fixture = mount("native", null, app);
+      const fixture = mount("native", app);
       const { actions, node, state, showToast } = fixture;
       prepareRelay(fixture);
       typeRelay(fixture, "发出的第一版");
@@ -1244,97 +1254,23 @@ describe("P2-08 relay requires a real host", () => {
     });
   });
 
-  it("keeps the relay draft across a board switch and reports failure without a host", async () => {
-    const posted: unknown[] = [];
-    const host = frame(posted);
-    host.parent = host; host.top = host;
-    try {
-      const bridge = hostBridge(host);
-      const { view, state, node, actions, showToast } = mount("native", bridge);
-      state.snapshot.runtime_connected = true;
-      node.created_at = "2026-01-01T01:00:00Z";
-      view.renderMemberView();
-      const key = keyOf(node);
-      const input = actions.get("textarea");
-      input.value = "请转达给 Lead 的原文"; input.fire("input");
-      relayButton(actions).fire("click");
-      await setImmediate();
-      expect(posted).toEqual([]);
-      expect(showToast).toHaveBeenCalledTimes(1);
-      expect(showToast.mock.calls[0]?.[1]).toBe("error");
-      const message = String(showToast.mock.calls[0]?.[0]);
-      expect(message).toContain("转达");
-      expect(message).not.toMatch(/已交给宿主|已收到|已发送|已送达/);
-      expect(state.relayDrafts[key]).toBe("请转达给 Lead 的原文");
-      expect(hasUnsentDraft(state)).toBe(true);
-      const stash = new DraftStash();
-      const boardA = boardDraftKey("/workspace", "board-a");
-      expect(stash.stow(boardA, state)).toBe(true);
-      view.closeMember();
-      state.sessionGeneration += 1;
-      state.relayDrafts = Object.create(null) as Record<string, string>;
-      state.relayDraftVersions = Object.create(null) as Record<string, number>;
-      expect(stash.restore(boardA, state)).toBe(true);
-      view.renderMemberView();
-      expect(state.relayDrafts[key]).toBe("请转达给 Lead 的原文");
-      expect(actions.get("textarea").value).toBe("请转达给 Lead 的原文");
-    } finally { vi.unstubAllGlobals(); }
-  });
-
-  it("clears only the handed-over draft when the injected host API accepts it", async () => {
-    const posted: unknown[] = []; const sent: string[] = [];
-    const host = frame(posted, { sidecar: { agent: { sendMessage: async (value: string) => { sent.push(value); return true; } } } });
-    host.parent = host; host.top = host;
-    try {
-      const bridge = hostBridge(host);
-      const { view, state, node, actions, showToast } = mount("lead", bridge);
-      state.snapshot.runtime_connected = true;
-      node.created_at = "2026-01-01T01:00:00Z";
-      view.renderMemberView();
-      const input = actions.get("textarea");
-      input.value = "请求 Lead 转达"; input.fire("input");
-      relayButton(actions).fire("click");
-      await setImmediate();
-      expect(posted).toEqual([]);
-      expect(sent).toHaveLength(1);
-      expect(sent[0]).toContain("请求 Lead 转达");
-      expect(state.relayDrafts[keyOf(node)]).toBe("");
-      expect(actions.get("textarea").value).toBe("");
-      expect(showToast.mock.calls[0]?.[1]).toBe("ok");
-      const message = String(showToast.mock.calls[0]?.[0]);
-      expect(message).toContain("宿主");
-      expect(message).not.toMatch(/已收到|已送达|已交给 Lead/);
-    } finally { vi.unstubAllGlobals(); }
-  });
-
-  it("still relays through a supported embedded parent frame", async () => {
-    const parentPosted: unknown[] = []; const posted: unknown[] = [];
-    const parent = frame(parentPosted);
-    const host = frame(posted);
-    host.parent = parent; host.top = parent;
-    try {
-      const bridge = hostBridge(host);
-      const { view, state, node, actions, showToast } = mount("native", bridge);
-      state.snapshot.runtime_connected = true;
-      node.created_at = "2026-01-01T01:00:00Z";
-      view.renderMemberView();
-      const input = actions.get("textarea");
-      input.value = "嵌入页转达"; input.fire("input");
-      relayButton(actions).fire("click");
-      await setImmediate();
-      expect(posted).toEqual([]);
-      expect(parentPosted).toHaveLength(1);
-      expect(parentPosted[0]).toMatchObject({ type: "send-message" });
-      expect(state.relayDrafts[keyOf(node)]).toBe("");
-      expect(showToast.mock.calls[0]?.[1]).toBe("ok");
-    } finally { vi.unstubAllGlobals(); }
+  it("does not send without a negotiated text-message capability", async () => {
+    const sendMessage = vi.fn();
+    const fixture = mount("native", { sendMessage, getHostCapabilities: () => ({ serverTools: {} }) });
+    prepareRelay(fixture);
+    typeRelay(fixture, "请转达给 Lead 的原文");
+    expect(relayButton(fixture.actions).disabled).toBe(true);
+    relayButton(fixture.actions).fire("click");
+    await setImmediate();
+    expect(sendMessage).not.toHaveBeenCalled();
+    expect(fixture.state.relayDrafts[keyOf(fixture.node)]).toBe("请转达给 Lead 的原文");
+    expect(hasUnsentDraft(fixture.state)).toBe(true);
   });
 
   it("keeps text typed while a relay is in flight and other drafts when the old reply lands", async () => {
-    const pending = deferred();
-    const sendHostPrompt = vi.fn<(text: string) => Promise<boolean>>();
-    sendHostPrompt.mockReturnValueOnce(pending.promise as Promise<boolean>);
-    const { view, state, node, actions } = mount("native", { sendHostPrompt });
+    const pending = deferred<Awaited<ReturnType<App["sendMessage"]>>>();
+    const sendMessage = vi.fn(() => pending.promise);
+    const { view, state, node, actions } = mount("native", { sendMessage, getHostCapabilities: () => ({ message: { text: {} } }) });
     state.snapshot.runtime_connected = true;
     node.created_at = "2026-01-01T01:00:00Z";
     view.renderMemberView();
@@ -1344,28 +1280,11 @@ describe("P2-08 relay requires a real host", () => {
     relayButton(actions).fire("click");
     input.value = "在途时的新文"; input.fire("input");
     state.relayDrafts["other-member\u0000incarnation"] = "另一个成员的草稿";
-    pending.resolve(true);
+    pending.resolve({});
     await setImmediate();
-    expect(sendHostPrompt).toHaveBeenCalledTimes(1);
+    expect(sendMessage).toHaveBeenCalledTimes(1);
     expect(state.relayDrafts[key]).toBe("在途时的新文");
     expect(actions.get("textarea").value).toBe("在途时的新文");
     expect(state.relayDrafts["other-member\u0000incarnation"]).toBe("另一个成员的草稿");
-  });
-
-  it("keeps the standalone member page read-only for relay", async () => {
-    const sendHostPrompt = vi.fn<(text: string) => Promise<boolean>>();
-    const { view, state, node, actions, showToast } = mount("native", { sendHostPrompt });
-    state.snapshot.runtime_connected = true;
-    node.created_at = "2026-01-01T01:00:00Z";
-    state.relayDrafts[keyOf(node)] = "只读页保留的草稿";
-    state.standaloneMember = { memberId: node.id };
-    view.renderMemberView();
-    expect(actions.querySelector("[data-member-action]")).toBeNull();
-    expect(actions.querySelectorAll("textarea")).toHaveLength(0);
-    expect(actions.textContent).toContain("独立只读");
-    expect(actions.textContent).not.toContain("请求 Lead 转达");
-    expect(state.relayDrafts[keyOf(node)]).toBe("只读页保留的草稿");
-    expect(sendHostPrompt).not.toHaveBeenCalled();
-    expect(showToast).not.toHaveBeenCalled();
   });
 });

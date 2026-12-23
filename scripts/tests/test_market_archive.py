@@ -44,10 +44,10 @@ EXPECTED_FILES = {
     "assets/logo.png", *SCREENSHOTS,
     "agents/team-reviewer.md", "agents/team-worker.md", "examples/models.example.json",
     "hooks.json", "mcp_config.json", "package.json", "plugin.json",
-    "sidecars/team-wake/index.mjs", "sidecars/team-wake/sidecar.json", "sidecars/team-wake/web-ui.mjs",
+    "sidecars/team-wake/index.mjs", "sidecars/team-wake/sidecar.json",
     "skills/agent-team/SKILL.md", "skills/agent-team/references/hooks-and-cli.md",
     "skills/agent-team/references/ui-and-avatars.md", "dist/hooks/check-write-scope.js",
-    "dist/hooks/track-activity.js", "dist/mcp-server/index.js", "dist/sidecar/web-bridge.cjs",
+    "dist/hooks/track-activity.js", "dist/mcp-server/index.js",
     "dist/ui/task-board.html", NOTICE,
     *(
         f"dist/assets/avatar-packs/{pack}/{file}"

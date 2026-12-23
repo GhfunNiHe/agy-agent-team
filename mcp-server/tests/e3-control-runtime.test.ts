@@ -5,10 +5,6 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { updateBoardActivity } from "../src/activity.js";
 import {
-  createSidecarWebBridge,
-  type SidecarWebBridge,
-} from "../src/sidecar-web-bridge.js";
-import {
   forwardRuntimeControlTool,
   probeRuntimeBoardMembers,
   probeRuntimeCapabilities,
@@ -25,7 +21,6 @@ import { TeamError } from "../src/types.js";
 
 const tempDirs: string[] = [];
 const handles: RuntimeControlServerHandle[] = [];
-const bridges: SidecarWebBridge[] = [];
 
 function makeTempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -34,7 +29,6 @@ function makeTempDir(prefix: string): string {
 }
 
 afterEach(async () => {
-  while (bridges.length > 0) await bridges.pop()!.close();
   while (handles.length > 0) await handles.pop()!.close();
   while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
 });
@@ -242,8 +236,8 @@ describe("E3 — runtime-control routing and capability evidence", () => {
   });
 });
 
-describe("E3 — Sidecar and direct snapshot live member capabilities", () => {
-  it("carries read_only through capability probe, board members and the Sidecar snapshot", async () => {
+describe("E3 — runtime and direct snapshot live member capabilities", () => {
+  it("carries read_only through the capability probe and board members", async () => {
     const home = makeTempDir("e3-control-readonly-home-");
     const ws = makeTempDir("e3-control-readonly-ws-");
     const created = 1_700_000_000_000;
@@ -264,42 +258,6 @@ describe("E3 — Sidecar and direct snapshot live member capabilities", () => {
     expect(probe.member?.read_only).toBe(true);
     const members = await probeRuntimeBoardMembers({ ...location, home });
     expect(members.members.find((member) => member.member_id === "ext:worker")?.read_only).toBe(true);
-    const bridge = createSidecarWebBridge({
-      home, stateDir: ".agent-team", env: { AGENT_TEAM_WORKSPACE_ROOT: ws },
-    });
-    bridges.push(bridge);
-    const view = await bridge.handleTool("team_ui_get_snapshot", { workspace_root: ws, board_id: "default" });
-    expect(view.runtime_connected).toBe(true);
-    const nodes = view.nodes as Array<Record<string, unknown>>;
-    expect(nodes.find((node) => node.id === "ext:worker")).toMatchObject({ read_only: true, can_kill: true });
-  });
-
-  it("does not treat two missing created_at values as the same generation in a Sidecar snapshot", async () => {
-    const home = makeTempDir("e3-control-nogen-home-");
-    const ws = makeTempDir("e3-control-nogen-ws-");
-    const at = new Date(1_700_000_000_000).toISOString();
-    const location = { workspaceRoot: ws, boardId: "default", stateDir: ".agent-team" };
-    await updateBoardActivity(location, (doc) => {
-      doc.members.push({ kind: "external", role: "worker", member_id: "ext:no-generation", label: "no-generation",
-        state: "idle", state_at: at, updated_at: at, logs: [] });
-    });
-    await startControl({
-      home, label: "nogen", ...location,
-      describe: boardDescription(ws, "default", [{ member_id: "ext:no-generation", status: "idle" }]),
-    });
-    const bridge = createSidecarWebBridge({
-      home, stateDir: ".agent-team", env: { AGENT_TEAM_WORKSPACE_ROOT: ws },
-    });
-    bridges.push(bridge);
-    const view = await bridge.handleTool("team_ui_get_snapshot", { workspace_root: ws, board_id: "default" });
-    expect(view.runtime_connected).toBe(true);
-    const nodes = view.nodes as Array<Record<string, unknown>>;
-    const node = nodes.find((item) => item.id === "ext:no-generation");
-    expect(node).toBeDefined();
-    expect(node).toMatchObject({ can_message: false, can_continue: false, can_switch_model: false, can_kill: false, can_resume: false });
-    expect(node !== undefined && "read_only" in node).toBe(false);
-    expect(node !== undefined && "budget_exhausted" in node).toBe(false);
-    expect(node !== undefined && "block_reason" in node).toBe(false);
   });
 
   it("clears stale MCP-only fields and sets fresh live fields on the direct snapshot helper", () => {

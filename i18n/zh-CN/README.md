@@ -10,7 +10,7 @@
 <sub>原生成员零配置即可使用，也能按需编排多家供应商的外部模型。</sub></p>
 
 <p>
-  <a href="https://github.com/rein1t/agy-agent-team/releases"><img src="https://img.shields.io/badge/version-v1.1.2-f59e0b?style=flat-square" alt="版本 v1.1.2" /></a>
+  <a href="https://github.com/rein1t/agy-agent-team/releases"><img src="https://img.shields.io/badge/version-v1.2.0-f59e0b?style=flat-square" alt="版本 v1.2.0" /></a>
   <a href="https://antigravity.google/"><img src="https://img.shields.io/badge/Antigravity-Plugin%20%2B%20MCP%20App-4285f4?style=flat-square" alt="Antigravity Plugin + MCP App" /></a>
   <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/Node.js-%3E%3D22.19.0-339933?style=flat-square&amp;logo=nodedotjs&amp;logoColor=white" alt="Node.js >= 22.19.0" /></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/license-MITNC--1.0-red?style=flat-square" alt="MITNC-1.0 许可证" /></a>
@@ -20,9 +20,9 @@
 
 </div>
 
-版本 `1.1.2`。Lead 提交计划，获批后任务进入共享的持久化看板，依赖、任务修订和写入范围都在板上可查。验证及必要的独立复核通过后，下游任务才会启动。原生成员无需额外的 API Key；外部模型须按项目明确授权。
+版本 `1.2.0`。Lead 提交计划，获批后任务进入共享的持久化看板，依赖、任务修订和写入范围都在板上可查。验证及必要的独立复核通过后，下游任务才会启动。原生成员无需额外的 API Key；外部模型须按项目明确授权。
 
-> **最快上手**：从 [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) 的 `v1.1.2` 条目下载 `agent-team-v1.1.2.zip`（手动安装首选，不要选 Source code）→ 解压到直接包含 `plugin.json` 和 `dist/` 的目录 → 在该目录运行 `agy plugin validate . --strict` 与 `agy plugin install .` → 重启 MCP 并新开对话。详细步骤见[安装](#安装)，随后可直接复制[示例提示词](#一次协作示例)发起首次协作。
+> **最快上手**：从 [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) 的 `v1.2.0` 条目下载 `agent-team-v1.2.0.zip`（手动安装首选，不要选 Source code）→ 解压到直接包含 `plugin.json` 和 `dist/` 的目录 → 在该目录运行 `agy plugin validate . --strict` 与 `agy plugin install .` → 重启 MCP 并新开对话。详细步骤见[安装](#安装)，随后可直接复制[示例提示词](#一次协作示例)发起首次协作。
 
 <p align="center">
   <img src="../../assets/screenshots/zh-CN/board.png" alt="深色协作看板：任务分列与团队拓扑，展示 Team Lead、Claude 娘、DeepSeek 娘、GPT 娘和 Qwen 娘" width="100%" />
@@ -36,8 +36,8 @@
 
 ### 预构建 ZIP（手动安装首选）
 
-1. 从 [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) 的 `v1.1.2` **Assets** 下载 `agent-team-v1.1.2.zip`；**不要选 GitHub 自动生成的 `Source code (zip)` / `Source code (tar.gz)`**（二者只是未构建的源码快照，不含 `dist/`）。1.1.2 的四件附件固定为 `agent-team-v1.1.2.zip`、`agent-team-v1.1.2.zip.sha256`、`agent-team.tar.gz`、`agent-team.tar.gz.sha256`。
-2. 建议先校验：用 `Get-FileHash .\agent-team-v1.1.2.zip -Algorithm SHA256`（或 `sha256sum -c agent-team-v1.1.2.zip.sha256`）比对同目录的 `agent-team-v1.1.2.zip.sha256`；tar.gz 使用 `agent-team.tar.gz.sha256`。每个校验文件只对应自己的归档。
+1. 从 [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) 的 `v1.2.0` **Assets** 下载 `agent-team-v1.2.0.zip`；**不要选 GitHub 自动生成的 `Source code (zip)` / `Source code (tar.gz)`**（二者只是未构建的源码快照，不含 `dist/`）。1.2.0 的四件附件固定为 `agent-team-v1.2.0.zip`、`agent-team-v1.2.0.zip.sha256`、`agent-team.tar.gz`、`agent-team.tar.gz.sha256`。
+2. 建议先校验：用 `Get-FileHash .\agent-team-v1.2.0.zip -Algorithm SHA256`（或 `sha256sum -c agent-team-v1.2.0.zip.sha256`）比对同目录的 `agent-team-v1.2.0.zip.sha256`；tar.gz 使用 `agent-team.tar.gz.sha256`。每个校验文件只对应自己的归档。
 3. 解压到独立目录，确认该目录**直接包含** `plugin.json`、`mcp_config.json` 与 `dist/`。若解压多出一层目录，进入里层再执行命令。
 4. 在该目录运行：
 
@@ -53,7 +53,7 @@
 <details>
 <summary><b>预构建包结构与 tar.gz 说明</b></summary>
 
-`agent-team.tar.gz` 与 `agent-team-v1.1.2.zip` 是**同一载荷**的两种归档：解包后的文件集合与逐文件字节一致，供要求 `.tar.gz` 附件的市场渠道使用（手动安装首选 ZIP）；`tar -xzf agent-team.tar.gz` 解压后按同样步骤安装。它不是 GitHub 自动生成的 `Source code (tar.gz)` 源码快照。生成时两包分别独立解包校验，并各自执行一次独立 MCP 握手；全部通过后才写入四件，任一校验或握手失败均不产出，且不覆盖已有同名输出。
+`agent-team.tar.gz` 与 `agent-team-v1.2.0.zip` 是**同一载荷**的两种归档：解包后的文件集合与逐文件字节一致，供要求 `.tar.gz` 附件的市场渠道使用（手动安装首选 ZIP）；`tar -xzf agent-team.tar.gz` 解压后按同样步骤安装。它不是 GitHub 自动生成的 `Source code (tar.gz)` 源码快照。生成时两包分别独立解包校验，并各自执行一次独立 MCP 握手；全部通过后才写入四件，任一校验或握手失败均不产出，且不覆盖已有同名输出。
 
 > [!NOTE]
 > 预构建 ZIP 与 tar.gz 都包含完整 `dist/`，**不要**在解压目录执行 `npm ci`、`npm run build` 或 `npm test`：包内没有 `mcp-server/src`、测试、`node_modules` 或构建依赖，不是源码 checkout；也不要只单独替换 `dist/ui/task-board.html`。
@@ -71,7 +71,7 @@ npm ci
 npm run build
 ```
 
-`npm run build` 会检查服务端与浏览器端 TypeScript，并生成 MCP 服务、Hooks、Sidecar 桥、头像资源与 `dist/ui/task-board.html`。构建完成后，按上文执行 `agy plugin validate . --strict`、`agy plugin install .`、`agy plugin list --json` 并重启 MCP。拉取更新后需重新构建、验证、安装并重启 MCP；改代码或跑测试请看[开发与自验](#开发与自验)。构建与测试依赖及可选 `sharp` 只在源码 checkout 通过 `npm ci` 安装，不在预构建归档中。
+`npm run build` 会检查服务端与浏览器端 TypeScript，并生成 MCP 服务、Hooks、头像资源与 `dist/ui/task-board.html`。构建完成后，按上文执行 `agy plugin validate . --strict`、`agy plugin install .`、`agy plugin list --json` 并重启 MCP。拉取更新后需重新构建、验证、安装并重启 MCP；改代码或跑测试请看[开发与自验](#开发与自验)。构建与测试依赖及可选 `sharp` 只在源码 checkout 通过 `npm ci` 安装，不在预构建归档中。
 
 ## 一次协作示例
 
@@ -114,7 +114,7 @@ npm run build
 
 ## 看板与设置
 
-**打开方式**：左侧栏 **Plugins → Agent Team** 的独立全页和右侧 **Aux Pane** 的 **Agent Team** 面板均由 MCP App 提供。Lead 也可调用 `team_ui_open`，传入项目绝对路径 `workspace_root` 与 `board_id`。启用后，`team-wake` Sidecar 仅以无头模式（`has_web_ui: false`）负责自动唤醒，不会在插件菜单中添加重复的 **Agent Team** 入口。
+**打开方式**：左侧栏 **Plugins → Agent Team** 的独立全页和右侧 **Aux Pane** 的 **Agent Team** 面板均由 MCP App 提供。Lead 也可调用 `team_ui_open`，传入项目绝对路径 `workspace_root` 与 `board_id`。启用后，`team-wake` Sidecar 仅以无头模式（`has_web_ui: false`）负责自动唤醒，不提供 Web UI，也不会在插件菜单中添加重复的 **Agent Team** 入口。
 
 手动打开只恢复已发现的看板，不会自动新建或记住默认看板。可通过顶栏切换项目/看板、点击「显示归档」或「重试」；尚未建板时，先在对话里指定项目与 `board_id`。独立全页不绑定当前对话，无法发快捷消息或请求转达，但未发送的草稿会保留并支持复制回对话。外部成员的实时操作仍受运行时权限约束。
 
@@ -136,7 +136,7 @@ npm run build
 | **编排与策略** | 审批模式与作用域、为 `team-wake` Sidecar「一键写入配置启用」（再点一次确认）、运行策略。 |
 | **诊断与维护** | 一键体检（比较运行中插件自身的 `plugin.json`、`package.json` 与独立 MCP 运行时版本，以及 Sidecar / 运行时控制通道、代理与配置）、归档当前看板、清理已完成看板、清理残留 Worktree。 |
 
-- **界面语言**：偏好保存于全局 `~/.gemini/config/agent-team/ui-preferences.json`，由 MCP App 与 Sidecar 共享。显式保存的语言优先；在「自动」模式下，依次检查 URL 的 `?lang=` → `hostContext.locale` → 浏览器语言偏好 → 回退到 `zh-CN`。
+- **界面语言**：偏好保存于全局 `~/.gemini/config/agent-team/ui-preferences.json`，供 MCP App 使用。显式保存的语言优先；在「自动」模式下，依次检查 URL 的 `?lang=` → `hostContext.locale` → 浏览器语言偏好 → 回退到 `zh-CN`。
 
 <details>
 <summary><b>审批优先级、受保护凭证与运行策略细节</b></summary>
@@ -174,7 +174,7 @@ npm run build
 - `write_scopes` 是告警边界，不是文件锁。只在范围内改；需越界、发现重叠或接口缺失时先联系负责人或 Lead。`output` 最多 16,384 字符；长内容放 `.agent-team/artifacts/<board_id>/` 并登记到 `artifact_paths`（去重，最多 8 条、每条 1–240 字符、工作区相对路径；禁绝对路径、`..`、控制字符与工作区外链接）。CLI 的 `progress` / `complete` 可重复 `--artifact <路径>`。
 - Lead 绑定原生成员的真实会话 UUID（`team_native_bind`）后才发消息；不编造 UUID 或挖会话文件；模型不可用或未确认时问用户，不静默替换；同模型的施工与复核也要分开成员。无 MCP 的成员可在现有沙箱内使用 `--board` 命令行（见 [Hooks 与 CLI](../../skills/agent-team/references/hooks-and-cli.md)）。输出被明确标记为截断时，重读目标与状态后小段续写并核对，不要用提高预算“解决”截断。
 - **审批、验证与历史补审。** `strict` 只接受看板 UI 对当前 `revision` 的决定，模型调用 `team_plan_decide` 不能代为批准或驳回。批准前，看板必须展示同一修订的全部任务及其完整描述、依赖关系、写入范围、验证配置（命令与超时）和审阅配置；任务数量一致本身不能证明内容完整。缺失、加载失败或修订变化时先刷新重读。上次决定结果未确认时，先核对看板状态；如仍是草案，须完整重载后再决定，不盲目重试。`follow-host` 下 Lead 的 `team_plan_decide` 使用最新 `expected_revision` 并遵循宿主授权；`auto` 提案即通过。不要绕过要求的审阅或擅自改审批模式。Hooks 的询问只是辅助控制，不会替代 UI 决定、改写 `journal.jsonl` 或改变宿主权限；活动事件会写 `activity.json`。
-- **UI 决定来源。** 审计中的 UI 来源仅表示请求来自看板的 MCP App 或 Sidecar 通道，不证明自然人的身份、意图、在场或实际点击。
+- **UI 决定来源。** 审计中的 `ui` 只表示请求经由看板 UI，无法区分 MCP App 和旧版 Sidecar，也不证明自然人的身份、意图、在场或实际点击。
 - **SEC-002A（风险接受关闭）。** `team_ui_approval_save`、`team_ui_plan_decide` 和 `team_ui_task_review` 预期只供看板 UI 使用，不供普通模型工具调用。本版接受剩余风险，跳过真实 Antigravity 宿主隔离实测；该隔离未获确认，本地自动化不能替代实机证据。
 - **SEC-002B 产品边界。** 本轮不防御同一账户下拥有任意 Shell 或磁盘写权限的进程篡改插件，也不提供强身份认证或自然人操作保证。
 - 验证失败先重读最新修订并修复；`reopen` 后旧结论失效，必须重新验证与审阅。`review_model` 有效且审阅轮数非零才要求独立复核；审阅者全新、只读，拿到目标、产物、范围内 Diff 与验证结果，不改被审阅文件。
@@ -195,7 +195,7 @@ npm run build
 | 现象 | 优先排查步骤 |
 | --- | --- |
 | 更新后工具或页面没变 | 重启 MCP 并新开对话。只有 4 个任务工具常驻：`team_task_create`、`team_task_get`、`team_task_list`、`team_task_update`，其余按需加载。 |
-| 右侧 Aux Pane 不显示 | 此入口由 MCP App 提供，不由 `team-wake` Sidecar 提供。确认使用 1.1.2 包，重启 MCP 并新开对话。 |
+| 右侧 Aux Pane 不显示 | 此入口由 MCP App 提供，不由 `team-wake` Sidecar 提供。确认使用 1.2.0 包，重启 MCP 并新开对话。 |
 | 成员暂停或中断 | 用 `team_external_status` 检查 `prompt_usage`、`usage`、`budget.exhausted`；追加轮数不能解除 Token、费用、验证或审阅阻塞；经授权才追加 `continue_tokens` / `continue_cost_usd`。 |
 | 自动摘要失败 | `compaction_failed` 不等于轮数耗尽；按上文传 `retry_compaction: true` + `continue_turns` 重试。 |
 | 自动唤醒不可用 | 若持久化看板的 `team_external_wait` 返回 `wake_inactive_reason: lead_not_bound`，请让 Lead 用 `team_native_bind` 绑定当前会话。同一 Lead 会话可从一个看板重绑到另一个。仅在消费者健康、Lead 已绑定到本板、提醒和缺口已处理且只剩等待时才结束回合等唤醒；否则使用 `team_external_wait`，不要轮询。 |

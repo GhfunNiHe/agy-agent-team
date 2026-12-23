@@ -1,6 +1,9 @@
 /** Aliases become object keys and log labels, so they stay deliberately narrow. */
 export const MAX_MODEL_ALIAS_LENGTH = 256;
 
+/** Internal proof observer; only receives a digest of the rules the redactor actually uses. */
+export type RedactionRuleObserver = (fingerprint: string) => void;
+
 /** Redacts every known credential and every common credential shape in a string. */
 export type Redactor = (text: string) => string;
 

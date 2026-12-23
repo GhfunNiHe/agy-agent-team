@@ -697,9 +697,7 @@ export function createDrawerView(ctx: ViewContext, actions: {
         index === 0 && /^[A-Za-z]:$/u.test(segment) ? segment : encodeURIComponent(segment)).join("/");
       const uri = "file:///" + encodedPath;
       try {
-        if (state.sidecarBridge) {
-          if ((await state.sidecarBridge.openDeepLink(uri)) !== false) return;
-        } else if (app?.getHostCapabilities?.()?.openLinks && typeof app.openLink === "function") {
+        if (app?.getHostCapabilities?.()?.openLinks && typeof app.openLink === "function") {
           const result = await app.openLink({ url: uri });
           if (result?.isError !== true) return;
         }
@@ -742,7 +740,7 @@ export function createDrawerView(ctx: ViewContext, actions: {
       }
       const capabilities = JSON.stringify([next.status, next.subject, owner?.id, owner?.kind, owner?.can_continue,
         owner?.continue_turn_increment ?? state.snapshot?.continue_turn_increment, state.snapshot?.runtime_connected, state.availableModelAliases,
-        canSendHostMessage(app, state.sidecarBridge)]);
+        canSendHostMessage(app)]);
       if (recoveryStamp !== capabilities) {
         recoveryStamp = capabilities;
         const saved = recovery && captureDetailState(recovery);
@@ -881,7 +879,7 @@ export function createDrawerView(ctx: ViewContext, actions: {
   function appendLeadHandoff(recovery: HTMLElement, label: () => string, text: string): void {
     const button = setReaderCopy(actionButton("", () => void sendHostMessage(text), "btn btn-ghost"), null, label);
     button.dataset.focusKey = "lead-handoff";
-    button.disabled = !canSendHostMessage(app, state.sidecarBridge);
+    button.disabled = !canSendHostMessage(app);
     if (button.disabled) recovery.append(setReaderCopy(note(""), null, () => hostMessageUnavailable()));
     recovery.append(button);
   }

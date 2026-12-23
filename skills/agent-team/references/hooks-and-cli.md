@@ -71,7 +71,7 @@ Both Hooks are best-effort:
   Do not try another entry point. `team_task_update(action=review)` is blocked
   in `strict`; in other modes, verdicts through it require server eligibility
   and are model-sourced, not human confirmation.
-- A UI audit source means the request came through the MCP App or Sidecar board
+- A UI audit source means the request came through the MCP App board
   channel. It does not prove a natural person’s identity, intent, presence, or click.
 - **SEC-002A (closed with risk accepted)**: `team_ui_approval_save`,
   `team_ui_plan_decide`, and `team_ui_task_review` are intended for the board UI
@@ -158,6 +158,6 @@ node "ENTRY" --board complete "WORKSPACE" "BOARD" "TASK" REVISION "CALLER" "EVID
   `strict`, direct the user to the board UI for a decision. The plan payload
   cap is 400 KiB. For a failed `verify_cmd`, re-read the task, save
   `progress`, fix the failure, then retry CAS `complete`.
-- **UI token expired / avatar fallback**: reopen via `team_ui_open` (or use the
-  persistent Aux Pane Sidecar). Invalid or legacy removed avatar pack IDs
+- **UI token expired / avatar fallback**: reopen the MCP App board via `team_ui_open` or the
+  Aux Pane. Invalid or legacy removed avatar pack IDs
   automatically fall back to `chibi-doll`.

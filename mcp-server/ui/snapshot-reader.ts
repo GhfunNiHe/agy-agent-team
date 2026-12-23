@@ -1,5 +1,7 @@
 import {
   ACTIVITY_STATES,
+  SNAPSHOT_IDLE_MAX_MS,
+  type UiSnapshotUnchanged,
   isTeamWakeSidecarId,
   type ActivityState,
   type TeamWakeSidecarId,
@@ -40,7 +42,6 @@ export interface BoardSummary {
   updated_at?: string;
   active_task_count?: number;
   running_member_count?: number;
-  lead_conversation_id?: string;
   archived?: boolean;
   archived_at?: string;
 }
@@ -92,7 +93,6 @@ function readBoardSummary(value: unknown): BoardSummary | null {
   if (workspaceRoot === "" || boardId === "") return null;
   const activeCount = Math.max(0, Math.round(readNumber(record.active_task_count, 0)));
   const runningCount = Math.max(0, Math.round(readNumber(record.running_member_count, 0)));
-  const leadConv = readString(record.lead_conversation_id);
   const archivedAt = readTime(record.archived_at);
   return {
     workspace_root: workspaceRoot,
@@ -101,7 +101,6 @@ function readBoardSummary(value: unknown): BoardSummary | null {
     updated_at: readTime(record.updated_at) || undefined,
     ...(activeCount > 0 ? { active_task_count: activeCount } : {}),
     ...(runningCount > 0 ? { running_member_count: runningCount } : {}),
-    ...(leadConv ? { lead_conversation_id: leadConv } : {}),
     ...(record.archived === true ? { archived: true } : {}),
     ...(archivedAt ? { archived_at: archivedAt } : {}),
   };
@@ -557,6 +556,18 @@ function lockSnapshotIds<T extends { id: string }>(items: T[]): void {
   Object.freeze(items);
 }
 
+function readSnapshotPollMetadata(payload: Record<string, unknown>): { version?: string; nextRefreshMs?: number } {
+  const { version, nextRefreshMs } = payload;
+  if (typeof nextRefreshMs !== "number" || !Number.isSafeInteger(nextRefreshMs) || nextRefreshMs < 0 || nextRefreshMs > SNAPSHOT_IDLE_MAX_MS) return {};
+  return { nextRefreshMs, ...(typeof version === "string" && /^[A-Za-z0-9_-]{1,128}$/u.test(version) ? { version } : {}) };
+}
+
+export function readSnapshotUnchanged(payload: Record<string, unknown>, since?: string): UiSnapshotUnchanged | undefined {
+  const { version, nextRefreshMs } = readSnapshotPollMetadata(payload);
+  if (payload.unchanged !== true || version === undefined || version !== since || nextRefreshMs === undefined) return undefined;
+  return { unchanged: true, version, nextRefreshMs };
+}
+
 export function readSnapshot(value: unknown): UiSnapshotView | null {
   const payload = readRecord(value);
   if (!payload) return null;
@@ -652,6 +663,7 @@ export function readSnapshot(value: unknown): UiSnapshotView | null {
     ...(typeof payload.interrupted_count === "number" ? { interrupted_count: Math.max(0, Math.round(payload.interrupted_count)) } : {}),
     ...(typeof payload.blocked_verify_count === "number" ? { blocked_verify_count: Math.max(0, Math.round(payload.blocked_verify_count)) } : {}),
     ...(typeof payload.blocked_budget_count === "number" ? { blocked_budget_count: Math.max(0, Math.round(payload.blocked_budget_count)) } : {}),
+    ...readSnapshotPollMetadata(payload),
     ...(native_activity ? { native_activity } : {}),
     ...(payload.archived === true ? { archived: true } : {}),
     ...(payload.workspace_changed === true ? { workspace_changed: true } : {}),

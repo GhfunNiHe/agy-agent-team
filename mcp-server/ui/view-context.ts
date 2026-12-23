@@ -1,6 +1,6 @@
 import { t, type I18nKey } from "./i18n/index.js";
 import { App } from "@modelcontextprotocol/ext-apps";
-import { canSendHostMessage, deliverHostMessage, isSidecarWebUi, parseStandaloneMemberRoute, type SidecarHostBridge } from "./host-transport.js";
+import { canSendHostMessage, deliverHostMessage } from "./host-transport.js";
 import { resolveAvatar, type LoadedAvatarPages, type ResolvedAvatar } from "./avatar-view.js";
 import { type TranscriptTab } from "./transcript.js";
 import { type LiquidGlassEngine, type UiSurfaceStyle } from "./liquid-glass.js";
@@ -145,7 +145,6 @@ export function createViewContext() {
     selectingBoardVersion: undefined as number | undefined,
     selectionVersion: 0,
     avatarRevision: 0,
-    sidecarBridge: null as SidecarHostBridge | null,
     liquidGlass: null as LiquidGlassEngine | null,
     token: null as string | null,
     boardId: "",
@@ -186,9 +185,6 @@ export function createViewContext() {
     attentionExpanded: false,
     crewCompactOverride: savedCrewCompactOverride(),
     crewCompact: resolveCrewCompact(typeof window !== "undefined" ? window.innerWidth : 1024, savedCrewCompactOverride()),
-    conversationId: undefined as string | undefined,
-    sidecarMode: isSidecarWebUi(),
-    standaloneMember: parseStandaloneMemberRoute(),
     availableModelAliases: [] as Array<{ alias: string; label: string }>,
     sidecarEnableArmed: false,
     sidecarEnabling: false,
@@ -289,7 +285,6 @@ export function createViewContext() {
     memberStatus: must(document, "#member-status"),
     memberStatusLabel: must(document, "#member-status-label"),
     memberTabs: [...document.querySelectorAll<HTMLButtonElement>("[data-member-tab]")],
-    memberOpen: must<HTMLButtonElement>(document, "#member-open"),
     memberBody: must(document, "#member-body"),
     memberActions: must(document, "#member-actions"),
     viewSettings: must(document, "#view-settings"),
@@ -333,13 +328,6 @@ export function createViewContext() {
     args: Record<string, unknown>,
     options?: { signal?: AbortSignal; timeout?: number },
   ): Promise<ToolCallReply> {
-    if (state.sidecarBridge !== null) {
-      const cleanArgs: Record<string, unknown> = { ...args };
-      delete cleanArgs.view_token;
-      if (cleanArgs.workspace_root === undefined && state.workspaceRoot) cleanArgs.workspace_root = state.workspaceRoot;
-      if (cleanArgs.board_id === undefined && state.boardId) cleanArgs.board_id = state.boardId;
-      return state.sidecarBridge.callTool(name, cleanArgs, options);
-    }
     return app.callServerTool({ name, arguments: args }, options) as Promise<ToolCallReply>;
   }
 
@@ -372,12 +360,12 @@ export function createViewContext() {
   }
 
   async function sendHostMessage(text: string): Promise<void> {
-    if (!canSendHostMessage(app, state.sidecarBridge)) {
+    if (!canSendHostMessage(app)) {
       showToast(t("chrome.sync.messageUnavailable"), "error");
       return;
     }
     try {
-      if (!await deliverHostMessage(app, state.sidecarBridge, text)) throw new Error("unavailable");
+      if (!await deliverHostMessage(app, text)) throw new Error("unavailable");
     } catch {
       showToast(t("chrome.sync.leadUnavailable"), "error");
     }

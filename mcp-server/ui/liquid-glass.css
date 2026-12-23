@@ -68,7 +68,7 @@
 .lg-glass-regular { --lg-fill: var(--lg-regular); --lg-blur: 14px; --lg-depth: var(--shadow-raised); }
 .header-board-pill, .header-tools, .activity-toggle, .settings-tabs, .connection-tabs { position: relative; }
 .board-option { border-radius: var(--lg-r-ctrl); padding: 8px 10px; }
-.board-trigger, .follow-latest, .board-focus-clear, .member-open { min-height: var(--lg-h-seg); border-radius: var(--lg-r-pill); }
+.board-trigger, .follow-latest, .board-focus-clear { min-height: var(--lg-h-seg); border-radius: var(--lg-r-pill); }
 .appearance-block { display: flex; flex-direction: column; gap: 10px; }
 .appearance-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .appearance-meta { font-size: 11px; color: var(--muted); margin: 0; }

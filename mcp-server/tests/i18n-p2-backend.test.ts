@@ -7,7 +7,6 @@ import { runTeamDoctor } from "../src/doctor.js";
 import { getProviderPresets } from "../src/external/provider-presets.js";
 import { listWebConfig } from "../src/external/web-config.js";
 import { forwardRuntimeControlTool, probeRuntimeCapabilities, startRuntimeControlServer } from "../src/runtime-control.js";
-import { createSidecarWebBridge } from "../src/sidecar-web-bridge.js";
 import { TaskBoard } from "../src/task-board.js";
 import { errorEnvelope, toolResult } from "../src/tools/shared.js";
 import { TeamError } from "../src/types.js";
@@ -186,7 +185,7 @@ describe("Phase 2A backend localization contract", () => {
     }
   });
 
-  it("describes doctor summaries, offline runtime reasons, and sidecar errors additively", async () => {
+  it("describes doctor summaries, and offline runtime reasons additively", async () => {
     const home = workspace();
     const root = workspace();
     const options = { home, workspaceRoot: root, env: {}, inMcpProcess: true, runningVersion: "1.1.1" };
@@ -205,19 +204,8 @@ describe("Phase 2A backend localization contract", () => {
       code: "TEAM_RUNTIME_UNAVAILABLE", message: "当前无活跃 MCP 运行时，可发给 Lead 重新拉起。",
       details: { runtime_connected: false, message_i18n: { key: "backend.runtimeControl.reason.offline" } },
     });
-    const bridge = createSidecarWebBridge({ home, env: {} });
-    try {
-      expect(await bridge.handleTool("team_ui_doctor", {})).toMatchObject({
-        checks: expect.arrayContaining([expect.objectContaining({
-          id: "version_consistency", title: "插件版本一致性", title_i18n: { key: "backend.doctor.title.version" },
-        })]),
-      });
-      await expect(bridge.handleTool("team_ui_doctor_fix", {})).rejects.toMatchObject({
-        code: "TEAM_INVALID_ARGUMENT", message: "action must be a non-empty string",
-        details: { field: "action", message_i18n: { key: "backend.sidecar.error.missingString", params: { field: "action" } } },
-      });
-    } finally {
-      await bridge.close();
-    }
+    expect(report.checks).toEqual(expect.arrayContaining([expect.objectContaining({
+      id: "version_consistency", title: "插件版本一致性", title_i18n: { key: "backend.doctor.title.version" },
+    })]));
   });
 });

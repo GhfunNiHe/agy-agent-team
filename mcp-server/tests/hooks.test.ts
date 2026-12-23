@@ -56,12 +56,20 @@ const installs = ["agent-team", "rein1t--agent-team"] as const;
 const scopeScript = "dist/hooks/check-write-scope.js";
 const trackScript = "dist/hooks/track-activity.js";
 type ToolEvent = "PreToolUse" | "PostToolUse";
-type HookManifest = Record<string, Partial<Record<ToolEvent, {
-  matcher: string;
-  hooks: { command: string }[];
-}[]>>>;
+const lifecycleEvents = ["SessionStart", "PreInvocation", "Stop"] as const;
+type CommandHook = { type: string; command: string; timeout: number };
+type HookManifest = Record<string, Partial<
+  Record<ToolEvent, { matcher: string; hooks: CommandHook[] }[]>
+  & Record<typeof lifecycleEvents[number], CommandHook[]>
+>>;
 let hookManifest: HookManifest;
 let pluginManifest: { name: string };
+
+function matchedHooks(event: ToolEvent, toolName: string): CommandHook[] {
+  return Object.values(hookManifest).flatMap((group) => group[event] ?? [])
+    .filter(({ matcher }) => new RegExp(matcher).test(toolName))
+    .flatMap(({ hooks }) => hooks);
+}
 
 function runHook(hookPath: string, stdin: HookStdin, options: HookOptions): Promise<HookResult> {
   return new Promise((resolve, reject) => {
@@ -230,6 +238,36 @@ afterAll(async () => {
   await rm(artifactRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   await rm(trackWorkspace, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   await rm(scopeWorkspace, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+});
+
+describe("installed hook manifest routing", () => {
+  it.each(["read_file", "list_dir", "grep_search"])("starts no hook for native %s", (name) => {
+    expect(matchedHooks("PreToolUse", name)).toEqual([]);
+    expect(matchedHooks("PostToolUse", name)).toEqual([]);
+  });
+
+  it.each([
+    ["search_web", trackScript + " --pre-tool-use"],
+    ["run_command", trackScript + " --pre-tool-use"],
+    ["send_message", trackScript + " --pre-tool-use"],
+    ["edit_file", scopeScript],
+    ["write_file", scopeScript],
+    ["call_mcp_tool", scopeScript],
+    ...installs.flatMap((name) => [
+      [`mcp_${name}_task-board_team_plan_decide`, scopeScript],
+      [`mcp_${name}_task-board_team_task_update`, trackScript + " --pre-tool-use"],
+      [`mcp_${name}_task-board_team_external_message`, trackScript + " --pre-tool-use"],
+    ] as const),
+  ] as const)("retains the pre/post routes for %s", (name, preHook) => {
+    expect(matchedHooks("PreToolUse", name).map(({ command }) => command)).toEqual([`node ./${preHook}`]);
+    expect(matchedHooks("PostToolUse", name).map(({ command }) => command)).toEqual([`node ./${trackScript}`]);
+  });
+
+  it.each(lifecycleEvents)("keeps activity tracking on %s", (event) => {
+    expect(Object.values(hookManifest).flatMap((group) => group[event] ?? [])).toEqual([
+      { type: "command", command: `node ./${trackScript}`, timeout: 5 },
+    ]);
+  });
 });
 
 describe("track-activity hook decisions", () => {
@@ -700,9 +738,7 @@ describe("built hooks route by their own installation identity", () => {
       env: { PLUGIN_ROOT: workspace, AGENT_TEAM_PLUGIN_NAME: spoof },
     };
     const dispatch = async (event: ToolEvent, toolCall: ToolCall, processCwd = root) => {
-      const routes = Object.values(hookManifest).flatMap((group) => group[event] ?? [])
-        .filter(({ matcher }) => new RegExp(matcher).test(toolCall.name))
-        .flatMap(({ hooks }) => hooks);
+      const routes = matchedHooks(event, toolCall.name);
       expect(routes).toHaveLength(1);
       const [node, entry, ...args] = routes[0]!.command.split(" ");
       expect(node).toBe("node");

@@ -92,28 +92,25 @@ describe("Batch 5 Node bundle slimming", () => {
     });
   });
 
-  it("cuts catalog bytes by over 85% in both Node bundles and removes the server polyfill", async () => {
+  it("cuts catalog bytes by over 85% in the MCP server bundle and removes the server polyfill", async () => {
     const [baseline, optimized] = await Promise.all([
       script.buildNodeBundles({ optimize: false, metafile: true }),
       script.buildNodeBundles({ optimize: true, metafile: true }),
     ]);
-    for (const name of ["mcp-server/index.js", "sidecar/web-bridge.cjs"]) {
-      const before = measure(baseline, name);
-      const after = measure(optimized, name);
-      expect(before.catalogs.size).toBe(20);
-      deepStrictEqual([...after.catalogs.keys()].sort(), [...before.catalogs.keys()].sort());
-      for (const [path, bytes] of after.catalogs) {
-        expect(bytes, path).toBeGreaterThan(0);
-        expect(bytes, path).toBeLessThan(before.catalogs.get(path)!);
-      }
-      expect(after.catalogBytes).toBeLessThan(before.catalogBytes * 0.15);
-      if (name === "mcp-server/index.js") {
-        expect(before.polyfillBytes).toBeGreaterThan(0);
-        expect(after.polyfillBytes).toBe(0);
-      }
-      console.info(`${name}: catalog ${before.catalogBytes} → ${after.catalogBytes} bytes, ` +
-        `polyfill ${before.polyfillBytes} → ${after.polyfillBytes} bytes, total ${before.outputBytes} → ${after.outputBytes} bytes`);
+    const name = "mcp-server/index.js";
+    const before = measure(baseline, name);
+    const after = measure(optimized, name);
+    expect(before.catalogs.size).toBe(20);
+    deepStrictEqual([...after.catalogs.keys()].sort(), [...before.catalogs.keys()].sort());
+    for (const [path, bytes] of after.catalogs) {
+      expect(bytes, path).toBeGreaterThan(0);
+      expect(bytes, path).toBeLessThan(before.catalogs.get(path)!);
     }
+    expect(after.catalogBytes).toBeLessThan(before.catalogBytes * 0.15);
+    expect(before.polyfillBytes).toBeGreaterThan(0);
+    expect(after.polyfillBytes).toBe(0);
+    console.info(`${name}: catalog ${before.catalogBytes} → ${after.catalogBytes} bytes, ` +
+      `polyfill ${before.polyfillBytes} → ${after.polyfillBytes} bytes, total ${before.outputBytes} → ${after.outputBytes} bytes`);
   }, 30_000);
 
   it("preserves every provider preset field, including undefined, in both builds", async () => {

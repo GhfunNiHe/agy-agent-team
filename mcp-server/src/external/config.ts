@@ -52,7 +52,8 @@ import { TeamError } from "../types.js";
 import { createConfigParseCache, readConfigBytes, RUNTIME_POLICY_DEFAULTS, sameConfigVersion } from "../runtime-policy.js";
 import { isLoopbackHost } from "./configured-json.js";
 import { EXTERNAL_PROTOCOLS as PROTOCOLS, type ExternalProtocol } from "./protocols.js";
-import { MAX_MODEL_ALIAS_LENGTH, REDACTED, redactCredentialShapes, type Redactor } from "./redaction-shapes.js";
+import { redactionRuleFingerprint } from "./redaction-rule-fingerprint.js";
+import { MAX_MODEL_ALIAS_LENGTH, REDACTED, redactCredentialShapes, type Redactor, type RedactionRuleObserver } from "./redaction-shapes.js";
 
 export type { ExternalProtocol } from "./protocols.js";
 export { MAX_MODEL_ALIAS_LENGTH, redactCredentialShapes, type Redactor } from "./redaction-shapes.js";
@@ -1120,6 +1121,7 @@ function providerCredentials(document: unknown): { secrets: string[]; envNames: 
 }
 
 export interface LoadModelRegistryOptions {
+  readonly observeRules?: RedactionRuleObserver;
   /** Overrides the global config path; mainly for tests and portable setups. */
   readonly globalConfigPath?: string;
   /** Environment used for apiKeyEnv references; defaults to process.env. */
@@ -1179,6 +1181,7 @@ export function loadModelRegistry(
     const value = readEnvValue(env, name);
     if (value !== undefined && value.trim().length > 0) secrets.push(value.trim());
   }
+  options.observeRules?.(redactionRuleFingerprint(secrets));
   const redactorState = createRedactorState(secrets);
   const redact = redactorState.redact;
 

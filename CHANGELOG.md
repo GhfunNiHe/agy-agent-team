@@ -4,6 +4,17 @@
 
 This file records notable changes to Agent Team, in the style of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## 1.2.0
+
+These are the changes in 1.2.0. See [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) for the release date and official status.
+
+### Changed
+
+- **Task board**: The MCP App is now the only visual task board. The old Sidecar web dashboard has been removed; `team-wake` still sends automatic wake-ups without a UI.
+- **Read-only tools**: Native `read_file`, `list_dir`, and `grep_search` no longer run activity hooks.
+- **Board refresh and conversation links**: Unchanged snapshots can return a compact reply, so the App polls less often while idle. Failed requests back off and retry with a full snapshot. Native conversation links use the MCP App host’s link capability; if opening is unavailable or fails, the App copies the URI or displays it for manual copying.
+- **Workspace search**: `grep_search` and `find_files` skip `dist`, `build`, `.next`, `target`, `.venv`, and `coverage` by default. Pass an explicit `path` to search inside them.
+
 ## 1.1.2
 
 These are the changes in 1.1.2. See [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) for the release date and official status.

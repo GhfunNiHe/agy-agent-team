@@ -16,7 +16,7 @@
   "activity-tracking": {
     "PreToolUse": [
       {
-        "matcher": "^(read_file|list_dir|grep_search|search_web|run_command|send_message|mcp_(rein1t--)?agent-team_task-board_(team_task_update|team_external_message))$",
+        "matcher": "^(search_web|run_command|send_message|mcp_(rein1t--)?agent-team_task-board_(team_task_update|team_external_message))$",
         "hooks": [
           {
             "type": "command",
@@ -28,7 +28,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "^(read_file|list_dir|grep_search|search_web|write_file|edit_file|run_command|send_message|call_mcp_tool|mcp_.*)$",
+        "matcher": "^(search_web|write_file|edit_file|run_command|send_message|call_mcp_tool|mcp_.*)$",
         "hooks": [
           {
             "type": "command",
