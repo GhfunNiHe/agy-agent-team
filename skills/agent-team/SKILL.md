@@ -51,7 +51,7 @@ Only a valid `AGENT_TEAM_APPROVAL_MODE` set by the user or trusted host in the M
 
 `team_approval_set_mode` is removed; use board settings. `confirmed_by_user` grants no authority.
 
-`team_ui_approval_save`, `team_ui_plan_decide`, and `team_ui_task_review` are intended for the board UI only, not model tools. SEC-002A is closed with risk accepted: real Antigravity host isolation testing was waived, so actual isolation remains unverified. UI audit source identifies the MCP App or Sidecar, not human identity or action. SEC-002B does not cover plugin tampering by same-account processes with arbitrary shell or disk-write access or guarantee natural-person identity or action.
+`team_ui_approval_save`, `team_ui_plan_decide`, and `team_ui_task_review` are intended for the board UI only, not model tools. SEC-002A is closed with risk accepted: real Antigravity host isolation testing was waived, so actual isolation remains unverified. `ui` in the audit record means only that the request came through the board UI; it does not distinguish the MCP App from the legacy Sidecar or prove a natural person’s identity, intent, presence, or click. SEC-002B does not cover plugin tampering by same-account processes with arbitrary shell or disk-write access or guarantee natural-person identity or action.
 
 Configure providers globally in `~/.gemini/config/agent-team/models.json`. Workspace `.agent-team/models.json` cannot change global alias URLs or credentials; new aliases may use host env vars only for origin/variable pairs explicitly configured globally. Never ask for or share keys in chat or silently switch endpoints. Restart MCP after env changes.
 

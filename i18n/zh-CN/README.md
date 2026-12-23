@@ -174,7 +174,7 @@ npm run build
 - `write_scopes` 是告警边界，不是文件锁。只在范围内改；需越界、发现重叠或接口缺失时先联系负责人或 Lead。`output` 最多 16,384 字符；长内容放 `.agent-team/artifacts/<board_id>/` 并登记到 `artifact_paths`（去重，最多 8 条、每条 1–240 字符、工作区相对路径；禁绝对路径、`..`、控制字符与工作区外链接）。CLI 的 `progress` / `complete` 可重复 `--artifact <路径>`。
 - Lead 绑定原生成员的真实会话 UUID（`team_native_bind`）后才发消息；不编造 UUID 或挖会话文件；模型不可用或未确认时问用户，不静默替换；同模型的施工与复核也要分开成员。无 MCP 的成员可在现有沙箱内使用 `--board` 命令行（见 [Hooks 与 CLI](../../skills/agent-team/references/hooks-and-cli.md)）。输出被明确标记为截断时，重读目标与状态后小段续写并核对，不要用提高预算“解决”截断。
 - **审批、验证与历史补审。** `strict` 只接受看板 UI 对当前 `revision` 的决定，模型调用 `team_plan_decide` 不能代为批准或驳回。批准前，看板必须展示同一修订的全部任务及其完整描述、依赖关系、写入范围、验证配置（命令与超时）和审阅配置；任务数量一致本身不能证明内容完整。缺失、加载失败或修订变化时先刷新重读。上次决定结果未确认时，先核对看板状态；如仍是草案，须完整重载后再决定，不盲目重试。`follow-host` 下 Lead 的 `team_plan_decide` 使用最新 `expected_revision` 并遵循宿主授权；`auto` 提案即通过。不要绕过要求的审阅或擅自改审批模式。Hooks 的询问只是辅助控制，不会替代 UI 决定、改写 `journal.jsonl` 或改变宿主权限；活动事件会写 `activity.json`。
-- **UI 决定来源。** 审计中的 UI 来源只表示请求通道：当前 UI 决定来自看板的 MCP App，历史记录可能来自旧 Sidecar。它不证明自然人的身份、意图、在场或实际点击。
+- **UI 决定来源。** 审计中的 `ui` 只表示请求经由看板 UI，无法区分 MCP App 和旧版 Sidecar，也不证明自然人的身份、意图、在场或实际点击。
 - **SEC-002A（风险接受关闭）。** `team_ui_approval_save`、`team_ui_plan_decide` 和 `team_ui_task_review` 预期只供看板 UI 使用，不供普通模型工具调用。本版接受剩余风险，跳过真实 Antigravity 宿主隔离实测；该隔离未获确认，本地自动化不能替代实机证据。
 - **SEC-002B 产品边界。** 本轮不防御同一账户下拥有任意 Shell 或磁盘写权限的进程篡改插件，也不提供强身份认证或自然人操作保证。
 - 验证失败先重读最新修订并修复；`reopen` 后旧结论失效，必须重新验证与审阅。`review_model` 有效且审阅轮数非零才要求独立复核；审阅者全新、只读，拿到目标、产物、范围内 Diff 与验证结果，不改被审阅文件。
