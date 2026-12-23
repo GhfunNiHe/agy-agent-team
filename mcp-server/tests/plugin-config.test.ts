@@ -80,7 +80,7 @@ describe('Antigravity plugin configuration', () => {
     for (const tool of ['edit_file', 'write_file', 'call_mcp_tool', 'mcp_agent-team_task-board_team_plan_decide']) {
       expect(commandsFor(tool)).toEqual(['node ./dist/hooks/check-write-scope.js']);
     }
-    expect(commandsFor('read_file')).toEqual(['node ./dist/hooks/track-activity.js --pre-tool-use']);
+    expect(commandsFor('read_file')).toEqual([]);
     expect(commandsFor('not_related_write_file')).toEqual([]);
     expect(commandsFor('mcp_rein1t--agent-team_task-board_team_plan_decide')).toEqual(['node ./dist/hooks/check-write-scope.js']);
     for (const plugin of ['agent-team', 'rein1t--agent-team']) {
