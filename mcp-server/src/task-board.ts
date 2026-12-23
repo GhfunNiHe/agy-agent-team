@@ -1504,6 +1504,10 @@ export class TaskBoard {
     });
   }
 
+  readSnapshotRevision(): Promise<number | undefined> {
+    return this.journal.readRevision();
+  }
+
   /** Stable snapshot for UI: active tasks, the current plan and its last update. */
   async readSnapshot(): Promise<TaskBoardSnapshot> {
     return this.journal.read((tx) => {

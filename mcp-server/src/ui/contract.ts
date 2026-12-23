@@ -276,7 +276,18 @@ export interface UiPlanDetailPage {
   draft_tasks: UiPlanDetailTask[];
 }
 
+export const SNAPSHOT_IDLE_MAX_MS = 5_000;
+
+/** A selected App view already holds the exact payload for this opaque version. */
+export interface UiSnapshotUnchanged {
+  unchanged: true;
+  version: string;
+  nextRefreshMs: number;
+}
+
 export interface UiSnapshot {
+  version?: string;
+  nextRefreshMs?: number;
   board_id: string;
   nodes: UiNode[];
   edges: UiEdge[];

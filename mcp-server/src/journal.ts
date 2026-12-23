@@ -224,6 +224,11 @@ export class TaskJournal {
     return this.enqueue(() => this.runTransaction(callback));
   }
 
+  /** In-process fence for UI readers, after the usual validated journal replay. */
+  readRevision(): Promise<number | undefined> {
+    return this.read(() => this.fingerprint === null ? undefined : this.offset);
+  }
+
   /** Read the projection without ever preparing or recreating the journal. */
   read<T>(callback: (view: JournalReadView) => T | Promise<T>): Promise<T> {
     return this.enqueue(async () => {

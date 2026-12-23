@@ -5,6 +5,7 @@ import ts from "typescript";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { UI_REFRESH_MS, type AvatarAsset, type UiEdge, type UiNode, type UiSnapshot, type UiTask } from "../src/ui/contract.js";
 import { setLocale, t } from "../ui/i18n/index.js";
+import { SnapshotPolling, type SnapshotPollReply } from "../ui/snapshot-poll.js";
 
 // Load the real browser implementations at runtime without pulling DOM types
 // into the server TypeScript project. These are only the test harness surfaces.
@@ -435,17 +436,18 @@ function loadMain<A>(names: string[], exports: string[], context: object): A {
 }
 
 function liveSync() {
-  const state = { token: "view", workspaceRoot: "/project", boardId: "test-board", snapshot: null, statusKind: "none" };
+  const state = { token: "view", workspaceRoot: "/project", boardId: "test-board", snapshot: null as object | null, statusKind: "none" };
   const doc = { hidden: false };
-  const fetchSnapshot = vi.fn(async () => ({}));
-  const exports = ["startLiveSync", "stopLiveSync", "runPoll"];
-  const api = loadMain<{ startLiveSync(): void; stopLiveSync(): void; runPoll(): Promise<void> }>([
+  const fetchSnapshot = vi.fn<(_token: string, _signal: AbortSignal, _since?: string) => Promise<SnapshotPollReply>>(async () => ({}));
+  const exports = ["startLiveSync", "stopLiveSync", "runPoll", "activatePolling"];
+  const applySnapshot = vi.fn((snapshot: object) => { state.snapshot = snapshot; });
+  const api = loadMain<{ startLiveSync(): void; stopLiveSync(): void; runPoll(): Promise<void>; activatePolling(): void }>([
     ...exports, "clearPollTimer", "startPolling", "stopPolling", "schedulePoll", "pollDelay",
-    "POLL_BACKOFF_MAX_MS", "POLL_BACKOFF_MIN_MS", "TOKEN_EXPIRED_MESSAGE",
-    "pollTimer", "pollStopped", "pollInFlight", "pollAbort", "pollGeneration", "pollFailures",
-  ], exports, { state, document: doc, window: { setTimeout, clearTimeout }, AbortController, UI_REFRESH_MS,
-    fetchSnapshot, applySnapshot: vi.fn(), refreshBoardsForAutoFollow: vi.fn(), showSyncError: vi.fn(), renderDrawer: vi.fn() });
-  return { api, state, doc, fetchSnapshot };
+    "TOKEN_EXPIRED_MESSAGE", "snapshotPolling", "pollToken", "pollDueAt",
+    "pollTimer", "pollStopped", "pollInFlight", "pollAbort", "pollGeneration",
+  ], exports, { state, document: doc, window: { setTimeout, clearTimeout }, Date, AbortController, UI_REFRESH_MS, SnapshotPolling,
+    fetchSnapshot, applySnapshot, showSyncError: vi.fn(), showToast: vi.fn(), t, renderDrawer: vi.fn() });
+  return { api, state, doc, fetchSnapshot, applySnapshot };
 }
 
 describe("main live sync and snapshot fan-out", () => {
@@ -470,6 +472,111 @@ describe("main live sync and snapshot fan-out", () => {
     f.api.stopLiveSync();
   });
 
+  it("uses exponential error backoff after the 5s idle deadline and then recovers with a full snapshot", async () => {
+    vi.useFakeTimers();
+    const f = liveSync();
+    const reply = { version: "v1", nextRefreshMs: 5_000 };
+    const recovered = { version: "v2", nextRefreshMs: 5_000 };
+    f.fetchSnapshot.mockResolvedValueOnce(reply);
+    for (let i = 0; i < 3; i++) f.fetchSnapshot.mockResolvedValueOnce({ ...reply, unchanged: true });
+    for (let i = 0; i < 5; i++) f.fetchSnapshot.mockRejectedValueOnce(new Error("temporary outage"));
+    f.fetchSnapshot.mockResolvedValueOnce(recovered);
+    f.api.startLiveSync();
+    await f.api.runPoll();
+    const nextAt = async (delay: number) => {
+      const calls = f.fetchSnapshot.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(delay - 1);
+      expect(f.fetchSnapshot).toHaveBeenCalledTimes(calls);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(f.fetchSnapshot).toHaveBeenCalledTimes(calls + 1);
+      return f.fetchSnapshot.mock.lastCall?.[2];
+    };
+    for (const delay of [800, 1_600, 3_200, 5_000]) expect(await nextAt(delay)).toBe("v1");
+    for (const delay of [1_200, 2_400, 4_800, 6_000, 6_000]) expect(await nextAt(delay)).toBeUndefined();
+    expect(f.applySnapshot.mock.lastCall?.[0]).toBe(recovered);
+    expect(await nextAt(UI_REFRESH_MS)).toBe("v2");
+    f.api.stopLiveSync();
+  });
+
+  it.each(["interaction", "visibility"] as const)("resets a retry on %s without using the failed version", async trigger => {
+    vi.useFakeTimers();
+    const f = liveSync();
+    f.fetchSnapshot.mockResolvedValueOnce({ version: "v1", nextRefreshMs: 5_000 });
+    f.fetchSnapshot.mockRejectedValueOnce(new Error("unavailable"));
+    f.fetchSnapshot.mockRejectedValueOnce(new Error("unavailable"));
+    f.api.startLiveSync();
+    await f.api.runPoll();
+    await vi.advanceTimersByTimeAsync(800 + 1_200);
+    expect(f.fetchSnapshot).toHaveBeenCalledTimes(3);
+
+    if (trigger === "interaction") {
+      f.api.activatePolling();
+      await vi.advanceTimersByTimeAsync(UI_REFRESH_MS - 1);
+      expect(f.fetchSnapshot).toHaveBeenCalledTimes(3);
+      await vi.advanceTimersByTimeAsync(1);
+    } else {
+      // Same stop/start + immediate poll used by the visibility listener.
+      f.doc.hidden = true;
+      f.api.stopLiveSync();
+      await vi.advanceTimersByTimeAsync(6_000);
+      expect(f.fetchSnapshot).toHaveBeenCalledTimes(3);
+      f.doc.hidden = false;
+      f.api.startLiveSync();
+      await f.api.runPoll();
+    }
+    expect(f.fetchSnapshot).toHaveBeenCalledTimes(4);
+    expect(f.fetchSnapshot.mock.lastCall?.[2]).toBeUndefined();
+    f.api.stopLiveSync();
+  });
+
+  it("honors a sub-800ms deadline and avoids an already-expired retry loop", async () => {
+    vi.useFakeTimers();
+    const f = liveSync();
+    f.fetchSnapshot.mockResolvedValueOnce({ version: "v1", nextRefreshMs: 250 });
+    f.api.startLiveSync();
+    await f.api.runPoll();
+    await vi.advanceTimersByTimeAsync(249);
+    expect(f.fetchSnapshot).toHaveBeenCalledTimes(1);
+    f.fetchSnapshot.mockResolvedValueOnce({ version: "v2", nextRefreshMs: 0 });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(f.fetchSnapshot.mock.lastCall?.[2]).toBe("v1");
+    await vi.advanceTimersByTimeAsync(799);
+    expect(f.fetchSnapshot).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(f.fetchSnapshot.mock.lastCall?.[2]).toBe("v2");
+    f.api.stopLiveSync();
+  });
+
+  it("backs off after unchanged, fences an interacting request, and starts a switched board unconditionally", async () => {
+    vi.useFakeTimers();
+    const f = liveSync();
+    const unchanged = { unchanged: true, version: "v1", nextRefreshMs: 5_000 };
+    f.fetchSnapshot.mockResolvedValueOnce({ version: "v1", nextRefreshMs: 5_000 });
+    f.fetchSnapshot.mockResolvedValueOnce(unchanged);
+    let resolveLate!: (reply: SnapshotPollReply) => void;
+    f.fetchSnapshot.mockImplementationOnce(() => new Promise(resolve => { resolveLate = resolve; }));
+    f.api.startLiveSync();
+    await f.api.runPoll();
+    await vi.advanceTimersByTimeAsync(800);
+    expect(f.applySnapshot.mock.lastCall?.[0]).toBe(f.state.snapshot);
+    await vi.advanceTimersByTimeAsync(1599);
+    expect(f.fetchSnapshot).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(f.fetchSnapshot.mock.lastCall?.[2]).toBe("v1");
+    f.api.activatePolling();
+    expect(f.fetchSnapshot.mock.lastCall?.[1].aborted).toBe(true);
+    f.api.stopLiveSync();
+    f.state.token = "next-board";
+    f.state.snapshot = null;
+    f.api.startLiveSync();
+    resolveLate(unchanged);
+    await vi.advanceTimersByTimeAsync(799);
+    expect(f.applySnapshot).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(f.fetchSnapshot.mock.lastCall).toMatchObject(["next-board", expect.any(AbortSignal), undefined]);
+    f.api.stopLiveSync();
+  });
+
   it("skips stable activity, status and settings linkage without suppressing toasts or auto-follow", () => {
     const state = { snapshot: null, boardId: "test-board", statusKind: "loading", dismissedAttentionKeys: new Set(),
       surface: "main", autoFollowLatestBoard: true };
@@ -478,7 +585,7 @@ describe("main live sync and snapshot fan-out", () => {
       updateAvatarSettings: vi.fn(), ensureAvatars: vi.fn(), showToast: vi.fn(), refreshBoardsForAutoFollow: vi.fn(),
       hasCurrentRunningMembers: () => false,
     };
-    const api = loadMain<{ applySnapshot(snapshot: unknown, initial: boolean): void }>(
+    const api = loadMain<{ applySnapshot(snapshot: unknown, initial: boolean, unchanged?: boolean): void }>(
       ["autoFollowPollTick", "applySnapshot"], ["applySnapshot"], context);
     const snap = readSnapshot({ board_id: state.boardId, nodes: [worker], tasks: [task] })!;
     api.applySnapshot(snap, true);
@@ -497,5 +604,14 @@ describe("main live sync and snapshot fan-out", () => {
     expect(context.showToast).toHaveBeenCalledWith(t("board.task.allDone"), "ok");
     expect(context.renderTopology).toHaveBeenCalledTimes(4);
     expect(context.ensureAvatars).toHaveBeenCalledTimes(4);
+
+    state.statusKind = "error";
+    api.applySnapshot(state.snapshot, false, true);
+    api.applySnapshot(state.snapshot, false, true);
+    expect(state.statusKind).toBe("none");
+    expect(context.renderStatus).toHaveBeenCalledTimes(3);
+    expect(context.refreshBoardsForAutoFollow).toHaveBeenCalledTimes(2);
+    expect(context.renderTopology).toHaveBeenCalledTimes(4);
+    expect(context.ensureAvatars).toHaveBeenCalledTimes(6);
   });
 });

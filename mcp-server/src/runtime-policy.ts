@@ -189,6 +189,7 @@ export type RuntimePolicyFileData = z.infer<typeof RuntimePolicyFileSchema>;
 export interface ResolveRuntimePolicyOptions {
   readonly workspaceRoot?: string;
   readonly home?: string;
+  readonly onLayerReadError?: () => void;
   readonly modelAlias?: string;
   readonly provider?: string;
   readonly overrides?: RuntimePolicyPatch;
@@ -224,10 +225,11 @@ const readPolicyFile = createScopedConfigReader(RUNTIME_POLICY_FILE, (raw) => {
   return parsed.data;
 });
 
-function readPolicyLayer(scope: ConfigScope, workspaceRoot?: string, home?: string): RuntimePolicyFileData {
+function readPolicyLayer(scope: ConfigScope, workspaceRoot?: string, home?: string, onError?: () => void): RuntimePolicyFileData {
   try {
     return readPolicyFile(scope, workspaceRoot, home) ?? {};
   } catch {
+    onError?.();
     // Resolution has always fallen back to defaults for a bad layer; inspection
     // below still exposes the error, and neither path can use the last good parse.
     return {};
@@ -287,9 +289,9 @@ function applyLayer(
  * Defaults < Global (base + provider + alias) < Workspace (base + provider + alias) < Overrides.
  */
 export function resolveRuntimePolicy(options: ResolveRuntimePolicyOptions = {}): RuntimePolicy {
-  const globalLayer = readPolicyLayer("global", undefined, options.home);
+  const globalLayer = readPolicyLayer("global", undefined, options.home, options.onLayerReadError);
   const workspaceLayer = options.workspaceRoot !== undefined
-    ? readPolicyLayer("workspace", options.workspaceRoot, options.home)
+    ? readPolicyLayer("workspace", options.workspaceRoot, options.home, options.onLayerReadError)
     : {};
   let policy: RuntimePolicy = { ...RUNTIME_POLICY_DEFAULTS };
   policy = applyLayer(policy, globalLayer, options.provider, options.modelAlias);

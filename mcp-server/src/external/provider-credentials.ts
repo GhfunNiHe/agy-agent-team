@@ -1,3 +1,5 @@
+import { redactionRuleFingerprint } from "./redaction-rule-fingerprint.js";
+import type { RedactionRuleObserver } from "./redaction-shapes.js";
 import { z } from "zod";
 import { ConfigFiles, isJsonObject, type ConfigScope, type JsonObject } from "../state-files.js";
 import { TeamError } from "../types.js";
@@ -222,7 +224,7 @@ export function credentialValue(context: ProviderContext, value: Credentials): s
 }
 
 /** Keep invalid project entries visible for repair without resolving their ENV names. */
-export function settingsCredentials(context: ProviderContext, scope: ConfigScope, state: State, other: State, draft?: Credentials) {
+export function settingsCredentials(context: ProviderContext, scope: ConfigScope, state: State, other: State, draft?: Credentials, observeRules?: RedactionRuleObserver) {
   const [global, workspace] = scope === "global" ? [state, other] : [other, state];
   const guard = workspaceModelGuard(global.models, global.providers.values());
   const blocked = new Set<Credentials>();
@@ -252,6 +254,7 @@ export function settingsCredentials(context: ProviderContext, scope: ConfigScope
     for (const model of layer.models.values()) collect(model);
   }
   if (draft !== undefined) collect(draft);
+  observeRules?.(redactionRuleFingerprint(keys));
   const hasSecret = (value: string): boolean => {
     // Decode individually escaped bytes as well, including otherwise-invalid escape sequences.
     let decoded: string;
@@ -266,8 +269,10 @@ export function settingsCredentials(context: ProviderContext, scope: ConfigScope
 }
 
 /** Compose with web settings redaction without publishing the raw model credential set. */
-export function createModelSettingsRedactor(context: ProviderContext, previous: Redactor): Redactor {
-  const { hasSecret } = settingsCredentials(context, "global", readState(context, "global"), readState(context, "workspace"));
+export function createModelSettingsRedactor(
+  context: ProviderContext, previous: Redactor, observeRules?: RedactionRuleObserver,
+): Redactor {
+  const { hasSecret } = settingsCredentials(context, "global", readState(context, "global"), readState(context, "workspace"), undefined, observeRules);
   return (value) => {
     // Preserve the surrounding text when the registry already removed a known key.
     // The second pass covers metadata-only keys and encoded copies it cannot match.

@@ -40,14 +40,15 @@ export function isTempWorkspacePath(candidate: string): boolean {
   return false;
 }
 
-export function readActiveWorkspace(home?: string): ActiveWorkspace | null {
+export function readActiveWorkspace(home?: string, onUncertain?: () => void): ActiveWorkspace | null {
   try {
     const raw = new ConfigFiles("global", undefined, home).read(ACTIVE_WORKSPACE_FILE);
-    if (!isJsonObject(raw) || typeof raw.workspace_root !== "string" || typeof raw.updated_at !== "string") return null;
+    if (raw === null) return null;
+    if (!isJsonObject(raw) || typeof raw.workspace_root !== "string" || typeof raw.updated_at !== "string") { onUncertain?.(); return null; }
     const root = raw.workspace_root.trim();
-    if (root.length === 0 || root.length > 4096 || !isAbsolute(root)) return null;
+    if (root.length === 0 || root.length > 4096 || !isAbsolute(root)) { onUncertain?.(); return null; }
     const at = Date.parse(raw.updated_at);
-    if (!Number.isFinite(at)) return null;
+    if (!Number.isFinite(at)) { onUncertain?.(); return null; }
     const conversationId = typeof raw.conversation_id === "string" && raw.conversation_id.trim().length > 0 && raw.conversation_id.trim().length <= 256
       ? raw.conversation_id.trim()
       : undefined;
@@ -57,6 +58,7 @@ export function readActiveWorkspace(home?: string): ActiveWorkspace | null {
       updated_at: new Date(at).toISOString(),
     };
   } catch {
+    onUncertain?.();
     return null;
   }
 }

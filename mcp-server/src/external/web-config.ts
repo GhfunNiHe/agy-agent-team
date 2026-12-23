@@ -1,3 +1,5 @@
+import { redactionRuleFingerprint } from './redaction-rule-fingerprint.js';
+import type { RedactionRuleObserver } from './redaction-shapes.js';
 import { isIP } from 'node:net';
 import { createScopedConfigReader } from '../runtime-policy.js';
 import { ConfigFiles, type ConfigScope, type JsonObject } from '../state-files.js';
@@ -462,28 +464,31 @@ function secretRedactor(previous: Redactor, secrets: readonly (string | undefine
   };
 }
 function layerRedactor(context: WebContext, global: LayerView, project: LayerView, effective: LayerView, previous: Redactor,
-  additional: readonly (string | undefined)[] = []): Redactor {
+  additional: readonly (string | undefined)[] = [], observeRules?: RedactionRuleObserver): Redactor {
   // An independently authorized global row may still have secrets in historical
   // logs even when a project overrides it. Never collect ENV from a blocked row.
   const rows = [...new Set([...rowsOf(global), ...rowsOf(project), ...KINDS.flatMap((kind) => allProviders(kind, effective))])];
   const literals = [...global.originals.values(), ...project.originals.values()].map(suppliedLiteral);
   const envs = new Set(rows.filter((row) => bindingAllowed(global, row)).flatMap((row) => row.apiKeyEnv ? [row.apiKeyEnv] : []));
-  return secretRedactor(previous, [...additional, ...literals, ...rows.map((row) => row.apiKey), ...[...envs].map((name) => readEnvKey(context, name))]);
+  const sources = [...additional, ...literals, ...rows.map((row) => row.apiKey), ...[...envs].map((name) => readEnvKey(context, name))];
+  observeRules?.(redactionRuleFingerprint(sources));
+  return secretRedactor(previous, sources);
 }
 const identity: Redactor = (value) => value;
-function maybeLayer(context: WebContext, scope: ConfigScope): LayerView {
-  try { return readLayer(context, scope, true); } catch { return emptyLayer(); }
+function maybeLayer(context: WebContext, scope: ConfigScope, observeRules?: RedactionRuleObserver): LayerView {
+  try { return readLayer(context, scope, true); } catch { observeRules?.(""); return emptyLayer(); }
 }
-function modelRedactor(context: WebContext, previous: Redactor, strict: boolean): Redactor {
-  try { return createModelSettingsRedactor({ ...context, env: modelEnvView(context, () => true) }, previous); } catch {
+function modelRedactor(context: WebContext, previous: Redactor, strict: boolean, observeRules?: RedactionRuleObserver): Redactor {
+  try { return createModelSettingsRedactor({ ...context, env: modelEnvView(context, () => true) }, previous, observeRules); } catch {
+    observeRules?.("");
     if (strict) invalid('Unable to verify Web settings against saved model credentials.', 'backend.webConfig.error.verifyCredentials');
     return previous;
   }
 }
-export function createWebRedactor(context: WebContext, previous: Redactor): Redactor {
-  const global = maybeLayer(context, 'global');
-  const project = maybeLayer(context, 'workspace');
-  return layerRedactor(context, global, project, mergeLayers(global, project), modelRedactor(context, previous, false));
+export function createWebRedactor(context: WebContext, previous: Redactor, observeRules?: RedactionRuleObserver): Redactor {
+  const global = maybeLayer(context, 'global', observeRules);
+  const project = maybeLayer(context, 'workspace', observeRules);
+  return layerRedactor(context, global, project, mergeLayers(global, project), modelRedactor(context, previous, false, observeRules), [], observeRules);
 }
 function checkVariants(value: string, check: (text: string) => boolean): boolean {
   let decoded = value;
