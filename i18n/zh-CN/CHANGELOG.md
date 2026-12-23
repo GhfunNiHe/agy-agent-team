@@ -4,6 +4,17 @@
 
 本文件记录 Agent Team 的重要变化，风格参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## 1.2.0
+
+以下为 1.2.0 的变更。发布日期与正式状态以 [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) 为准。
+
+### 改进
+
+- **任务看板**：MCP App 是唯一的可视化看板。旧版 Sidecar 网页看板已移除，`team-wake` 仍在后台提供自动唤醒。
+- **只读工具**：原生 `read_file`、`list_dir` 和 `grep_search` 不再触发活动 Hook。
+- **看板刷新与会话跳转**：快照未变时可返回精简响应，App 在空闲时降低轮询频率。请求失败后延迟重试，并重新获取完整快照。原生会话跳转使用 MCP App 的宿主能力；无法打开时，App 会复制会话 URI，或显示 URI 供手动复制。
+- **工作区搜索**：`grep_search` 和 `find_files` 默认跳过 `dist`、`build`、`.next`、`target`、`.venv` 和 `coverage`。显式传入 `path` 仍可搜索这些目录。
+
 ## 1.1.2
 
 以下为 1.1.2 的变更。发布日期与正式状态以 [GitHub Releases](https://github.com/rein1t/agy-agent-team/releases) 为准。
