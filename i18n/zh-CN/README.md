@@ -114,7 +114,7 @@ npm run build
 
 ## 看板与设置
 
-**打开方式**：左侧栏 **Plugins → Agent Team** 的独立全页和右侧 **Aux Pane** 的 **Agent Team** 面板均由 MCP App 提供。Lead 也可调用 `team_ui_open`，传入项目绝对路径 `workspace_root` 与 `board_id`。启用后，`team-wake` Sidecar 仅以无头模式（`has_web_ui: false`）负责自动唤醒，不会在插件菜单中添加重复的 **Agent Team** 入口。
+**打开方式**：左侧栏 **Plugins → Agent Team** 的独立全页和右侧 **Aux Pane** 的 **Agent Team** 面板均由 MCP App 提供。Lead 也可调用 `team_ui_open`，传入项目绝对路径 `workspace_root` 与 `board_id`。启用后，`team-wake` Sidecar 仅以无头模式（`has_web_ui: false`）负责自动唤醒，不提供 Web UI，也不会在插件菜单中添加重复的 **Agent Team** 入口。
 
 手动打开只恢复已发现的看板，不会自动新建或记住默认看板。可通过顶栏切换项目/看板、点击「显示归档」或「重试」；尚未建板时，先在对话里指定项目与 `board_id`。独立全页不绑定当前对话，无法发快捷消息或请求转达，但未发送的草稿会保留并支持复制回对话。外部成员的实时操作仍受运行时权限约束。
 

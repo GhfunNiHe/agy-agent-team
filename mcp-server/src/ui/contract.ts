@@ -1,7 +1,7 @@
 import type { MemberContinuationEvidence, MemberRuntimeEvidence } from "../external/member-capabilities.js";
 import type { PlanDecisionSource, ReviewDecisionSource, ReviewEligibility } from "../types.js";
 
-/** Shared plugin version constant used across MCP Server and Sidecar Web Bridge. */
+/** Shared plugin version used by the MCP server and App. */
 export const PLUGIN_VERSION = "1.1.2";
 
 /** The canonical and experimental names of this plugin, not arbitrary owner prefixes. */

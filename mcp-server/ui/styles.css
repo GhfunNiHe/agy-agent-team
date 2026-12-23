@@ -868,7 +868,6 @@ button > .choice-glide { inset: 0; border-radius: inherit; z-index: -1; }
 .member-activity-text { min-width: 0; overflow-wrap: anywhere; color: var(--muted); display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
 .member-activity-tool { margin-left: 4px; font: 9.5px var(--font-mono); color: var(--faint); }
 
-/* The full member view is also used in a standalone read-only window. */
 .view-member { display: flex; flex-direction: column; min-height: 0; overflow: hidden; background: var(--bg); }
 .member-head {
   position: sticky; top: 0; z-index: 5;
@@ -900,11 +899,6 @@ button > .choice-glide { inset: 0; border-radius: inherit; z-index: -1; }
   background: transparent; color: var(--muted); font-size: 10.5px; font-weight: 600; white-space: nowrap; cursor: pointer;
 }
 .member-tab[aria-selected="true"] { border-color: var(--line-soft); background: var(--bg-panel); color: var(--ink); }
-.member-open {
-  flex: 0 0 auto; min-height: 24px; padding: 0 7px; border: 1px solid var(--line); border-radius: var(--radius);
-  background: var(--panel); color: var(--ink); font-size: 10.5px; white-space: nowrap; cursor: pointer;
-}
-.member-open:hover { border-color: var(--gold); color: var(--gold); }
 .member-body { display: flex; flex: 1 1 auto; flex-direction: column; min-height: 0; overflow: hidden; padding: 8px 10px 2px; }
 .member-body > .tr { flex: 1 1 auto; min-height: 0; }
 .member-body > .member-overview { flex: 1 1 auto; min-height: 0; overflow: auto; }
@@ -1078,7 +1072,7 @@ button > .choice-glide { inset: 0; border-radius: inherit; z-index: -1; }
     .diff-truncated-note, .diff-file-load-message, .member-recovery-detail, .danger-hint) {
   font-weight: 400; letter-spacing: 0; line-height: 1.4;
 }
-:root body :is(.btn, .member-tab, .member-open, .member-status, .task-tab, .meta-chip, .attention-more-btn,
+:root body :is(.btn, .member-tab, .member-status, .task-tab, .meta-chip, .attention-more-btn,
     .attention-dismiss-btn, .diff-view button, .diff-file-status, .tr-mini-btn) {
   font-weight: 500; letter-spacing: 0; line-height: 1.4;
 }

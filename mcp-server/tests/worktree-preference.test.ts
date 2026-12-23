@@ -209,7 +209,6 @@ type TaskFixture = { id: string; owner: string | null; revision: number };
 type ToolbarOptions = {
   pref?: boolean;
   destroyed?: boolean;
-  standaloneMember?: string | null;
   taskOwner?: string | null;
   revision?: number;
   nodeKind?: string;
@@ -237,7 +236,6 @@ function mountToolbar(options: ToolbarOptions = {}) {
     boardId: options.boardId ?? "board-1",
     selectedTaskId: options.selectedTaskId ?? "task-1",
     destroyed: options.destroyed ?? false,
-    standaloneMember: options.standaloneMember ?? null,
     showManualWorktreeMerge: options.pref ?? true,
     snapshot: { nodes },
   };
@@ -342,7 +340,6 @@ describe("optional manual Worktree toolbar (v0.6.2 #4)", () => {
   it("renders nothing by default, for non-external owners and after teardown", () => {
     expect(mountToolbar({ pref: false }).element).toBeNull();
     expect(mountToolbar({ destroyed: true }).element).toBeNull();
-    expect(mountToolbar({ standaloneMember: "ext:alice" }).element).toBeNull();
     expect(mountToolbar({ taskOwner: null }).element).toBeNull();
     expect(mountToolbar({ nodeKind: "native" }).element).toBeNull();
   });

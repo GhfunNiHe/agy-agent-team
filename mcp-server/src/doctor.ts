@@ -296,7 +296,7 @@ export async function runTeamDoctor(options: DoctorOptions): Promise<DoctorRepor
   const sidecarSummary = wakeSettings.sidecar_id === null
     ? "无法识别当前插件的 team-wake Sidecar，不能修改宿主启用配置。请检查插件安装。"
     : !wakeEnabled
-      ? "team-wake Sidecar 尚未在全局配置中启用，无法自动唤醒 Lead 或启用 Aux Pane 常驻面板"
+      ? "team-wake Sidecar 尚未在全局配置中启用，无法自动唤醒 Lead"
       : `${
         runtimeHealth.connected
           ? `Sidecar 已启用，MCP 控制通道在线${leadBound ? "，已绑定当前 Lead 对话" : "（尚未绑定 Lead 对话）"}`

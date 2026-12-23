@@ -1,21 +1,21 @@
 /**
- * E2-4 / P1-15 and E2-7 / P1-11 regressions for the Sidecar web bridge.
+ * E2-4 / P1-15 and E2-7 / P1-11 regressions for MCP App board reads, cleanup and avatar settings.
  *
  * Every fixture lives inside a per-suite temp root and the user home is
- * redirected before the bridge reads global avatar locations. No real board,
+ * redirected before the App reads global avatar locations. No real board,
  * config, models, or backup files are touched.
  */
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { get, type IncomingMessage } from 'node:http';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { ACTIVITY_COMPLETED_MS, ACTIVITY_FILE_NAME, MAX_ACTIVITY_BYTES, MAX_ACTIVITY_MEMBERS, NATIVE_BINDINGS_FILE_NAME, updateBoardActivity } from '../src/activity.js';
+import { ACTIVITY_COMPLETED_MS, ACTIVITY_FILE_NAME, MAX_ACTIVITY_BYTES, MAX_ACTIVITY_MEMBERS, updateBoardActivity } from '../src/activity.js';
+import { createMcpAppFixture } from "./mcp-app-fixture.js";
+import { loadModelRegistry } from "../src/external/config.js";
+import { createWebRedactor } from "../src/external/web-config.js";
 import { TranscriptStore } from '../src/external/transcripts.js';
 import { startRuntimeControlServer } from '../src/runtime-control.js';
-import { createSidecarWebBridge } from '../src/sidecar-web-bridge.js';
-import type { SidecarWebBridge } from '../src/sidecar-web-bridge.js';
 import { TaskBoard } from '../src/task-board.js';
 import { scanWorkspaceBoards } from '../src/ui/board-recovery.js';
 
@@ -36,15 +36,9 @@ function makeWorkspace(prefix: string): string {
   return mkdtempSync(join(SESSION_ROOT, prefix));
 }
 
-function makeBridge(
-  workspace: string,
-  env: NodeJS.ProcessEnv = { ...process.env, AGENT_TEAM_WORKSPACE_ROOT: workspace },
-): SidecarWebBridge {
-  return createSidecarWebBridge({
-    stateDir: STATE_DIR,
-    home: SESSION_HOME,
-    brainDir: join(SESSION_ROOT, 'brain'),
-    env,
+function makeApp(workspaceRoot: string, env: NodeJS.ProcessEnv = process.env) {
+  return createMcpAppFixture({ workspaceRoot, stateDir: STATE_DIR, env, home: SESSION_HOME,
+    verifyRedactorFor: async () => createWebRedactor({ workspaceRoot, env, home: SESSION_HOME }, loadModelRegistry(workspaceRoot, { env }).redact),
   });
 }
 
@@ -108,67 +102,13 @@ function writeRotationWebConfig(directory: string, value: string): void {
   }), { mode: 0o600 });
 }
 
-async function withNativeActivityEvents(
-  workspace: string,
-  boardId: string,
-  bridge: SidecarWebBridge,
-  run: (nextNativeEvent: () => Promise<{ activity: unknown }>) => Promise<void>,
-): Promise<void> {
-  // Wait until the first bridge poll has seeded the old signature, so the
-  // next delivery from the real SSE endpoint must be a genuine change event.
-  const { createSidecarWebServer } = await import(new URL('../../sidecars/team-wake/web-ui.mjs', import.meta.url).href);
-  let seeded!: () => void;
-  const baseline = new Promise<void>(resolve => { seeded = resolve; });
-  const server = createSidecarWebServer({ home: SESSION_HOME, pollMs: 50, bridge: {
-    ...bridge,
-    async readNativeSubagentActivity(root: string, board: string) {
-      const activity = await bridge.readNativeSubagentActivity(root, board);
-      seeded();
-      return activity;
-    },
-  } });
-  const controller = new AbortController();
-  try {
-    const { url } = await server.start();
-    // A loopback server's ephemeral port can be on Fetch's blocked-port list.
-    const response = await new Promise<IncomingMessage>((resolve, reject) => {
-      get(`${url}/api/events?workspace=${encodeURIComponent(workspace)}&board_id=${boardId}`, {
-        headers: { accept: 'text/event-stream' },
-        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(12_000)]),
-      }, resolve).once('error', reject);
-    });
-    expect(response.statusCode).toBe(200);
-    const stream = response.setEncoding('utf8')[Symbol.asyncIterator]();
-    let pending = '';
-    async function nextNativeEvent() {
-      const prefix = 'event: native_activity\ndata: ';
-      for (;;) {
-        let boundary: number;
-        while ((boundary = pending.indexOf('\n\n')) >= 0) {
-          const message = pending.slice(0, boundary);
-          pending = pending.slice(boundary + 2);
-          if (message.startsWith(prefix)) return JSON.parse(message.slice(prefix.length));
-        }
-        const { done, value } = await stream.next();
-        if (done) throw new Error('SSE ended before the native activity change');
-        pending += value;
-      }
-    }
-    await baseline;
-    await run(nextNativeEvent);
-  } finally {
-    controller.abort();
-    await server.close();
-  }
-}
-
-describe('Sidecar credential rotation', () => {
-  it('re-redacts task diffs and unchanged transcript pages after Web config and ENV rotation', async () => {
+describe('MCP App credential rotation', () => {
+  it('re-redacts task diffs and unchanged transcripts after Web config changes and an ENV-rotated restart', async () => {
     const workspace = makeWorkspace('rotation-');
     const boardId = 'rotation';
     const memberId = 'ext:worker';
     const env = { AGENT_TEAM_WORKSPACE_ROOT: workspace, DEEPSEEK_API_KEY: 'old-env-fixture!' };
-    const bridge = makeBridge(workspace, env);
+    let app = makeApp(workspace, env);
     const board = new TaskBoard({ workspaceRoot: workspace, boardId, stateDir: STATE_DIR });
     const literalValue = 'rotated-web-fixture!';
     const envValue = 'rotated-env-fixture!';
@@ -177,9 +117,8 @@ describe('Sidecar credential rotation', () => {
     const statePath = join(workspace, STATE_DIR);
     const writeConfig = (value: string) => writeRotationWebConfig(statePath, value);
     const transcript = new TranscriptStore(workspace, boardId, memberId, value => value, STATE_DIR);
-    const binding = { workspace_root: workspace, board_id: boardId };
-    const readPage = (cursor: Record<string, unknown>) => bridge.handleTool('team_ui_member_transcript', {
-      ...binding, member_id: memberId, limit: 1, ...cursor,
+    const readPage = (cursor: Record<string, unknown>) => app.call(boardId, 'team_ui_member_transcript', {
+      member_id: memberId, limit: 1, ...cursor,
     });
     const gitEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^GIT_/iu.test(name)));
     const git = (...args: string[]) => execFileSync('git', ['-c', 'core.autocrlf=false', '-c', 'core.hooksPath=', ...args], {
@@ -192,7 +131,7 @@ describe('Sidecar credential rotation', () => {
       writeFileSync(join(workspace, 'evidence.txt'), `${historical}\n`);
       git('add', '--', 'evidence.txt');
       const task = await board.createTask({ subject: 'Check fixture', description: historical, writeScopes: ['evidence.txt'] });
-      const readDiff = () => bridge.handleTool('team_ui_task_diff', { ...binding, task_id: task.id });
+      const readDiff = () => app.call(boardId, 'team_ui_task_diff', { task_id: task.id });
       transcript.append([historical, historical].map(content => ({ role: 'user', content })));
       await transcript.flush();
 
@@ -210,206 +149,35 @@ describe('Sidecar credential rotation', () => {
       await expectRedaction(historical, { tail: true }, 1);
       writeConfig(literalValue);
       await expectRedaction(text('[redacted]', envValue), { before_index: 1 }, 0, [literalValue]);
+      // The running MCP runtime captures its model environment at startup.
+      await app.close();
       env.DEEPSEEK_API_KEY = envValue;
+      app = makeApp(workspace, env);
       const hidden = [literalValue, envValue];
       await expectRedaction(text('[redacted]', '[redacted]'), { after_index: 0 }, 1, hidden);
 
-      // One unreadable source must not disable literal or ENV protection from the other.
-      const modelsPath = join(statePath, 'models.json');
-      writeFileSync(modelsPath, '{', { mode: 0o600 });
-      await expectRedaction(text('[redacted]', '[redacted]'), { tail: true }, 1, hidden);
-      const modelFixtureKey = Object.fromEntries([['api' + 'Key', literalValue]]);
-      writeFileSync(modelsPath, JSON.stringify({ models: { fixture: {
-        protocol: 'openai-completions', baseUrl: 'https://model.example.test/v1', modelId: 'fixture-model', ...modelFixtureKey,
-      } } }), { mode: 0o600 });
-      writeFileSync(join(statePath, 'web-tools.json'), '{', { mode: 0o600 });
-      await expectRedaction(text('[redacted]', '[redacted]'), { tail: true }, 1, hidden);
+      // The retained snapshot projection also keeps Web redaction when the model file is unreadable.
+      await updateBoardActivity({ workspaceRoot: workspace, stateDir: STATE_DIR, boardId }, document => {
+        const at = new Date().toISOString();
+        document.members.push({ member_id: memberId, label: "Fixture", kind: "external", role: "worker",
+          state: "idle", state_at: at, updated_at: at, logs: [{ at, state: "idle", label: historical }] });
+      });
+      writeFileSync(join(statePath, "models.json"), "{", { mode: 0o600 });
+      const snap = await app.call(boardId, "team_ui_get_snapshot");
+      const serialized = JSON.stringify(snap);
+      expect(serialized).toContain(text("[redacted]", "[redacted]"));
+      for (const value of hidden) expect(serialized).not.toContain(value);
     } finally {
-      await Promise.all([board.close(), bridge.close()]);
+      await Promise.all([board.close(), app.close()]);
     }
   }, 15_000);
 
-  it('rebuilds native snapshots and events across ENV and Web rotation, including an unreadable tail', async () => {
-    const workspace = makeWorkspace('native-rotation-');
-    const boardId = 'rotation';
-    const memberId = 'native:worker';
-    const conversationId = '7c2b3d4e-5f60-4a1b-9c2d-3e4f5a6b7c8d';
-    const env: NodeJS.ProcessEnv = { AGENT_TEAM_WORKSPACE_ROOT: workspace };
-    const bridge = makeBridge(workspace, env);
-    const statePath = join(workspace, STATE_DIR);
-    const directory = join(SESSION_ROOT, 'brain', conversationId, '.system_generated', 'logs');
-    const transcript = join(directory, 'transcript.jsonl');
-    const envValue = 'native-env-fixture!';
-    const webValue = 'native-web-fixture!';
-    const unavailableValue = 'unavailable-native-fixture!';
-    const toolPrefix = 't'.repeat(68);
-    const line = (entry: Record<string, string>) => JSON.stringify(entry) + '\n';
-    const original = line({ role: 'assistant', text: `ENV: ${envValue}` })
-      + line({ role: 'tool', name: toolPrefix + envValue, text: `Web: ${webValue}` })
-      + line({ role: 'assistant', text: `Later: ${unavailableValue}` });
-    mkdirSync(directory, { recursive: true });
-    mkdirSync(statePath, { recursive: true });
-    writeFileSync(transcript, original);
-    writeFileSync(join(statePath, NATIVE_BINDINGS_FILE_NAME), JSON.stringify({
-      bindings: [{ board_id: boardId, member_id: memberId, conversation_id: conversationId, role: 'worker' }],
-    }));
-
-    const requestSnapshot = () => bridge.handleTool('team_ui_get_snapshot', { workspace_root: workspace, board_id: boardId });
-    const entries = (value: Record<string, unknown>) => expect.objectContaining({ entries: expect.arrayContaining([value]) });
-    try {
-      const initial = await requestSnapshot();
-      expect(initial.native_activity).toEqual([entries({ kind: 'assistant', text: `ENV: ${envValue}` })]);
-      await withNativeActivityEvents(workspace, boardId, bridge, async (nextNativeEvent) => {
-        // Credentials can rotate without a single byte of the transcript changing.
-        env.DEEPSEEK_API_KEY = envValue;
-        const [rotated, event] = await Promise.all([requestSnapshot(), nextNativeEvent()]);
-        const expected = [expect.objectContaining({ entries: expect.arrayContaining([
-          { kind: 'assistant', text: 'ENV: [redacted]' },
-          { kind: 'tool', tool: toolPrefix + '[redacted]', text: `Web: ${webValue}` },
-        ]) })];
-        expect(rotated.native_activity).toEqual(expected);
-        expect(event.activity).toEqual(expected);
-        expect(JSON.stringify({ rotated, event })).not.toContain(envValue.slice(0, 12));
-      });
-
-      // A config rotation plus an append must also refresh the historical prefix.
-      writeRotationWebConfig(statePath, webValue);
-      appendFileSync(transcript, line({ role: 'assistant', text: 'appended after configuration change' }));
-      const appended = await requestSnapshot();
-      expect(appended.native_activity).toEqual([expect.objectContaining({ entries: expect.arrayContaining([
-        { kind: 'tool', tool: toolPrefix + '[redacted]', text: 'Web: [redacted]' },
-        { kind: 'assistant', text: 'appended after configuration change' },
-      ]) })]);
-      expect(JSON.stringify(appended)).not.toContain(webValue);
-
-      // Rotating while the source is unavailable must not return old summaries.
-      rmSync(transcript);
-      env.TAVILY_API_KEY = unavailableValue;
-      const unavailable = await requestSnapshot();
-      expect(unavailable.native_activity).toEqual([expect.objectContaining({ available: false, entries: [] })]);
-      expect(JSON.stringify(unavailable)).not.toContain(unavailableValue);
-      writeFileSync(transcript, original);
-      const recovered = await requestSnapshot();
-      expect(recovered.native_activity).toEqual([entries({ kind: 'assistant', text: 'Later: [redacted]' })]);
-      expect(JSON.stringify(recovered)).not.toContain(unavailableValue);
-    } finally {
-      await bridge.close();
-    }
-  }, 20_000);
-
-  it('re-redacts a cached native snapshot and SSE event after a 300 KiB models.json appears', async () => {
-    const workspace = makeWorkspace('large-model-rotation-');
-    const boardId = 'rotation';
-    const conversationId = '5e4d3c2b-1a60-4f8e-9b2d-3c4d5e6f7a8b';
-    const bridge = makeBridge(workspace, { AGENT_TEAM_WORKSPACE_ROOT: workspace });
-    const statePath = join(workspace, STATE_DIR);
-    const modelsPath = join(statePath, 'models.json');
-    const directory = join(SESSION_ROOT, 'brain', conversationId, '.system_generated', 'logs');
-    const transcript = join(directory, 'transcript.jsonl');
-    const modelValue = 'large-model-rotation-fixture!';
-    const original = JSON.stringify({ role: 'assistant', text: `Model: ${modelValue}` }) + '\n';
-    const getSnapshot = () => bridge.handleTool('team_ui_get_snapshot', { workspace_root: workspace, board_id: boardId });
-    try {
-      mkdirSync(directory, { recursive: true });
-      mkdirSync(statePath, { recursive: true });
-      writeFileSync(transcript, original);
-      writeFileSync(join(statePath, NATIVE_BINDINGS_FILE_NAME), JSON.stringify({
-        bindings: [{ board_id: boardId, member_id: 'native:worker', conversation_id: conversationId, role: 'worker' }],
-      }));
-      expect(existsSync(modelsPath)).toBe(false);
-      expect((await getSnapshot()).native_activity).toMatchObject([{ entries: [{ text: `Model: ${modelValue}` }] }]);
-      await withNativeActivityEvents(workspace, boardId, bridge, async (nextNativeEvent) => {
-        const modelFixtureKey = Object.fromEntries([['api' + 'Key', modelValue]]);
-        const config = JSON.stringify({ models: { fixture: {
-          protocol: 'openai-completions', baseUrl: 'https://model.example.test/v1', modelId: 'fixture-model', ...modelFixtureKey,
-        } } }).padEnd(300 * 1024, ' ');
-        writeFileSync(modelsPath, config, { mode: 0o600 });
-        const snapshot = await getSnapshot();
-        const expected = [{ entries: [{ kind: 'assistant', text: '[redacted]' }] }];
-        expect(snapshot.native_activity).toMatchObject(expected);
-        const event = await nextNativeEvent();
-        expect(event.activity).toMatchObject(expected);
-        expect(JSON.stringify({ snapshot, event })).not.toContain(modelValue);
-      });
-
-      // A non-file config must bypass the cache even though it cannot supply a credential.
-      rmSync(modelsPath);
-      expect((await getSnapshot()).native_activity).toMatchObject([{ entries: [{ text: `Model: ${modelValue}` }] }]);
-      mkdirSync(modelsPath);
-      rmSync(transcript);
-      expect((await getSnapshot()).native_activity).toMatchObject([{ available: false, entries: [] }]);
-      writeFileSync(transcript, original);
-      expect((await getSnapshot()).native_activity).toMatchObject([{ available: true, entries: [{ text: `Model: ${modelValue}` }] }]);
-      rmSync(transcript);
-      expect((await getSnapshot()).native_activity).toMatchObject([{ available: false, entries: [] }]);
-    } finally {
-      await bridge.close();
-    }
-  }, 20_000);
-  it('refreshes native snapshots and SSE after a 300 KiB global models.json returns to one link', async () => {
-    const workspace = makeWorkspace('global-model-link-rotation-');
-    const home = mkdtempSync(join(SESSION_ROOT, 'model-link-home-'));
-    const boardId = 'rotation';
-    const conversationId = '46eaf5f2-ac23-4ba4-976d-c19c7257ae99';
-    const bridge = createSidecarWebBridge({
-      home, stateDir: STATE_DIR, brainDir: join(SESSION_ROOT, 'brain'),
-      env: { AGENT_TEAM_WORKSPACE_ROOT: workspace },
-    });
-    const statePath = join(workspace, STATE_DIR);
-    const configDir = join(home, '.gemini', 'config', 'agent-team');
-    const modelsPath = join(configDir, 'models.json');
-    const extraLink = join(configDir, 'models-link.json');
-    const directory = join(SESSION_ROOT, 'brain', conversationId, '.system_generated', 'logs');
-    const transcript = join(directory, 'transcript.jsonl');
-    const modelValue = 'global-model-link-fixture!';
-    const line = (text: string) => JSON.stringify({ role: 'assistant', text }) + '\n';
-    const original = line(`Original: ${modelValue}`);
-    const modelFixtureKey = Object.fromEntries([['api' + 'Key', modelValue]]);
-    const config = JSON.stringify({ models: { fixture: {
-      protocol: 'openai-completions', baseUrl: 'https://model.example.test/v1', modelId: 'fixture-model', ...modelFixtureKey,
-    } } }).padEnd(300 * 1024, ' ');
-    const getSnapshot = () => bridge.handleTool('team_ui_get_snapshot', { workspace_root: workspace, board_id: boardId });
-    const hidden = { kind: 'assistant', text: '[redacted]' };
-    try {
-      mkdirSync(directory, { recursive: true });
-      mkdirSync(statePath, { recursive: true });
-      mkdirSync(configDir, { recursive: true });
-      writeFileSync(modelsPath, config, { mode: 0o600 });
-      linkSync(modelsPath, extraLink);
-      writeFileSync(transcript, original);
-      writeFileSync(join(statePath, NATIVE_BINDINGS_FILE_NAME), JSON.stringify({
-        bindings: [{ board_id: boardId, member_id: 'native:worker', conversation_id: conversationId, role: 'worker' }],
-      }));
-
-      // Neither credential reader accepts this large multi-link file. The
-      // visible entry must not be cached: a failed re-read has no fallback.
-      expect((await getSnapshot()).native_activity).toMatchObject([{ entries: [{ text: `Original: ${modelValue}` }] }]);
-      rmSync(transcript);
-      expect((await getSnapshot()).native_activity).toMatchObject([{ available: false, entries: [] }]);
-      writeFileSync(transcript, original);
-      expect((await getSnapshot()).native_activity).toMatchObject([{ entries: [{ text: `Original: ${modelValue}` }] }]);
-
-      // Restore ConfigFiles eligibility without changing any config bytes.
-      rmSync(extraLink);
-      const restored = await getSnapshot();
-      expect(restored.native_activity).toMatchObject([{ entries: [hidden] }]);
-      expect(JSON.stringify(restored)).not.toContain(modelValue);
-      await withNativeActivityEvents(workspace, boardId, bridge, async (nextNativeEvent) => {
-        appendFileSync(transcript, line(`Appended: ${modelValue}`));
-        const event = await nextNativeEvent();
-        expect(event.activity).toMatchObject([{ entries: [hidden, hidden] }]);
-        expect(JSON.stringify(event)).not.toContain(modelValue);
-      });
-    } finally {
-      await bridge.close();
-    }
-  }, 20_000);
 });
 
-describe('E2-4 sidecar board cleanup', () => {
+describe('E2-4 MCP App board cleanup', () => {
   it('skips unsafe or malformed raw activity without a peer, but archives other finished boards', async () => {
     const workspace = makeWorkspace('uncertain-');
-    const bridge = makeBridge(workspace);
+    const app = makeApp(workspace);
     try {
       const at = new Date().toISOString();
       const member = {
@@ -443,19 +211,19 @@ describe('E2-4 sidecar board cleanup', () => {
       linkSync(shared, activityPath('hard-linked'));
       writeFileSync(activityPath('no-members'), '{}');
 
-      const result = await bridge.handleTool('team_ui_boards_cleanup', { workspace_root: workspace }, { workspaceRoots: [workspace] });
+      const result = await app.call('finished', 'team_ui_boards_cleanup');
       expect(stringList(result.skipped).sort()).toEqual(kept.sort());
       expect(stringList(result.archived).sort()).toEqual(archived.sort());
       for (const boardId of kept) expect(existsSync(join(workspace, STATE_DIR, boardId, 'archive.json'))).toBe(false);
       for (const boardId of archived) expect(existsSync(join(workspace, STATE_DIR, boardId, 'archive.json'))).toBe(true);
     } finally {
-      await bridge.close();
+      await app.close();
     }
   });
 
   it('skips a board when multiple live runtimes claim it with conflicting member evidence', async () => {
     const workspace = makeWorkspace('conflicting-');
-    const bridge = makeBridge(workspace);
+    const app = makeApp(workspace);
     const peers: Awaited<ReturnType<typeof startRuntimeControlServer>>[] = [];
     try {
       await createCompletedBoard(workspace, 'conflicting');
@@ -469,18 +237,18 @@ describe('E2-4 sidecar board cleanup', () => {
           } : undefined,
         }));
       }
-      const result = await bridge.handleTool('team_ui_boards_cleanup', { workspace_root: workspace }, { workspaceRoots: [workspace] });
+      const result = await app.call('finished', 'team_ui_boards_cleanup');
       expect(result.skipped).toEqual(['conflicting']);
       expect(result.archived).toEqual(['finished']);
       expect(existsSync(join(workspace, STATE_DIR, 'conflicting', 'archive.json'))).toBe(false);
     } finally {
-      await Promise.all([...peers.map(peer => peer.close()), bridge.close()]);
+      await Promise.all([...peers.map(peer => peer.close()), app.close()]);
     }
   });
 
   it('skips finished boards that still hold idle or blocked external members', async () => {
     const workspace = makeWorkspace('cleanup-');
-    const bridge = makeBridge(workspace);
+    const app = makeApp(workspace);
     try {
       const boards: ReadonlyArray<[string, string, ExternalMemberState]> = [
         ['done-board', 'ext:done-worker', 'completed'],
@@ -493,11 +261,7 @@ describe('E2-4 sidecar board cleanup', () => {
         await addExternalMember(workspace, boardId, memberId, state);
       }
 
-      const cleanup = await bridge.handleTool(
-        'team_ui_boards_cleanup',
-        { workspace_root: workspace },
-        { workspaceRoots: [workspace] },
-      );
+      const cleanup = await app.call('done-board', 'team_ui_boards_cleanup');
       expect(stringList(cleanup.archived).slice().sort()).toEqual(['done-board', 'error-board']);
       expect(stringList(cleanup.skipped).slice().sort()).toEqual(['blocked-board', 'idle-board']);
 
@@ -517,12 +281,12 @@ describe('E2-4 sidecar board cleanup', () => {
         expect(existsSync(join(workspace, STATE_DIR, kept, 'archive.json'))).toBe(false);
       }
     } finally {
-      await bridge.close();
+      await app.close();
     }
   });
 });
 
-describe('E2-7 sidecar avatar upload', () => {
+describe('E2-7 MCP App avatar upload', () => {
   const uploadBase = {
     avatar_key: 'hero',
     label: 'Hero',
@@ -534,18 +298,17 @@ describe('E2-7 sidecar avatar upload', () => {
 
   it('rejects a missing pack_id with a structured argument error before creating avatar directories', async () => {
     const workspace = makeWorkspace('missing-pack-');
-    const bridge = makeBridge(workspace);
+    const app = makeApp(workspace);
     try {
-      await expect(bridge.handleTool(
+      await expect(app.call('default',
         'team_ui_avatar_upload',
-        { workspace_root: workspace, scope: 'workspace', ...uploadBase },
-        { workspaceRoots: [workspace] },
+        { scope: 'workspace', ...uploadBase },
       )).rejects.toMatchObject({
         code: 'TEAM_INVALID_ARGUMENT',
         details: { issues: expect.arrayContaining([expect.objectContaining({ path: ['pack_id'] })]) },
       });
     } finally {
-      await bridge.close();
+      await app.close();
     }
 
     const workspacePacks = join(workspace, STATE_DIR, 'avatar-packs');
@@ -557,24 +320,22 @@ describe('E2-7 sidecar avatar upload', () => {
 
   it('rejects a missing avatar_key before creating the pack directory', async () => {
     const workspace = makeWorkspace('missing-key-');
-    const bridge = makeBridge(workspace);
+    const app = makeApp(workspace);
     try {
-      await expect(bridge.handleTool(
+      await expect(app.call('default',
         'team_ui_avatar_upload',
         {
-          workspace_root: workspace,
           scope: 'workspace',
           pack_id: 'e2-missing-key',
           ...uploadBase,
           avatar_key: undefined,
         },
-        { workspaceRoots: [workspace] },
       )).rejects.toMatchObject({
         code: 'TEAM_INVALID_ARGUMENT',
         details: { issues: expect.arrayContaining([expect.objectContaining({ path: ['avatar_key'] })]) },
       });
     } finally {
-      await bridge.close();
+      await app.close();
     }
 
     const workspacePacks = join(workspace, STATE_DIR, 'avatar-packs');
@@ -583,34 +344,28 @@ describe('E2-7 sidecar avatar upload', () => {
     expect(existsSync(workspacePacks)).toBe(false);
   });
 
-  it('accepts board routing for an avatar upload but rejects unknown payload fields', async () => {
+  it('uses a bound view for an avatar upload and rejects explicit routing fields', async () => {
     const workspace = makeWorkspace('routed-');
-    const bridge = makeBridge(workspace);
-    const args = { workspace_root: workspace, board_id: 'default', scope: 'workspace', pack_id: 'routed', ...uploadBase };
-    const context = { workspaceRoots: [workspace] };
+    const app = makeApp(workspace);
+    const args = { scope: 'workspace', pack_id: 'routed', ...uploadBase };
     try {
-      await expect(bridge.handleTool('team_ui_avatar_upload', { ...args, extra: true }, context))
+      await expect(app.call('default', 'team_ui_avatar_upload', { ...args, workspace_root: workspace }))
         .rejects.toMatchObject({ code: 'TEAM_INVALID_ARGUMENT' });
       expect(existsSync(join(workspace, STATE_DIR, 'avatar-packs'))).toBe(false);
-      await expect(bridge.handleTool('team_ui_avatar_upload', args, context)).resolves.toMatchObject({ ok: true });
+      await app.call('default', 'team_ui_avatar_upload', args);
       expect(existsSync(join(workspace, STATE_DIR, 'avatar-packs', 'routed', 'pack.json'))).toBe(true);
     } finally {
-      await bridge.close();
+      await app.close();
     }
   });
 
   it('passes the resolved default scope to avatar upload', async () => {
     const workspace = makeWorkspace('default-scope-');
-    const bridge = makeBridge(workspace);
+    const app = makeApp(workspace);
     try {
-      const result = await bridge.handleTool(
-        'team_ui_avatar_upload',
-        { workspace_root: workspace, pack_id: 'e2-default-scope', ...uploadBase },
-        { workspaceRoots: [workspace] },
-      );
-      expect(result).toMatchObject({ ok: true });
+      await app.call('default', 'team_ui_avatar_upload', { pack_id: 'e2-default-scope', ...uploadBase });
     } finally {
-      await bridge.close();
+      await app.close();
     }
 
     const globalPack = join(SESSION_HOME, '.gemini', 'config', 'agent-team', 'avatar-packs', 'e2-default-scope');

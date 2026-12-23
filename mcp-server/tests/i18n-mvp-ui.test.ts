@@ -105,7 +105,7 @@ function deferred() {
   return { promise, resolve };
 }
 
-function coordinator(bound: "mcp" | "sidecar") {
+function coordinator() {
   const read = deferred();
   const saves: Array<ReturnType<typeof deferred>> = [];
   const callServerTool = vi.fn((name: string, _args: unknown) => {
@@ -142,7 +142,7 @@ function coordinator(bound: "mcp" | "sidecar") {
   const setHostContext = vi.fn();
   const backend = (locale: string) => ({ preferences: { schemaVersion: 1, locale } });
   const mock = {
-    state: { destroyed: false, token: bound === "mcp" ? "view" : null, sidecarBridge: bound === "sidecar" ? {} : null },
+    state: { destroyed: false, token: "view" },
     elements: { displayLanguage, displayLanguageStatus, stage, board: new Control(), attentionBanner: new Control(),
       statsPopover: new Control(), statusLayer: new Control(), approvalBlock: new Control(), approvalNote: new Control(),
       boardMenu: new Control(), workspaceMenu: new Control(), boardSwitcher: { dataset: {} }, workspaceSwitcher: { dataset: {} } },
@@ -212,7 +212,7 @@ describe("Phase 1 task board language", () => {
   });
 
   it("applies an MCP preference and following-host locale without changing the focused draft or its selection", async () => {
-    const f = coordinator("mcp");
+    const f = coordinator();
     const calibration = f.api.calibrateLocale();
     expect(f.callServerTool).toHaveBeenCalledWith("team_ui_preferences_get", { view_token: "view" });
     const context = { theme: "dark", locale: "en-GB" };
@@ -228,12 +228,12 @@ describe("Phase 1 task board language", () => {
     expect([f.editor.value, f.editor.selectionStart, f.editor.selectionEnd, f.stage.scrollTop]).toEqual(["未发送的草稿", 1, 3, 95]);
   });
 
-  it("calibrates Sidecar without a board and keeps the latest explicit choice across stale and failed replies", async () => {
+  it("calibrates the bound MCP App and keeps the latest explicit choice across stale and failed replies", async () => {
     const storage = new Map<string, string>();
     vi.stubGlobal("localStorage", { getItem: (key: string) => storage.get(key), setItem: (key: string, value: string) => storage.set(key, value) });
-    const f = coordinator("sidecar");
+    const f = coordinator();
     const calibration = f.api.calibrateLocale();
-    expect(f.callServerTool).toHaveBeenCalledWith("team_ui_preferences_get", {});
+    expect(f.callServerTool).toHaveBeenCalledWith("team_ui_preferences_get", { view_token: "view" });
     f.choose("en");
     expect(f.label.textContent).toBe("Settings");
     expect(readLocaleCache()).toBe("en");
@@ -242,10 +242,10 @@ describe("Phase 1 task board language", () => {
     f.read.resolve(f.backend("en"));
     await calibration;
     expect(f.displayLanguage.value).toBe("zh-CN");
-    expect(f.callServerTool.mock.calls).toEqual([["team_ui_preferences_get", {}], ["team_ui_preferences_save", { locale: "en" }]]);
+    expect(f.callServerTool.mock.calls).toEqual([["team_ui_preferences_get", { view_token: "view" }], ["team_ui_preferences_save", { view_token: "view", locale: "en" }]]);
     f.saves[0]!.resolve(f.backend("en"));
     await tick();
-    expect(f.callServerTool).toHaveBeenLastCalledWith("team_ui_preferences_save", { locale: "zh-CN" });
+    expect(f.callServerTool).toHaveBeenLastCalledWith("team_ui_preferences_save", { view_token: "view", locale: "zh-CN" });
     f.saves[1]!.resolve({ isError: true });
     await tick();
     expect(f.displayLanguageStatus.textContent).toBe(t("settings.language.saveError"));
@@ -254,7 +254,7 @@ describe("Phase 1 task board language", () => {
 
   it("localizes live activity on English startup, snapshot refresh, and both locale switches", () => {
     setLocale(resolveInitialLocale({ urlLang: "en" }));
-    const f = coordinator("sidecar");
+    const f = coordinator();
     const [bar, list] = f.activityList.children;
     const filters = bar!.children;
     const others = filters[2]!;

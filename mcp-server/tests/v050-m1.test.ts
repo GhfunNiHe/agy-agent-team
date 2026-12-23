@@ -5,7 +5,7 @@
  * 1. Unified runtimePolicy Zod Schema + 3-layer override (incl. modelPolicies) + patch-only persistence + reset
  * 2. Default 60 / 30 turn budgets & Leader auto-continue guardrails (2x / 120 turns / strict / disabled / user override)
  * 3. Inter-turn automatic context compaction (threshold formula, toolCall/toolResult preservation, append-only CompactionEntry, fail-closed compaction_failed)
- * 4. Sidecar <-> MCP local loopback control channel (Bearer auth, Origin rejection, forwarding, offline degradation, Sidecar Web Bridge integration)
+ * 4. Sidecar <-> MCP local loopback control channel (Bearer auth, Origin rejection, forwarding, offline degradation, runtime service integration)
  * 5. One-click Environment Doctor (4 checks <1s + safe one-click fixes)
  * 6. Ephemeral probe mode isolation (toolWorkspaceRoot reads real workspace without creating .agent-team/)
  */
@@ -42,7 +42,6 @@ import {
   RUNTIME_POLICY_DEFAULTS,
   saveRuntimePolicyPatch,
 } from "../src/runtime-policy.js";
-import { createSidecarWebBridge } from "../src/sidecar-web-bridge.js";
 import { TaskBoard } from "../src/task-board.js";
 import { registerMemberTools } from "../src/tools/member-tools.js";
 import type { ToolContext } from "../src/tools/context.js";
@@ -754,7 +753,7 @@ describe("v0.5.0 M1 — inter-turn automatic context compaction", () => {
   });
 });
 
-describe("v0.5.0 M1 — Sidecar <-> MCP local control channel", () => {
+describe("v0.5.0 M1 — MCP local control channel", () => {
   it("cancels a running handler when the client disconnects after a complete POST", async () => {
     const home = makeTempDir("v060-control-");
     let started!: (signal: AbortSignal) => void;
@@ -849,21 +848,8 @@ describe("v0.5.0 M1 — Sidecar <-> MCP local control channel", () => {
       });
       expect(originStatus).toBe(403);
 
-      // Sidecar Web Bridge forwards runtime control tools & reports runtime_connected: true
-      const bridge = createSidecarWebBridge({ home, env: {} });
-      try {
-        const res = await bridge.handleTool("team_ui_member_action", {
-          workspace_root: ws,
-          board_id: "default",
-          member_id: "ext:w2",
-          action: "kill",
-        });
-        expect(res).toEqual({ ok_from_mcp: true, member_id: "ext:w2" });
-        await bridge.handleTool("team_ui_worktree_gc", { workspace_root: ws, board_id: "default", dry_run: true });
-        expect(received.at(-1)?.name).toBe("team_ui_worktree_gc");
-      } finally {
-        await bridge.close();
-      }
+      await forwardRuntimeControlTool("team_ui_worktree_gc", { workspace_root: ws, board_id: "default", dry_run: true }, { workspaceRoot: ws, home });
+      expect(received.at(-1)?.name).toBe("team_ui_worktree_gc");
     } finally {
       await handle.close();
     }

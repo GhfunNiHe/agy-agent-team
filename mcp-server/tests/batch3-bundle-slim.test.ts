@@ -53,7 +53,6 @@ async function buildArtifacts(optimize: boolean) {
   return {
     browser, css: css.code, html,
     server: findNodeOutput('/mcp-server/index.js'),
-    bridge: findNodeOutput('/sidecar/web-bridge.cjs'),
   };
 }
 
@@ -66,12 +65,11 @@ function runCommonJs<T>(code: string): T {
 describe('Batch 3 single-page and Node bundle slimming', () => {
   it('reduces real in-memory JS and HTML output bytes without minifying Node', async () => {
     const [baseline, optimized] = await Promise.all([buildArtifacts(false), buildArtifacts(true)]);
-    const measure = ({ browser, css, html, server, bridge }: typeof optimized) => ({
+    const measure = ({ browser, css, html, server }: typeof optimized) => ({
       'browser JS': singleFile(browser).contents.byteLength,
       CSS: Buffer.byteLength(css),
       HTML: Buffer.byteLength(html),
       'mcp-server/index.js': singleFile(server).contents.byteLength,
-      'sidecar/web-bridge.cjs': singleFile(bridge).contents.byteLength,
       'EN module in browser JS': bundledEnglishBytes(browser),
     });
     const before = measure(baseline);
@@ -94,9 +92,8 @@ describe('Batch 3 single-page and Node bundle slimming', () => {
     expect(after['browser JS']).toBeLessThan(before['browser JS'] - 300_000);
     expect(after.CSS).toBeLessThanOrEqual(before.CSS);
     expect(after['mcp-server/index.js']).toBeLessThan(before['mcp-server/index.js'] - 100_000);
-    expect(after['sidecar/web-bridge.cjs']).toBeLessThan(before['sidecar/web-bridge.cjs'] - 100_000);
     expect(script.nodeBuildOptions().minify ?? false).toBe(false);
-    for (const name of ['browser', 'server', 'bridge'] as const) {
+    for (const name of ['browser', 'server'] as const) {
       expect(localeInputs(baseline[name])).toContain('ar.js');
       expect(localeInputs(optimized[name])).toEqual(['en.js', 'index.js']);
     }
@@ -130,7 +127,7 @@ describe('Batch 3 single-page and Node bundle slimming', () => {
     };
     const [original, packed] = await Promise.all([loadLocales(false), loadLocales(true)]);
     const keys = Object.keys(original.ZH_CN);
-    expect(keys).toHaveLength(1543);
+    expect(keys).toHaveLength(1503);
     expect(Object.keys(packed.EN)).toEqual(keys);
     for (const key of keys) expect(packed.EN[key], key).toBe(original.EN[key]);
     expect(packed.ZH_CN).toStrictEqual(original.ZH_CN);

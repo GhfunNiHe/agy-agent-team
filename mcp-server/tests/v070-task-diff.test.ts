@@ -5,8 +5,7 @@ import { join } from "node:path";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
-import { startRuntimeControlServer } from "../src/runtime-control.js";
-import { createSidecarWebBridge } from "../src/sidecar-web-bridge.js";
+import { forwardRuntimeControlTool, startRuntimeControlServer } from "../src/runtime-control.js";
 import { TaskBoard } from "../src/task-board.js";
 import type { ToolContext } from "../src/tools/context.js";
 import { applyLiveMemberCapabilities, registerUiTools, uiTools } from "../src/tools/ui-tools.js";
@@ -377,7 +376,7 @@ describe("v0.7.0 single-file task diff", () => {
     }
   });
 
-  it("masks unconfigured credential shapes on MCP, runtime and offline Sidecar reads", async () => {
+  it("masks unconfigured credential shapes on MCP App and runtime reads", async () => {
     const samples = ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "AIza"].map(prefix => prefix + "x".repeat(24));
     const body = "notes " + samples.join(" ");
     const masked = "notes " + samples.map(() => "[redacted]").join(" ");
@@ -392,19 +391,13 @@ describe("v0.7.0 single-file task diff", () => {
     await board.updateTask({ taskId: created.id, expectedRevision: done.revision, action: "review",
       reviewVerdict: "approved", reviewOutput: body, caller: "lead", callerRole: "lead" });
     const request = { task_id: created.id, workspace_root: board.workspaceRoot, board_id: board.boardId };
-    const bridge = createSidecarWebBridge({ home, env: { AGENT_TEAM_WORKSPACE_ROOT: board.workspaceRoot } });
-    try {
-      const direct = await dispatch.dispatchUiTool(tool, { ...await open(), task_id: created.id }, signal);
-      const live = await dispatch.handleRuntimeControlTool(tool, request, signal);
-      const offline = await bridge.handleTool(tool, request);
-      for (const result of [direct.structuredContent, live, offline]) {
-        expect(result).toMatchObject({ description: masked, evidence: { output: masked, verify_summary: masked,
-          verify_cmd: command + masked, artifact_paths: samples.map((_, index) => `reports/${index}-[redacted].txt`),
-          review_output: masked, review_history: [{ text: masked }] } });
-        for (const sample of samples) expect(JSON.stringify(result)).not.toContain(sample);
-      }
-    } finally {
-      await bridge.close();
+    const direct = await dispatch.dispatchUiTool(tool, { ...await open(), task_id: created.id }, signal);
+    const live = await dispatch.handleRuntimeControlTool(tool, request, signal);
+    for (const result of [direct.structuredContent, live]) {
+      expect(result).toMatchObject({ description: masked, evidence: { output: masked, verify_summary: masked,
+        verify_cmd: command + masked, artifact_paths: samples.map((_, index) => `reports/${index}-[redacted].txt`),
+        review_output: masked, review_history: [{ text: masked }] } });
+      for (const sample of samples) expect(JSON.stringify(result)).not.toContain(sample);
     }
   });
 
@@ -412,7 +405,6 @@ describe("v0.7.0 single-file task diff", () => {
     const name = "team_ui_get_snapshot";
     const { workspaceRoot } = board;
     const draft = new TaskBoard({ workspaceRoot, boardId: "draft", stateDir: ".agent-team" });
-    const bridge = createSidecarWebBridge({ home, env: { AGENT_TEAM_WORKSPACE_ROOT: workspaceRoot } });
     const remember = vi.spyOn(recovery, "rememberBoard").mockResolvedValue(undefined);
     try {
       const siblings = Array.from({ length: 32 }, (_, index) => ({
@@ -439,8 +431,6 @@ describe("v0.7.0 single-file task diff", () => {
       });
       appTextBody(page);
       await expect(tools.dispatchUiTool(name, { plan_detail }, signal)).rejects.toMatchObject(invalid);
-      const args = { workspace_root: workspaceRoot, board_id: draft.boardId, plan_detail };
-      expect(await bridge.handleTool(name, args)).toEqual(page.structuredContent);
       const lastRequest = { revision: plan.revision, offset: 32 };
       const last = await tools.dispatchUiTool(name, { ...bound, plan_detail: lastRequest }, signal);
       expect(last.structuredContent).toMatchObject({ ...lastRequest, total: 34, next_offset: null });
@@ -450,13 +440,11 @@ describe("v0.7.0 single-file task diff", () => {
         blocked_by: ["one", "step-31"], write_scopes: ["src/a", "tests/a"],
         verify_cmd: "npm test -- some-test", verify_timeout_seconds: 103, review_model: "auditor", max_review_rounds: 0, task_id: null,
       });
-      expect(await bridge.handleTool(name, { ...args, plan_detail: lastRequest })).toEqual(last.structuredContent);
       appTextBody(last);
-      await expect(bridge.handleTool(name, { ...args, plan_detail: { ...plan_detail, offset: 34 } })).rejects.toMatchObject(invalid);
+      await expect(tools.dispatchUiTool(name, { ...bound, plan_detail: { ...plan_detail, offset: 34 } }, signal)).rejects.toMatchObject(invalid);
       await expect(tools.dispatchUiTool(name, { ...bound, plan_detail: { ...plan_detail, revision: 99 } }, signal))
         .rejects.toMatchObject({ code: "TEAM_PLAN_STALE_REVISION" });
-      await expect(bridge.handleTool(name, { ...args, plan_detail: { ...plan_detail, revision: 99 } }))
-        .rejects.toMatchObject({ code: "TEAM_PLAN_STALE_REVISION" });
+
 
       const oversized = new TaskBoard({ workspaceRoot, boardId: "oversized-detail" });
       try {
@@ -464,15 +452,16 @@ describe("v0.7.0 single-file task diff", () => {
         const big = await oversized.proposePlan({ tasks: [{
           key: "big", subject: "Big", description: "A valid plan whose row exceeds the transport page limit", writeScopes: scopes,
         }] });
-        await expect(bridge.handleTool(name, {
-          ...args, board_id: oversized.boardId, plan_detail: { revision: big.revision, offset: 0 },
-        })).rejects.toMatchObject({ code: "TEAM_PLAN_LIMIT_EXCEEDED" });
+        const bigTools = registerUiTools({ ...context, boardFor: async () => oversized } as unknown as ToolContext);
+        const bigView = await bigTools.dispatchUiTool("team_ui_open", { workspace_root: workspaceRoot, board_id: oversized.boardId }, signal);
+        await expect(bigTools.dispatchUiTool(name, {
+          view_token: bigView._meta?.view_token, plan_detail: { revision: big.revision, offset: 0 },
+        }, signal)).rejects.toMatchObject({ code: "TEAM_PLAN_LIMIT_EXCEEDED" });
       } finally {
         await oversized.close();
       }
     } finally {
       remember.mockRestore();
-      await bridge.close();
       await draft.close();
     }
   });
@@ -516,31 +505,28 @@ describe("v0.7.0 single-file task diff", () => {
     }
   });
 
-  it("forwards details through the live runtime and validates the offline Sidecar fallback", async () => {
+  it("forwards the same scoped diff returned by a bound MCP App", async () => {
     const { workspaceRoot, boardId } = board;
     const binding = { workspace_root: workspaceRoot, board_id: boardId };
-    const args = { ...binding, task_id: taskId, file_path: "src/读 1.txt" };
+    const args = { task_id: taskId, file_path: "src/读 1.txt" };
     const stateDir = ".agent-team";
-    const bridge = createSidecarWebBridge({ home, stateDir, env: { AGENT_TEAM_WORKSPACE_ROOT: workspaceRoot } });
+    const token = await open();
+    const app = (request: typeof args) => dispatch.dispatchUiTool(tool, { ...token, ...request }, signal);
+    const direct = appTextBody(await app(args));
+    expect(direct).toMatchObject({ file_path: args.file_path, revision, files: [{ path: args.file_path, status: "M" }] });
+    expect(direct.patch).toContain("+sibling");
+    await expect(app({ ...args, file_path: "other.txt" })).rejects.toMatchObject(invalid);
+    await expect(app({ ...args, file_path: "src/.env" })).rejects.toMatchObject(invalid);
+    const handler = vi.fn(dispatch.handleRuntimeControlTool);
+    const server = await startRuntimeControlServer({
+      workspaceRoot, stateDir, home, version: "0.7.0", handler, describe: () => ({ ...binding, members: [] }),
+    });
     try {
-      const offline = await bridge.handleTool(tool, args);
-      expect(offline).toMatchObject({ file_path: args.file_path, revision, files: [{ path: args.file_path, status: "M" }] });
-      expect(offline.patch).toContain("+sibling");
-      await expect(bridge.handleTool(tool, { ...args, file_path: "other.txt" })).rejects.toMatchObject(invalid);
-      await expect(bridge.handleTool(tool, { ...args, file_path: "src/.env" })).rejects.toMatchObject(invalid);
-      const handler = vi.fn(dispatch.handleRuntimeControlTool);
-      const server = await startRuntimeControlServer({
-        workspaceRoot, stateDir, home, version: "0.7.0", handler, describe: () => ({ ...binding, members: [] }),
-      });
-      try {
-        const live = await bridge.handleTool(tool, args);
-        expect(handler).toHaveBeenCalledOnce();
-        expect(live).toMatchObject({ file_path: args.file_path, revision, patch: offline.patch });
-      } finally {
-        await server.close();
-      }
+      const live = await forwardRuntimeControlTool(tool, { ...binding, ...args }, { workspaceRoot, boardId, stateDir, home });
+      expect(handler).toHaveBeenCalledOnce();
+      expect(live).toMatchObject({ file_path: args.file_path, revision, patch: direct.patch });
     } finally {
-      await bridge.close();
+      await server.close();
     }
   });
 });

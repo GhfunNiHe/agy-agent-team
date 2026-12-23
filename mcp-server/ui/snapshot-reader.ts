@@ -40,7 +40,6 @@ export interface BoardSummary {
   updated_at?: string;
   active_task_count?: number;
   running_member_count?: number;
-  lead_conversation_id?: string;
   archived?: boolean;
   archived_at?: string;
 }
@@ -92,7 +91,6 @@ function readBoardSummary(value: unknown): BoardSummary | null {
   if (workspaceRoot === "" || boardId === "") return null;
   const activeCount = Math.max(0, Math.round(readNumber(record.active_task_count, 0)));
   const runningCount = Math.max(0, Math.round(readNumber(record.running_member_count, 0)));
-  const leadConv = readString(record.lead_conversation_id);
   const archivedAt = readTime(record.archived_at);
   return {
     workspace_root: workspaceRoot,
@@ -101,7 +99,6 @@ function readBoardSummary(value: unknown): BoardSummary | null {
     updated_at: readTime(record.updated_at) || undefined,
     ...(activeCount > 0 ? { active_task_count: activeCount } : {}),
     ...(runningCount > 0 ? { running_member_count: runningCount } : {}),
-    ...(leadConv ? { lead_conversation_id: leadConv } : {}),
     ...(record.archived === true ? { archived: true } : {}),
     ...(archivedAt ? { archived_at: archivedAt } : {}),
   };

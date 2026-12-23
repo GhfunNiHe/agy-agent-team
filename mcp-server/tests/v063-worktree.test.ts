@@ -13,7 +13,6 @@ import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 
 import { forwardRuntimeControlTool, startRuntimeControlServer } from "../src/runtime-control.js";
-import { createSidecarWebBridge } from "../src/sidecar-web-bridge.js";
 import { TaskBoard } from "../src/task-board.js";
 import type { ToolContext } from "../src/tools/context.js";
 import { registerUiControls } from "../src/tools/ui-controls.js";
@@ -1084,49 +1083,13 @@ describe("ui worktree controls enforce acceptance and live ownership", () => {
   });
 });
 
-describe("sidecar bridge keeps task merges behind the runtime (P1-06)", () => {
-  it("denies path-only preflight and merge for unaccepted work without touching either checkout", async () => {
-    const workspaceRoot = repository();
-    const worktreePath = linked(workspaceRoot);
-    const original = git(workspaceRoot, "rev-parse", "HEAD");
-    const change = commitChange(worktreePath);
-    const board = new TaskBoard({ workspaceRoot, boardId: "sidecar" });
-    const bridge = createSidecarWebBridge({ home: fixture(), env: { AGENT_TEAM_WORKSPACE_ROOT: workspaceRoot } });
-    try {
-      const task = await board.createTask({
-        subject: "Pending acceptance", description: "Review required", writeScopes: ["src.txt"], reviewModel: "v063-review",
-      });
-      const claimed = await board.updateTask({
-        taskId: task.id, expectedRevision: task.revision, action: "claim", caller: "ext:author", callerRole: "member",
-      });
-      const pending = await board.updateTask({
-        taskId: task.id, expectedRevision: claimed.revision, action: "complete", caller: "ext:author", callerRole: "member",
-      });
-      expect(pending).toMatchObject({ status: "completed", accepted: false });
-      await writeForeignExecution(board, { member_id: "ext:author", workspace_mode: "worktree", workspace_path: worktreePath });
-      const args = { workspace_root: workspaceRoot, board_id: board.boardId, worktree_path: worktreePath };
-      await expect(bridge.handleTool("team_ui_worktree_check", args)).rejects.toMatchObject({ code: "TEAM_CONFLICT" });
-      await expect(bridge.handleTool("team_ui_worktree_merge", { ...args, confirmed: true }))
-        .rejects.toMatchObject({ code: "TEAM_CONFLICT" });
-      expect(git(workspaceRoot, "rev-parse", "HEAD")).toBe(original);
-      expect(git(worktreePath, "rev-parse", "HEAD")).toBe(change);
-      expect(git(workspaceRoot, "status", "--porcelain")).toBe("");
-      expect(git(worktreePath, "status", "--porcelain")).toBe("");
-      expect(readText(join(workspaceRoot, "src.txt"))).toBe("baseline\n");
-      expect(readText(join(worktreePath, "src.txt"))).toBe("changed\n");
-    } finally {
-      await bridge.close();
-      await board.close();
-    }
-  });
-
-  it("routes an accepted path through the live task confirmation gate", async () => {
+describe("runtime routes task merges through confirmation", () => {
+  it("routes an accepted task through the live confirmation gate", async () => {
     const home = fixture();
     const workspaceRoot = repository();
     const worktreePath = linked(workspaceRoot);
     commitChange(worktreePath);
     const board = new TaskBoard({ workspaceRoot, boardId: "scoped" });
-    const bridge = createSidecarWebBridge({ home, env: {} });
     const owner = "ext:author";
     const controls = registerUiControls(makeUiContext(board, id => id === owner ? worktreePath : undefined), () => board);
     const server = await startRuntimeControlServer({
@@ -1139,69 +1102,26 @@ describe("sidecar bridge keeps task merges behind the runtime (P1-06)", () => {
       await board.updateTask({
         taskId: task.id, expectedRevision: task.revision, action: "complete", caller: owner, callerRole: "member",
       });
-      await writeForeignExecution(board, { member_id: owner, generation: 1_000, workspace_mode: "worktree", workspace_path: worktreePath });
-      const args = { workspace_root: workspaceRoot, board_id: board.boardId, worktree_path: worktreePath };
-      const checked = await bridge.handleTool("team_ui_worktree_check", args);
+      const args = { workspace_root: workspaceRoot, board_id: board.boardId, worktree_path: worktreePath, task_id: task.id, member_id: owner };
+      const call = (name: string, request: Record<string, unknown>) => forwardRuntimeControlTool(name, request,
+        { workspaceRoot, boardId: board.boardId, stateDir: ".agent-team", home, memberId: owner });
+      const checked = await call("team_ui_worktree_check", args);
       expect(checked).toMatchObject({ can_merge: true, scoped: true, confirmation_id: expect.stringMatching(/^wtc_[0-9a-f]{32}$/u) });
-      await expect(bridge.handleTool("team_ui_worktree_merge", { ...args, confirmed: true }))
+      await expect(call("team_ui_worktree_merge", { ...args, confirmed: true }))
         .rejects.toMatchObject({ code: "TEAM_INVALID_ARGUMENT", details: { confirmation: "missing" } });
       expect(readText(join(workspaceRoot, "src.txt"))).toBe("baseline\n");
     } finally {
       await server.close();
-      await bridge.close();
       await board.close();
     }
   });
 
-  it("allows independent preflight only after a verified worktree release", async () => {
-    const workspaceRoot = repository();
-    const worktreePath = linked(workspaceRoot);
-    commitChange(worktreePath);
-    const board = new TaskBoard({ workspaceRoot, boardId: "released" });
-    const bridge = createSidecarWebBridge({ home: fixture(), env: { AGENT_TEAM_WORKSPACE_ROOT: workspaceRoot } });
-    const args = { workspace_root: workspaceRoot, board_id: board.boardId, worktree_path: worktreePath };
-    const member = { member_id: "ext:previous", workspace_mode: "worktree" } as const;
-    try {
-      await writeForeignExecution(board, { ...member, status: "running" });
-      await expect(bridge.handleTool("team_ui_worktree_check", args)).rejects.toMatchObject({ code: "TEAM_CONFLICT" });
-      await writeForeignExecution(board, { ...member, status: "terminated", workspace_path: "" });
-      await expect(bridge.handleTool("team_ui_worktree_check", args)).rejects.toMatchObject({ code: "TEAM_CONFLICT" });
-      await writeForeignExecution(board, { ...member, status: "terminated" });
-      await expect(bridge.handleTool("team_ui_worktree_check", args))
-        .resolves.toMatchObject({ can_merge: true, scoped: false, changed_files: ["src.txt"] });
-    } finally {
-      await bridge.close();
-      await board.close();
-    }
-  });
-
-  it("never treats an unverified borrowed checkout as an independent checkout", async () => {
-    const workspaceRoot = repository();
-    const worktreePath = linked(workspaceRoot);
-    const board = new TaskBoard({ workspaceRoot, boardId: "unverified" });
-    const bridge = createSidecarWebBridge({ home: fixture(), env: { AGENT_TEAM_WORKSPACE_ROOT: workspaceRoot } });
-    try {
-      const task = await board.createTask({ subject: "Missing lease", description: "No author", reviewModel: "v063-review" });
-      await writeForeignExecution(board, {
-        member_id: "ext:reviewer", status: "terminated", read_only: true, workspace_mode: "inherit",
-        review_task_id: task.id, workspace_path: worktreePath,
-      });
-      await expect(bridge.handleTool("team_ui_worktree_check", {
-        workspace_root: workspaceRoot, board_id: board.boardId, worktree_path: worktreePath,
-      })).rejects.toMatchObject({ code: "TEAM_CONFLICT" });
-    } finally {
-      await bridge.close();
-      await board.close();
-    }
-  });
-
-  it("binds a retired reviewer’s borrowed checkout to the author for exactly one confirmed merge", async () => {
+  it("merges the accepted author checkout exactly once after a review", async () => {
     const home = fixture();
     const workspaceRoot = repository();
     const worktreePath = linked(workspaceRoot);
     commitChange(worktreePath);
     const board = new TaskBoard({ workspaceRoot, boardId: "borrowed" });
-    const bridge = createSidecarWebBridge({ home, env: {} });
     const owner = "ext:author";
     const controls = registerUiControls(makeUiContext(board, id => id === owner ? worktreePath : undefined), () => board);
     const server = await startRuntimeControlServer({
@@ -1223,56 +1143,24 @@ describe("sidecar bridge keeps task merges behind the runtime (P1-06)", () => {
         taskId: task.id, expectedRevision: pending.revision, reviewStatus: "passed", reviewVerdict: "approved", reviewRounds: 1,
       });
       expect(approved).toMatchObject({ accepted: true, owner });
-      const lease = { instance_id: "author-process", workspace_path: worktreePath };
-      await writeForeignExecution(board, { ...lease, member_id: owner, generation: 1_000, workspace_mode: "worktree", status: "idle" });
-      await writeForeignExecution(board, {
-        ...lease, member_id: `ext:rev-task1-r1-v${pending.revision}`, generation: 2_000, workspace_mode: "inherit",
-        status: "terminated", read_only: true, review_task_id: task.id, review_task_revision: pending.revision,
-      });
-      const args = { workspace_root: workspaceRoot, board_id: board.boardId, worktree_path: worktreePath };
-      const checked = await bridge.handleTool("team_ui_worktree_check", args);
+      const args = { workspace_root: workspaceRoot, board_id: board.boardId, worktree_path: worktreePath, task_id: task.id, member_id: owner };
+      const call = (name: string, request: Record<string, unknown>) => forwardRuntimeControlTool(name, request,
+        { workspaceRoot, boardId: board.boardId, stateDir: ".agent-team", home, memberId: owner });
+      const checked = await call("team_ui_worktree_check", args);
       expect(checked).toMatchObject({ can_merge: true, scoped: true, confirmation_id: expect.stringMatching(/^wtc_[0-9a-f]{32}$/u) });
       const merge = { ...args, confirmed: true, confirmation_id: checked.confirmation_id };
-      await expect(bridge.handleTool("team_ui_worktree_merge", merge)).resolves.toMatchObject({ merged: true });
+      await expect(call("team_ui_worktree_merge", merge)).resolves.toMatchObject({ merged: true });
       const head = git(workspaceRoot, "rev-parse", "HEAD");
-      await expect(bridge.handleTool("team_ui_worktree_merge", merge))
+      await expect(call("team_ui_worktree_merge", merge))
         .rejects.toMatchObject({ code: "TEAM_CONFLICT", details: { confirmation: "invalid" } });
       expect(git(workspaceRoot, "rev-parse", "HEAD")).toBe(head);
       expect(readText(join(workspaceRoot, "src.txt"))).toBe("changed\n");
     } finally {
       await server.close();
-      await bridge.close();
       await board.close();
     }
   });
 
-  it("forwards task-level checks and merges but keeps explicit repo-level merging", async () => {
-    const workspaceRoot = repository();
-    const worktreePath = linked(workspaceRoot);
-    commitChange(worktreePath);
-    const bridge = createSidecarWebBridge({ home: fixture(), env: { AGENT_TEAM_WORKSPACE_ROOT: workspaceRoot } });
-    try {
-      await expect(bridge.handleTool("team_ui_worktree_check", {
-        workspace_root: workspaceRoot, board_id: "v063", worktree_path: worktreePath, task_id: "task-1",
-      })).rejects.toMatchObject({ code: "TEAM_RUNTIME_UNAVAILABLE" });
-      await expect(bridge.handleTool("team_ui_worktree_merge", {
-        workspace_root: workspaceRoot, board_id: "v063", worktree_path: worktreePath, task_id: "task-1", strategy: "squash", confirmed: true,
-      })).rejects.toMatchObject({ code: "TEAM_RUNTIME_UNAVAILABLE" });
-
-      const checked = await bridge.handleTool("team_ui_worktree_check", {
-        workspace_root: workspaceRoot, board_id: "v063", worktree_path: worktreePath,
-      });
-      expect(checked).toMatchObject({ ok: true, can_merge: true, changed_files: ["src.txt"] });
-
-      const merged = await bridge.handleTool("team_ui_worktree_merge", {
-        workspace_root: workspaceRoot, board_id: "v063", worktree_path: worktreePath, strategy: "merge", confirmed: true,
-      });
-      expect(merged).toMatchObject({ merged: true, strategy: "merge" });
-      expect(readText(join(workspaceRoot, "src.txt"))).toBe("changed\n");
-    } finally {
-      await bridge.close();
-    }
-  }, 30_000);
 });
 
 describe("merge lock re-reads task acceptance, owner and lease (P1-06)", () => {
@@ -1332,7 +1220,6 @@ describe("empty task write scopes keep the manual repo-level entry (P1-06)", () 
     const worktreePath = linked(workspaceRoot);
     commitChange(worktreePath);
     const board = new TaskBoard({ workspaceRoot, boardId: "v063-empty", stateDir: ".agent-team" });
-    const bridge = createSidecarWebBridge({ home: fixture(), env: { AGENT_TEAM_WORKSPACE_ROOT: workspaceRoot } });
     try {
       const task = await board.createTask({ subject: "Empty scope", description: "No write scopes" });
       expect(task.write_scopes).toEqual([]);
@@ -1355,18 +1242,17 @@ describe("empty task write scopes keep the manual repo-level entry (P1-06)", () 
 
       // The repository-level manual entry carries no task binding, so it remains
       // available to a human even when the task has no explicit write scope.
-      const manual = await bridge.handleTool("team_ui_worktree_check", {
+      const manual = await controls.handleRuntimeControlTool("team_ui_worktree_check", {
         workspace_root: workspaceRoot, board_id: "v063-empty", worktree_path: worktreePath,
-      });
+      }, never);
       expect(manual).toMatchObject({ ok: true, can_merge: true, scoped: false, changed_files: ["src.txt"] });
-      const merged = await bridge.handleTool("team_ui_worktree_merge", {
+      const merged = await controls.handleRuntimeControlTool("team_ui_worktree_merge", {
         workspace_root: workspaceRoot, board_id: "v063-empty", worktree_path: worktreePath, strategy: "squash", confirmed: true,
-      });
+      }, never);
       expect(merged).toMatchObject({ merged: true, strategy: "squash" });
       expect(readText(join(workspaceRoot, "src.txt"))).toBe("changed\n");
     } finally {
       await board.close();
-      await bridge.close();
     }
   }, 30_000);
 });

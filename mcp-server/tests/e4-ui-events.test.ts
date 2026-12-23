@@ -303,7 +303,7 @@ async function waitFor(check: () => boolean, turns = 200): Promise<void> {
   throw new Error("timed out waiting for the UI state");
 }
 
-function drawerFixture(options: { files: Array<{ path: string; status?: string }>; root?: string; sidecarBridge?: unknown; app?: unknown; clipboardFails?: boolean }) {
+function drawerFixture(options: { files: Array<{ path: string; status?: string }>; root?: string; app?: unknown; clipboardFails?: boolean }) {
   const doc = createFakeDocument();
   const context = globalContext(doc);
   const postMessage = vi.fn();
@@ -324,7 +324,7 @@ function drawerFixture(options: { files: Array<{ path: string; status?: string }
   callServerTool.mockResolvedValue({ structuredContent: {} });
   const state: Record<string, any> = {
     token: "tokA", sessionGeneration: 0, statusKind: "none", statusMessage: "", standaloneMember: null,
-    sidecarBridge: options.sidecarBridge ?? null, availableModelAliases: [], showManualWorktreeMerge: false,
+    availableModelAliases: [], showManualWorktreeMerge: false,
     boardId: "default", workspaceRoot: "/ws/a", memberTab: "conversation", selectedNodeId: "", surface: "main",
     selectedTaskId: "task-1", drawerOpen: true, drafts: {}, draftVersions: {}, relayDrafts: {}, relayDraftVersions: {},
     snapshot: views.readSnapshot({ board_id: "default", tasks: [{ id: "task-1", subject: "任务", owner: "ext:alice", revision: 3, status: "in_progress" }] }),
@@ -571,23 +571,7 @@ describe("E4 P3-4 ZIP import activation contract and drawer file URIs", () => {
     },
   ];
 
-  it("encodes every path segment and preserves drive letters and slashes for sidecar deep links", async () => {
-    for (const uriCase of uriCases) {
-      const openDeepLink = vi.fn();
-      const f = drawerFixture({ files: [{ path: uriCase.rel, status: "M" }], root: uriCase.root, sidecarBridge: { openDeepLink } });
-      if (uriCase.workspaceRoot !== undefined) f.state.workspaceRoot = uriCase.workspaceRoot;
-      await f.flush();
-      const list = f.control("drawerPanel").querySelector(".diff-files");
-      const button = list?.children[0];
-      expect(button, uriCase.name).toBeTruthy();
-      button!.click();
-      expect(openDeepLink.mock.calls, uriCase.name).toEqual([[uriCase.expected]]);
-      expect(f.postMessage, uriCase.name).not.toHaveBeenCalled();
-      expect(f.writeText, uriCase.name).not.toHaveBeenCalled();
-    }
-  });
-
-  it("opens the same encoded file URI with the declared MCP host capability", async () => {
+  it("opens the encoded file URI with the declared MCP host capability", async () => {
     for (const uriCase of uriCases) {
       const openLink = vi.fn().mockResolvedValue({});
       const app = { getHostCapabilities: () => ({ openLinks: {} }), openLink };
@@ -604,25 +588,19 @@ describe("E4 P3-4 ZIP import activation contract and drawer file URIs", () => {
     }
   });
 
-  it.each(["unadvertised", "host error", "host rejection", "bridge false", "bridge rejection"])(
+  it.each(["unadvertised", "host error", "host rejection"])(
     "copies the absolute path instead of posting when file opening is %s", async kind => {
       const openLink = vi.fn(async () => {
         if (kind === "host rejection") throw new Error("unavailable");
         return { isError: true };
       });
-      const openDeepLink = vi.fn(async () => {
-        if (kind === "bridge rejection") throw new Error("unavailable");
-        return false;
-      });
-      const bridge = kind.startsWith("bridge");
       const app = { getHostCapabilities: () => kind === "unadvertised" ? {} : { openLinks: {} }, openLink };
       const path = "/ws/a/src/name #?.ts";
-      const f = drawerFixture({ files: [{ path: "src/name #?.ts" }], sidecarBridge: bridge ? { openDeepLink } : null, app });
+      const f = drawerFixture({ files: [{ path: "src/name #?.ts" }], app });
       await f.flush();
       f.control("drawerPanel").querySelector(".diff-file-editor")!.click();
       await f.flush();
-      expect(openLink).toHaveBeenCalledTimes(!bridge && kind !== "unadvertised" ? 1 : 0);
-      expect(openDeepLink).toHaveBeenCalledTimes(bridge ? 1 : 0);
+      expect(openLink).toHaveBeenCalledTimes(kind !== "unadvertised" ? 1 : 0);
       expect(f.writeText).toHaveBeenCalledWith(path);
       expect(f.ctx.showToast).toHaveBeenCalledWith(`当前宿主不支持直接打开编辑器，已复制路径：${path}`, "ok");
       expect(f.postMessage).not.toHaveBeenCalled();

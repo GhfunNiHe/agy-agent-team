@@ -54,7 +54,6 @@ PLUGIN_FILES = (
     "plugin.json",
     "sidecars/team-wake/index.mjs",
     "sidecars/team-wake/sidecar.json",
-    "sidecars/team-wake/web-ui.mjs",
     "skills/agent-team/SKILL.md",
     "skills/agent-team/references/hooks-and-cli.md",
     "skills/agent-team/references/ui-and-avatars.md",
@@ -67,7 +66,6 @@ DIST_FILES = (
     "dist/hooks/check-write-scope.js",
     "dist/hooks/track-activity.js",
     "dist/mcp-server/index.js",
-    "dist/sidecar/web-bridge.cjs",
     "dist/ui/task-board.html",
     "dist/assets/avatar-packs/community-vendor-logos/NOTICE.txt",
     *(

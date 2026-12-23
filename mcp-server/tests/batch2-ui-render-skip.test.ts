@@ -29,12 +29,6 @@ interface TopologyState {
   compact: boolean;
   avatarRevision?: number;
 }
-interface SidecarEventHandlers {
-  onOpen?: () => void;
-  onSnapshotChanged?: () => void;
-  onError?: () => void;
-}
-
 const boardViewModule = "../ui/board-view.ts";
 const topologyModule = "../ui/topology.ts";
 const snapshotReaderModule = "../ui/snapshot-reader.ts";
@@ -441,103 +435,23 @@ function loadMain<A>(names: string[], exports: string[], context: object): A {
 }
 
 function liveSync() {
-  const handlers: SidecarEventHandlers[] = [];
-  const stop = vi.fn();
-  const bridge = { getConversationId: () => undefined,
-    subscribeEvents: vi.fn((_, callbacks: SidecarEventHandlers) => { handlers.push(callbacks); return stop; }),
-  };
-  const state = { token: "view", workspaceRoot: "/project", boardId: "test-board", snapshot: null, statusKind: "none",
-    sidecarBridge: bridge as typeof bridge | null };
+  const state = { token: "view", workspaceRoot: "/project", boardId: "test-board", snapshot: null, statusKind: "none" };
   const doc = { hidden: false };
   const fetchSnapshot = vi.fn(async () => ({}));
   const exports = ["startLiveSync", "stopLiveSync", "runPoll"];
   const api = loadMain<{ startLiveSync(): void; stopLiveSync(): void; runPoll(): Promise<void> }>([
-    ...exports, "clearPollTimer", "startPolling", "stopPolling", "schedulePoll", "pollDelay", "SSE_POLL_MS", "SSE_RETRY_MS",
-    "POLL_BACKOFF_MAX_MS", "POLL_BACKOFF_MIN_MS", "TOKEN_EXPIRED_MESSAGE", "sidecarEventsHealthy", "stopSidecarEvents",
+    ...exports, "clearPollTimer", "startPolling", "stopPolling", "schedulePoll", "pollDelay",
+    "POLL_BACKOFF_MAX_MS", "POLL_BACKOFF_MIN_MS", "TOKEN_EXPIRED_MESSAGE",
     "pollTimer", "pollStopped", "pollInFlight", "pollAbort", "pollGeneration", "pollFailures",
   ], exports, { state, document: doc, window: { setTimeout, clearTimeout }, AbortController, UI_REFRESH_MS,
     fetchSnapshot, applySnapshot: vi.fn(), refreshBoardsForAutoFollow: vi.fn(), showSyncError: vi.fn(), renderDrawer: vi.fn() });
-  return { api, state, doc, handlers, stop, fetchSnapshot };
+  return { api, state, doc, fetchSnapshot };
 }
 
 describe("main live sync and snapshot fan-out", () => {
-  it("backs off only on healthy SSE, immediately polls on invalidations, and returns to fast fallback on error", async () => {
+  it("suspends polling while hidden and retains MCP failure backoff", async () => {
     vi.useFakeTimers();
     const f = liveSync();
-    f.api.startLiveSync();
-    await vi.advanceTimersByTimeAsync(UI_REFRESH_MS);
-    expect(f.fetchSnapshot).toHaveBeenCalledTimes(1);
-    const first = f.handlers[0]!;
-    first.onOpen?.();
-    await vi.advanceTimersByTimeAsync(5_999);
-    expect(f.fetchSnapshot).toHaveBeenCalledTimes(1);
-    await vi.advanceTimersByTimeAsync(1);
-    expect(f.fetchSnapshot).toHaveBeenCalledTimes(2);
-
-    await vi.advanceTimersByTimeAsync(41);
-    first.onSnapshotChanged?.();
-    expect(f.fetchSnapshot).toHaveBeenCalledTimes(3);
-    await vi.advanceTimersByTimeAsync(0);
-    first.onError?.();
-    await vi.advanceTimersByTimeAsync(UI_REFRESH_MS - 1);
-    expect(f.fetchSnapshot).toHaveBeenCalledTimes(3);
-    await vi.advanceTimersByTimeAsync(1);
-    expect(f.fetchSnapshot).toHaveBeenCalledTimes(4);
-    await vi.advanceTimersByTimeAsync(UI_REFRESH_MS);
-    expect(f.fetchSnapshot).toHaveBeenCalledTimes(5);
-
-    // A real stream event proves native reconnect even when the transport does not emit onOpen again.
-    first.onSnapshotChanged?.();
-    expect(f.fetchSnapshot).toHaveBeenCalledTimes(6);
-    await vi.advanceTimersByTimeAsync(UI_REFRESH_MS * 2);
-    expect(f.fetchSnapshot).toHaveBeenCalledTimes(6);
-    f.api.stopLiveSync();
-    expect(f.stop).toHaveBeenCalledOnce();
-    first.onOpen?.();
-    first.onSnapshotChanged?.();
-    expect(vi.getTimerCount()).toBe(0);
-
-    f.state.sidecarBridge = null;
-    f.api.startLiveSync();
-    await vi.advanceTimersByTimeAsync(UI_REFRESH_MS);
-    expect(f.fetchSnapshot).toHaveBeenCalledTimes(7);
-    f.api.stopLiveSync();
-  });
-
-  it("re-probes a quiet disconnect without duplicate subscriptions or stale callbacks", async () => {
-    vi.useFakeTimers();
-    const f = liveSync();
-    f.api.startLiveSync();
-    const first = f.handlers[0]!;
-    first.onOpen?.();
-    first.onError?.();
-    await vi.advanceTimersByTimeAsync(UI_REFRESH_MS - 1);
-    first.onError?.(); // Must not restart the high-rate fallback timer.
-    await vi.advanceTimersByTimeAsync(1);
-    expect(f.fetchSnapshot).toHaveBeenCalledOnce();
-    await vi.advanceTimersByTimeAsync(6_000 - UI_REFRESH_MS);
-    expect(f.stop).toHaveBeenCalledOnce();
-    expect(f.handlers).toHaveLength(2);
-    f.fetchSnapshot.mockClear();
-    first.onSnapshotChanged?.();
-    first.onOpen?.();
-    expect(f.fetchSnapshot).not.toHaveBeenCalled();
-    f.handlers[1]!.onOpen?.();
-    await vi.advanceTimersByTimeAsync(5_999);
-    expect(f.fetchSnapshot).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(1);
-    expect(f.fetchSnapshot).toHaveBeenCalledOnce();
-    f.handlers[1]!.onError?.();
-    f.api.stopLiveSync();
-    await vi.advanceTimersByTimeAsync(7_000);
-    expect(f.handlers).toHaveLength(2);
-    expect(vi.getTimerCount()).toBe(0);
-  });
-
-  it("suspends polling while hidden and retains HTTP failure backoff when SSE is unavailable", async () => {
-    vi.useFakeTimers();
-    const f = liveSync();
-    f.state.sidecarBridge = null;
     f.doc.hidden = true;
     f.api.startLiveSync();
     await vi.advanceTimersByTimeAsync(7_000);
@@ -558,7 +472,7 @@ describe("main live sync and snapshot fan-out", () => {
 
   it("skips stable activity, status and settings linkage without suppressing toasts or auto-follow", () => {
     const state = { snapshot: null, boardId: "test-board", statusKind: "loading", dismissedAttentionKeys: new Set(),
-      surface: "main", standaloneMember: null, autoFollowLatestBoard: true };
+      surface: "main", autoFollowLatestBoard: true };
     const context = { state, t, renderTopology: vi.fn(), renderBoard: vi.fn(), renderAttentionBanner: vi.fn(),
       renderDrawer: vi.fn(), renderActivity: vi.fn(), renderStatus: vi.fn(), updateHeader: vi.fn(), announce: vi.fn(),
       updateAvatarSettings: vi.fn(), ensureAvatars: vi.fn(), showToast: vi.fn(), refreshBoardsForAutoFollow: vi.fn(),

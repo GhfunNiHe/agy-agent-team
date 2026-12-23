@@ -107,7 +107,6 @@ function formatStagedMergeMessage(message: string): string {
 export function createManualWorktreeControls(ctx: ViewContext, task: UiTask): HTMLElement | null {
   const { state } = ctx;
   if (state.destroyed || state.showManualWorktreeMerge !== true) return null;
-  if (state.standaloneMember) return null;
   const memberId = task.owner;
   if (!memberId) return null;
   if (!isExternalOwnerNode(findTaskOwner(task, state.snapshot?.nodes ?? []) ?? undefined, memberId)) return null;

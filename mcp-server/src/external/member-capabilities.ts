@@ -1,6 +1,6 @@
 /**
  * One derivation of "what can the operator actually do with this member right now",
- * shared by the direct MCP UI snapshot (ui-tools.ts) and the Sidecar web bridge.
+ * used by the MCP App snapshot (ui-tools.ts).
  *
  * P2-10: a live runtime connection is not proof that a member is operable. The
  * capability answer is derived from the member's own live snapshot plus its budget

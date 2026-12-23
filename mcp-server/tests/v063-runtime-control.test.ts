@@ -1,7 +1,7 @@
 /**
  * v0.6.3 P2-10 — authoritative instance routing for runtime control tools.
  *
- * The Sidecar must never treat "a runtime is connected" as proof that its board and
+ * Callers must never treat "a runtime is connected" as proof that its board and
  * members are addressable: every call is bound to the one live MCP process whose
  * instance identity (workspace, board state directory, board and member generation)
  * matches. Ambiguous or stale targets fail closed instead of falling back to the
@@ -9,8 +9,7 @@
  */
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
@@ -20,11 +19,13 @@ import { updateBoardActivity } from "../src/activity.js";
 import { EXTERNAL_MODEL_PROVIDER_ID } from "../src/external/model-factory.js";
 import { ExternalRuntime, type MemberSnapshot } from "../src/external/runtime.js";
 import { TaskBoard } from "../src/task-board.js";
+import { buildUiSnapshot } from "../src/ui/snapshot.js";
+import { applyLiveMemberCapabilities } from "../src/tools/ui-tools.js";
 import type { ToolContext } from "../src/tools/context.js";
 import { registerUiControls } from "../src/tools/ui-controls.js";
-import { createSidecarWebBridge } from "../src/sidecar-web-bridge.js";
 import {
   forwardRuntimeControlTool,
+  probeRuntimeBoardMembers,
   probeRuntimeCapabilities,
   startRuntimeControlServer,
   type RuntimeControlDescribeQuery,
@@ -121,42 +122,39 @@ describe("v0.6.3 — runtime control instance routing (P2-10)", () => {
       }
     });
     const owner = await startInstance({ ...location, home, label: "author", memberId: "ext:owner" });
-    const bridge = createSidecarWebBridge({ home, stateDir: location.stateDir, env: {} });
     const reported: Array<{ member_id: string; created_at: number; status: string }> = [];
     const other = await startRuntimeControlServer({
       version: "0.6.3", workspaceRoot, stateDir: location.stateDir, home,
       describe: () => ({ ...board, members: reported }),
       handler: async () => ({ served_by: "other" }),
     });
-    const snapshot = async () => {
-      const view = await bridge.handleTool("team_ui_get_snapshot", board);
-      expect(view.runtime_connected).toBe(true);
-      const rows = view.nodes as Array<{ id: string; can_kill: boolean }>;
-      return (id: string) => rows.find(row => row.id === `ext:${id}`)?.can_kill;
+    const probe = async () => {
+      const view = await probeRuntimeBoardMembers({ ...location, home });
+      expect(view.connected).toBe(true);
+      return (id: string) => view.members.filter(row => row.member_id === `ext:${id}`).map(row => row.created_at);
     };
-    const action = () => bridge.handleTool("team_ui_member_action", { ...board, member_id: "ext:owner",
-      action: "kill", expected_created_at: created });
+    const action = () => forwardRuntimeControlTool("team_ui_member_action", { ...board, member_id: "ext:owner",
+      action: "kill", expected_created_at: created }, { ...location, home, memberId: "ext:owner" });
     try {
-      expect((await snapshot())("owner")).toBe(true);
+      expect((await probe())("owner")).toEqual([created]);
       expect(owner.queries).toHaveLength(1); // one health query per process, not one per row
       expect(await action()).toMatchObject({ served_by: "author" });
       expect(await probeRuntimeCapabilities({ ...location, home })).toMatchObject({ available: false, reason: "ambiguous" });
       reported.push({ member_id: "ext:peer", status: "idle", created_at: created },
         { member_id: "ext:stale", status: "idle", created_at: created + 1 });
-      const split = await snapshot();
-      expect(split("owner")).toBe(true);
-      expect(split("peer")).toBe(true);
-      expect(split("stale")).toBe(false);
+      const split = await probe();
+      expect(split("owner")).toEqual([created]);
+      expect(split("peer")).toEqual([created]);
+      expect(split("stale")).toEqual([created + 1]);
       for (const generation of [created + 1, created]) {
         reported[2] = { member_id: "ext:owner", status: "idle", created_at: generation };
-        const duplicate = await snapshot();
-        expect(duplicate("owner")).toBe(false);
-        expect(duplicate("peer")).toBe(true);
+        const duplicate = await probe();
+        expect(duplicate("owner")).toHaveLength(2);
+        expect(duplicate("peer")).toEqual([created]);
         await expectRuntimeUnavailable(action(), { connected: true, reason: "ambiguous" });
       }
       expect(owner.calls).toHaveLength(1);
     } finally {
-      await bridge.close();
       await other.close();
       await owner.handle.close();
     }
@@ -270,18 +268,6 @@ describe("v0.6.3 — runtime control instance routing (P2-10)", () => {
   });
 });
 
-describe("v0.6.3 — Sidecar production wiring", () => {
-  it("reads the board state directory the host injects into the Sidecar entry", async () => {
-    const entry = await import(pathToFileURL(resolve(__dirname, "../../sidecars/team-wake/index.mjs")).href) as {
-      parseSidecarStateDir?: (value: unknown) => string | undefined;
-    };
-    expect(typeof entry.parseSidecarStateDir).toBe("function");
-    expect(entry.parseSidecarStateDir?.(".agent-team-canary")).toBe(".agent-team-canary");
-    expect(entry.parseSidecarStateDir?.("   ")).toBeUndefined();
-    expect(entry.parseSidecarStateDir?.(undefined)).toBeUndefined();
-  });
-});
-
 /**
  * A2 P0-4 (R11): history is a record, never an authorization.
  *
@@ -307,37 +293,30 @@ describe("A2 P0-4 R11 legacy history & generation guards", () => {
       );
     });
 
-    type Rows = Array<{ id: string; can_continue?: boolean; can_kill?: boolean; can_message?: boolean }>;
-    const nodeOf = (view: Record<string, unknown>, id: string): Rows[number] | undefined =>
-      (view.nodes as Rows).find(row => row.id === id);
-
-    const inert = createSidecarWebBridge({ home, stateDir: location.stateDir, env: { AGENT_TEAM_WORKSPACE_ROOT: workspaceRoot } });
-    try {
-      const view = await inert.handleTool("team_ui_get_snapshot", board);
-      expect(view.runtime_connected).toBe(false);
-      for (const id of ["ext:legacy", "ext:offline"]) {
-        expect(nodeOf(view, id)).toMatchObject({ can_continue: false, can_kill: false, can_message: false });
-      }
-      await expectRuntimeUnavailable(
-        inert.handleTool("team_ui_member_action", { ...board, member_id: "ext:legacy", action: "continue" }),
-        { connected: false },
-      );
-    } finally {
-      await inert.close();
+    const boardReader = new TaskBoard(location);
+    const action = (id: string) => forwardRuntimeControlTool("team_ui_member_action", { ...board, member_id: id, action: "continue" },
+      { ...location, home, memberId: id });
+    const inert = await buildUiSnapshot(boardReader).finally(() => boardReader.close());
+    for (const id of ["ext:legacy", "ext:offline"]) {
+      const row = inert.nodes.find(node => node.id === id);
+      expect(row).toMatchObject({ can_kill: false, can_message: false });
+      expect(row?.can_continue).not.toBe(true);
     }
+    await expectRuntimeUnavailable(action("ext:legacy"), { connected: false });
 
     // The same display name is alive again, but in another generation (created_at differs).
     const live = await startInstance({
       home, label: "legacy-owner", workspaceRoot,
       stateDir: location.stateDir, boardId: location.boardId, memberId: "ext:legacy",
     });
-    const bridge = createSidecarWebBridge({ home, stateDir: location.stateDir, env: {} });
     try {
-      const view = await bridge.handleTool("team_ui_get_snapshot", board);
-      expect(view.runtime_connected).toBe(true);
-      expect(nodeOf(view, "ext:legacy")).toMatchObject({
-        can_continue: false, can_kill: false, can_message: false,
-      });
+      const health = await probeRuntimeBoardMembers({ ...location, home });
+      const historyNode = inert.nodes.find(node => node.id === "ext:legacy");
+      const candidate = health.members.find(member => member.member_id === "ext:legacy");
+      if (!historyNode || !candidate) throw new Error("missing generation fixture");
+      expect(applyLiveMemberCapabilities(historyNode, candidate)).toBe(false);
+      expect(historyNode).toMatchObject({ can_kill: false, can_message: false });
+      expect(historyNode.can_continue).not.toBe(true);
       // The historical generation is rejected by the REAL ExternalRuntime.assertMemberGeneration
       // via registerUiControls even when a live member shares the exact same display name.
       const taskBoard = new TaskBoard({ workspaceRoot, boardId: location.boardId, stateDir: location.stateDir });
@@ -420,12 +399,11 @@ describe("A2 P0-4 R11 legacy history & generation guards", () => {
       }
       // A node with no live instance at all has no address either.
       await expectRuntimeUnavailable(
-        bridge.handleTool("team_ui_member_action", { ...board, member_id: "ext:ghost", action: "continue" }),
+        action("ext:ghost"),
         { connected: true },
       );
       expect(live.calls).toHaveLength(0);
     } finally {
-      await bridge.close();
       await live.handle.close();
     }
   }, 30_000);

@@ -7,7 +7,6 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { build } from 'esbuild';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createSidecarWebBridge } from '../src/sidecar-web-bridge.js';
 import { readUiPreferences, saveUiPreferences, type UiLocale } from '../src/ui/preferences.js';
 import { EN } from '../ui/i18n/locales/en.js';
 
@@ -61,7 +60,7 @@ describe('global UI preferences', () => {
     }
   });
 
-  it('round-trips through real application-only MCP tools and the authenticated Sidecar HTTP bridge', async () => {
+  it('round-trips through real application-only MCP tools', async () => {
     const home = await temp();
     const workspace = await temp();
     const bundleDir = await temp();
@@ -74,16 +73,6 @@ describe('global UI preferences', () => {
       command: process.execPath, args: [entry], cwd: workspace,
       env: { HOME: home, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home, AGENT_TEAM_WORKSPACE_ROOT: workspace },
     });
-    const { createSidecarWebServer } = await import(pathToFileURL(resolve(repo, 'sidecars/team-wake/web-ui.mjs')).href) as {
-      createSidecarWebServer(options: Record<string, unknown>): {
-        start(): Promise<{ url: string }>;
-        close(): Promise<void>;
-      };
-    };
-    const htmlPath = join(bundleDir, 'fixture.html');
-    await writeFile(htmlPath, '<!doctype html><html><head></head><body></body></html>');
-    const bridge = createSidecarWebBridge({ home, env: { AGENT_TEAM_WORKSPACE_ROOT: workspace } });
-    const sidecar = createSidecarWebServer({ port: 0, host: '127.0.0.1', htmlPath, bridge, home });
     try {
       await client.connect(transport, { timeout: 5_000 });
       const { tools } = await client.listTools();
@@ -102,26 +91,12 @@ describe('global UI preferences', () => {
       expect(await call(prefsSave, { view_token: view, locale: 'fr' })).toMatchObject({ isError: true });
       expect((await call(prefsGet, { view_token: view })).structuredContent).toEqual({ preferences: preference('auto') });
       expect((await call(prefsSave, { view_token: view, locale: 'en' })).structuredContent).toEqual({ preferences: preference('en') });
-
-      const { url } = await sidecar.start();
-      const html = await (await fetch(`${url}/`)).text();
-      const session = /<meta name="agent-team-token" content="([a-f0-9]{64})"/u.exec(html)?.[1];
-      expect(session).toEqual(expect.any(String));
-      const post = (name: string, args: Record<string, unknown> = {}, authorized = true) => fetch(`${url}/api/tool`, {
-        method: 'POST',
-        headers: { origin: url, 'content-type': 'application/json', ...(authorized ? { 'x-agent-team-token': session! } : {}) },
-        body: JSON.stringify({ name, arguments: args }),
-      });
-      expect((await post(prefsSave, { locale: 'auto' }, false)).ok).toBe(false);
-      expect(await (await post(prefsGet)).json()).toEqual({ ok: true, result: { preferences: preference('en') } });
-      expect(await (await post(prefsSave, { locale: 'en-US' })).json()).toMatchObject({ ok: false, error: { code: 'TEAM_INVALID_ARGUMENT' } });
-      expect(await (await post(prefsSave, { locale: 'zh-CN', workspace_root: workspace, board_id: 'locale-test' })).json())
-        .toEqual({ ok: true, result: { preferences: preference('zh-CN') } });
+      expect(readUiPreferences(home)).toEqual(preference('en'));
+      expect((await call(prefsSave, { view_token: view, locale: 'zh-CN' })).structuredContent)
+        .toEqual({ preferences: preference('zh-CN') });
       expect((await call(prefsGet, { view_token: view })).structuredContent).toEqual({ preferences: preference('zh-CN') });
     } finally {
       await transport.close();
-      await sidecar.close();
-      await bridge.close();
     }
   }, 20_000);
 });

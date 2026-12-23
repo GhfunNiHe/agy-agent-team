@@ -4,7 +4,6 @@ import { dirname, join } from "node:path";
 import { crc32, deflateSync } from "node:zlib";
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
 import { approvalSettings, setApprovalMode } from "../src/approval";
-import { createSidecarWebBridge } from "../src/sidecar-web-bridge";
 import { getAvatarPack } from "../src/ui/avatar-settings";
 import { abortAvatarPackImport, beginAvatarPackImport, commitAvatarPackImport, uploadAvatarPackFiles } from "../src/ui/avatar-pack-import";
 import { isSafeSourceName } from "../src/ui/avatars";
@@ -123,80 +122,14 @@ describe("P3-3 approval home scoping", () => {
     expect(readJson(globalConfig(homeB))).toEqual({ approvalMode: "auto" });
   });
 
-  it("sidecar approval get resolves the bridge home instead of the ambient home", async () => {
-    const a = createSidecarWebBridge({
-      home: homeA, stateDir: join(scratch, "state-a"), env: { AGENT_TEAM_WORKSPACE_ROOT: workspace },
-    });
-    const b = createSidecarWebBridge({
-      home: homeB, stateDir: join(scratch, "state-b"), env: { AGENT_TEAM_WORKSPACE_ROOT: workspace },
-    });
-    try {
-      await expect(a.handleTool("team_ui_approval_get", { workspace_root: workspace })).resolves.toMatchObject({
-        mode: "strict", source: "global", workspace_mode: null, global_mode: "strict",
-      });
-      await expect(b.handleTool("team_ui_approval_get", { workspace_root: workspace })).resolves.toMatchObject({
-        mode: "follow-host", source: "default", workspace_mode: null, global_mode: null,
-      });
-    } finally {
-      await Promise.all([a.close(), b.close()]);
-    }
-  });
-
-  it("uses the Sidecar host environment, never request fields or ambient overrides", async () => {
+  it("uses the supplied environment rather than ambient overrides", () => {
     process.env.AGENT_TEAM_APPROVAL_MODE = "auto";
-    const args = { workspace_root: workspace, AGENT_TEAM_APPROVAL_MODE: "auto" };
-    const denied = createSidecarWebBridge({ home: homeA, env: { AGENT_TEAM_WORKSPACE_ROOT: workspace } });
-    const overridden = createSidecarWebBridge({
-      home: homeA, env: { AGENT_TEAM_WORKSPACE_ROOT: workspace, AGENT_TEAM_APPROVAL_MODE: "follow-host" },
+    expect(approvalSettings(workspace, homeA, {})).toMatchObject({
+      mode: "strict", source: "global", env_state: "missing", constraint: "global_strict_floor",
     });
-    try {
-      await expect(denied.handleTool("team_ui_approval_get", args)).resolves.toMatchObject({
-        mode: "strict", source: "global", env_state: "missing", constraint: "global_strict_floor",
-      });
-      await expect(overridden.handleTool("team_ui_approval_get", args)).resolves.toMatchObject({
-        mode: "follow-host", source: "env", env_state: "valid", global_mode: "strict",
-      });
-    } finally {
-      await Promise.all([denied.close(), overridden.close()]);
-    }
-  });
-
-  it("sidecar approval save writes only the bridge home and reads back both homes independently", async () => {
-    const a = createSidecarWebBridge({
-      home: homeA, stateDir: join(scratch, "state-a"), env: { AGENT_TEAM_WORKSPACE_ROOT: workspace },
+    expect(approvalSettings(workspace, homeA, { AGENT_TEAM_APPROVAL_MODE: "follow-host" })).toMatchObject({
+      mode: "follow-host", source: "env", env_state: "valid", global_mode: "strict",
     });
-    const b = createSidecarWebBridge({
-      home: homeB, stateDir: join(scratch, "state-b"), env: { AGENT_TEAM_WORKSPACE_ROOT: workspace },
-    });
-    try {
-      await expect(a.handleTool("team_ui_approval_save", {
-        workspace_root: workspace, scope: "global", mode: "auto",
-      })).resolves.toMatchObject({ mode: "auto", source: "global", workspace_mode: null, global_mode: "auto" });
-      expect(readJson(globalConfig(homeA))).toEqual({ approvalMode: "auto" });
-      expect(readJson(globalConfig(ambientHome))).toEqual({ approvalMode: "follow-host" });
-      expect(existsSync(globalConfig(homeB))).toBe(false);
-
-      await expect(b.handleTool("team_ui_approval_get", { workspace_root: workspace })).resolves.toMatchObject({
-        mode: "follow-host", source: "default", workspace_mode: null, global_mode: null,
-      });
-      await expect(b.handleTool("team_ui_approval_save", {
-        workspace_root: workspace, scope: "global", mode: "follow-host",
-      })).resolves.toMatchObject({ mode: "follow-host", source: "global", workspace_mode: null, global_mode: "follow-host" });
-      expect(readJson(globalConfig(homeB))).toEqual({ approvalMode: "follow-host" });
-      expect(readJson(globalConfig(homeA))).toEqual({ approvalMode: "auto" });
-      expect(readJson(globalConfig(ambientHome))).toEqual({ approvalMode: "follow-host" });
-
-      await expect(a.handleTool("team_ui_approval_save", {
-        workspace_root: workspace, scope: "workspace", mode: "strict",
-      })).resolves.toMatchObject({ mode: "strict", source: "workspace", workspace_mode: "strict", global_mode: "auto" });
-      expect(readJson(workspaceConfig())).toEqual({ approvalMode: "strict" });
-      await expect(b.handleTool("team_ui_approval_get", { workspace_root: workspace })).resolves.toMatchObject({
-        mode: "strict", source: "workspace", workspace_mode: "strict", global_mode: "follow-host",
-      });
-      expect(readJson(globalConfig(ambientHome))).toEqual({ approvalMode: "follow-host" });
-    } finally {
-      await Promise.all([a.close(), b.close()]);
-    }
   });
 });
 

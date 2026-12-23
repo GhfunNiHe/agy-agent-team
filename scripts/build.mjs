@@ -21,8 +21,6 @@ const entrypoints = [
   ["mcp-server/src/index.ts", "dist/mcp-server/index.js"],
   ["mcp-server/src/hooks/check-write-scope.ts", "dist/hooks/check-write-scope.js"],
   ["mcp-server/src/hooks/track-activity.ts", "dist/hooks/track-activity.js"],
-  // The Sidecar Web UI (sidecars/team-wake/web-ui.mjs) requires this bundle at runtime.
-  ["mcp-server/src/sidecar-web-bridge.ts", "dist/sidecar/web-bridge.cjs"],
 ];
 const styles = [
   "styles.css", "transcript.css", "model-settings.css", "web-settings.css", "avatar-settings.css",

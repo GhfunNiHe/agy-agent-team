@@ -3,7 +3,6 @@
  * The real browser modules run from an esbuild in-memory bundle in a vm with a tiny DOM.
  * Button tests simulate the SDK boundary; the initialize test uses the real MCP Apps
  * SDK over an in-memory transport. Neither uses a browser, real host, network, or Git.
- * host-transport's parent-frame fallback is already covered by v063-transcript.test.ts:576-648.
  */
 import { resolve } from "node:path";
 import { setImmediate } from "node:timers/promises";
@@ -69,7 +68,6 @@ type ViewContext = {
     drawerOpen: boolean;
     selectedTaskId: string | null;
     snapshot: { nodes: UiNode[]; tasks: UiTask[]; runtime_connected: boolean } | null;
-    sidecarBridge: { sendHostPrompt(text: string): Promise<boolean> } | null;
   };
   elements: { statusLayer: Control; drawerPanel: Control; toast: Control; live: Control };
   sendHostMessage(text: string): Promise<void>;
@@ -289,20 +287,5 @@ describe("OBS-11 shared sendHostMessage", () => {
     expect(fixture.host.sendMessage).not.toHaveBeenCalled();
     expect(fixture.host.updateModelContext).not.toHaveBeenCalled();
     expect(fixture.ctx.elements.toast.text).toBe(UNAVAILABLE_TEXT);
-  });
-
-  it.each([
-    { accepted: true, rejected: false },
-    { accepted: false, rejected: true },
-  ])("Sidecar returns $accepted: one prompt, never MCP", async ({ accepted, rejected }) => {
-    const fixture = mount({});
-    const sendHostPrompt = vi.fn(async (_text: string) => accepted);
-    fixture.ctx.state.sidecarBridge = { sendHostPrompt };
-    const text = "请处理任务 T-77（清点原生任务）。";
-    await expect(fixture.ctx.sendHostMessage(text)).resolves.toBeUndefined();
-    expect(sendHostPrompt).toHaveBeenCalledTimes(1);
-    expect(sendHostPrompt.mock.calls[0]?.[0]).toBe(text);
-    expect(fixture.host.sendMessage).not.toHaveBeenCalled();
-    if (rejected) expectErrorToast(fixture); else expectQuiet(fixture);
   });
 });

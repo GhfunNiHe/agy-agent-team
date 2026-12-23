@@ -93,7 +93,8 @@ def compare_payloads(zip_data, tar_data):
 
     # Independently read the approved build's final ZIP, not its pre-publication
     # memory or staging directory. Use its allowlisted bytes as the expected TAR
-    # payload. Both physical-container checks run on the same bytes we hash;
+    # payload (MCP App and headless Sidecar). Both physical-container checks run
+    # on the same bytes we hash;
     # stdlib logical entry views alone can hide malformed headers or trailing data.
     names = (*package_release.PLUGIN_FILES, *package_release.DIST_FILES)
     with zipfile.ZipFile(io.BytesIO(zip_data)) as archive:

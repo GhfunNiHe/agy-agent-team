@@ -1,15 +1,11 @@
 /**
  * v0.6.3 transcript regression: a board-owned state directory, windowed
- * tail/before pages, the file-identity read cache and the Sidecar request
- * deadline that also covers the response body.
+ * tail/before pages, and the file-identity read cache.
  */
 import { randomUUID } from "node:crypto";
 import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { Script } from "node:vm";
-import { build } from "esbuild";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import {
@@ -19,67 +15,15 @@ import {
   transcriptBeforePage,
   transcriptTailPage,
 } from "../src/external/transcripts";
-import { createSidecarWebBridge } from "../src/sidecar-web-bridge";
+import { createMcpAppFixture } from "./mcp-app-fixture.js";
 import { TeamError } from "../src/types";
 
 const REDACT = (text: string): string => text;
-
-/** The subset of the UI client surface these tests exercise. */
-interface ToolResultLike {
-  isError?: boolean;
-  structuredContent?: Record<string, unknown>;
-  content?: { type: string; text?: string }[];
-}
-
-interface BridgeLike {
-  callTool(
-    name: string,
-    args?: Record<string, unknown>,
-    options?: { signal?: AbortSignal; timeout?: number },
-  ): Promise<ToolResultLike>;
-  sendHostPrompt(text: string): Promise<boolean>;
-}
-
-interface TransportOptionsLike {
-  baseUrl?: string;
-  fetchImpl?: typeof fetch;
-}
-
-type TransportFactory = (options?: TransportOptionsLike) => BridgeLike;
-
-// The UI transport is a browser module, so it is bundled and evaluated instead
-// of imported: the Node-only tsconfig must not type-check DOM globals.
-let createSidecarHttpTransport: TransportFactory | null = null;
 
 let root: string;
 
 beforeAll(async () => {
   root = await mkdtemp(path.join(tmpdir(), "agent-team-v063-transcript-"));
-  const { outputFiles } = await build({
-    stdin: {
-      resolveDir: path.resolve(import.meta.dirname, "../ui"),
-      contents: 'export { createSidecarHttpTransport } from "./host-transport.ts";',
-      loader: "ts",
-    },
-    platform: "node",
-    target: "node22",
-    format: "cjs",
-    bundle: true,
-    write: false,
-  });
-  const code = outputFiles[0]?.text;
-  if (code === undefined) throw new Error("the host-transport bundle is empty");
-  const holder: { exports: Record<string, unknown> } = { exports: {} };
-  const wrapper = "(function (module, exports, require) {\n" + code + "\n})";
-  const load = new Script(wrapper).runInThisContext() as (
-    module: typeof holder,
-    exports: Record<string, unknown>,
-    require: NodeJS.Require,
-  ) => void;
-  load(holder, holder.exports, createRequire(import.meta.url));
-  const factory = holder.exports.createSidecarHttpTransport;
-  if (typeof factory !== "function") throw new Error("the host-transport bundle has no createSidecarHttpTransport");
-  createSidecarHttpTransport = factory as TransportFactory;
 });
 
 afterAll(async () => {
@@ -302,7 +246,7 @@ describe("Live transcript pages (P2-14 streaming)", () => {
   });
 });
 
-describe("Sidecar bridge transcript paging (P2-08/P2-14)", () => {
+describe("MCP App transcript paging (P2-08/P2-14)", () => {
   function pageIndexes(page: Record<string, unknown>): number[] {
     const entries = page.entries;
     if (!Array.isArray(entries)) return [];
@@ -321,38 +265,38 @@ describe("Sidecar bridge transcript paging (P2-08/P2-14)", () => {
     return { dir, home, member: "ext:agent" };
   }
 
-  function bridgeOn(home: string, stateDir: string) {
-    return createSidecarWebBridge({ stateDir, home, env: { AGENT_TEAM_WORKSPACE_ROOT: path.dirname(home) } });
+  function appOn(dir: string, home: string, stateDir: string) {
+    return createMcpAppFixture({ workspaceRoot: dir, stateDir, home });
   }
 
   it("serves tail, before and legacy after windows from the configured state directory", async () => {
     const { dir, home, member } = await fixture();
-    const bridge = bridgeOn(home, ".scratch");
+    const app = appOn(dir, home, ".scratch");
     try {
-      const base = { workspace_root: dir, board_id: "board-a", member_id: member };
-      const tail = await bridge.handleTool("team_ui_member_transcript", { ...base, tail: true, limit: 5 });
+      const base = { member_id: member };
+      const tail = await app.call("board-a", "team_ui_member_transcript", { ...base, tail: true, limit: 5 });
       expect(pageIndexes(tail)).toEqual([7, 8, 9, 10, 11]);
       expect(tail).toMatchObject({ first_index: 0, latest_index: 11, has_older: true, has_more: false });
-      const middle = await bridge.handleTool("team_ui_member_transcript", { ...base, before_index: 7, limit: 5 });
+      const middle = await app.call("board-a", "team_ui_member_transcript", { ...base, before_index: 7, limit: 5 });
       expect(pageIndexes(middle)).toEqual([2, 3, 4, 5, 6]);
-      const oldest = await bridge.handleTool("team_ui_member_transcript", { ...base, before_index: 2, limit: 5 });
+      const oldest = await app.call("board-a", "team_ui_member_transcript", { ...base, before_index: 2, limit: 5 });
       expect(pageIndexes(oldest)).toEqual([0, 1]);
       expect(oldest).toMatchObject({ first_index: 0, latest_index: 11, has_older: false });
-      const after = await bridge.handleTool("team_ui_member_transcript", { ...base, after_index: 9, limit: 5 });
+      const after = await app.call("board-a", "team_ui_member_transcript", { ...base, after_index: 9, limit: 5 });
       expect(pageIndexes(after)).toEqual([10, 11]);
     } finally {
-      await bridge.close();
+      await app.close();
     }
   });
 
   it("keeps the same member isolated between the default and configured directory", async () => {
     const { dir, home, member } = await fixture();
-    const custom = bridgeOn(home, ".scratch");
-    const standard = bridgeOn(home, ".agent-team");
+    const custom = appOn(dir, home, ".scratch");
+    const standard = appOn(dir, home, ".agent-team");
     try {
-      const args = { workspace_root: dir, board_id: "board-a", member_id: member, tail: true, limit: 20 };
-      const customPage = await custom.handleTool("team_ui_member_transcript", args);
-      const standardPage = await standard.handleTool("team_ui_member_transcript", args);
+      const args = { member_id: member, tail: true, limit: 20 };
+      const customPage = await custom.call("board-a", "team_ui_member_transcript", args);
+      const standardPage = await standard.call("board-a", "team_ui_member_transcript", args);
       expect(pageIndexes(customPage)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
       expect(pageIndexes(standardPage)).toEqual([0, 1]);
     } finally {
@@ -363,287 +307,38 @@ describe("Sidecar bridge transcript paging (P2-08/P2-14)", () => {
 
   it("sees another writer append on the next tail read instead of the stale cache", async () => {
     const { dir, home, member } = await fixture();
-    const bridge = bridgeOn(home, ".scratch");
+    const app = appOn(dir, home, ".scratch");
     try {
-      const args = { workspace_root: dir, board_id: "board-a", member_id: member, tail: true, limit: 5 };
-      expect(pageIndexes(await bridge.handleTool("team_ui_member_transcript", args))).toEqual([7, 8, 9, 10, 11]);
+      const args = { member_id: member, tail: true, limit: 5 };
+      expect(pageIndexes(await app.call("board-a", "team_ui_member_transcript", args))).toEqual([7, 8, 9, 10, 11]);
       const writer = new TranscriptStore(dir, "board-a", "ext:agent", REDACT, ".scratch");
       writer.append([userMessage("记录 12")]);
       await writer.flush();
-      expect(pageIndexes(await bridge.handleTool("team_ui_member_transcript", args))).toEqual([8, 9, 10, 11, 12]);
+      expect(pageIndexes(await app.call("board-a", "team_ui_member_transcript", args))).toEqual([8, 9, 10, 11, 12]);
     } finally {
-      await bridge.close();
+      await app.close();
     }
   });
 
   it("rejects ambiguous window arguments before touching the store", async () => {
     const { dir, home, member } = await fixture();
-    const bridge = bridgeOn(home, ".scratch");
+    const app = appOn(dir, home, ".scratch");
     try {
-      const base = { workspace_root: dir, board_id: "board-a", member_id: member };
-      await expect(bridge.handleTool("team_ui_member_transcript", { ...base, tail: true, before_index: 3 }))
+      const base = { member_id: member };
+      await expect(app.call("board-a", "team_ui_member_transcript", { ...base, tail: true, before_index: 3 }))
         .rejects.toMatchObject({
           code: "TEAM_INVALID_ARGUMENT",
-          message: "tail cannot be combined with before_index or after_index",
+          message: "tail cannot be combined with before_index or after_index.",
         });
-      await expect(bridge.handleTool("team_ui_member_transcript", { ...base, before_index: 3, after_index: 2 }))
+      await expect(app.call("board-a", "team_ui_member_transcript", { ...base, before_index: 3, after_index: 2 }))
         .rejects.toMatchObject({
           code: "TEAM_INVALID_ARGUMENT",
-          message: "before_index cannot be combined with after_index",
+          message: "before_index cannot be combined with after_index.",
         });
-      await expect(bridge.handleTool("team_ui_member_transcript", { ...base, before_index: -1 }))
+      await expect(app.call("board-a", "team_ui_member_transcript", { ...base, before_index: -1 }))
         .rejects.toMatchObject({ code: "TEAM_INVALID_ARGUMENT" });
     } finally {
-      await bridge.close();
+      await app.close();
     }
-  });
-});
-
-type FetchMock = (url: string | URL | Request, init?: RequestInit) => Promise<Response>;
-
-function bridgeWith(fetchMock: FetchMock): BridgeLike {
-  if (createSidecarHttpTransport === null) throw new Error("the host-transport bundle did not load");
-  return createSidecarHttpTransport({ baseUrl: "http://127.0.0.1:9", fetchImpl: fetchMock as unknown as typeof fetch });
-}
-
-function textResponse(text: () => string | Promise<string>): Response {
-  return { text } as unknown as Response;
-}
-
-describe("Sidecar transport deadline (P2-11)", () => {
-  it("sends the page token only to the same Sidecar instance", async () => {
-    const origin = "http://127.0.0.1:9";
-    const token = "a".repeat(64);
-    vi.stubGlobal("window", {
-      location: { origin, search: "" },
-      document: { querySelector: (selector: string) => selector === 'meta[name="agent-team-token"]' ? { content: token } : null },
-    });
-    try {
-      const seen: RequestInit[] = [];
-      const fetchImpl: typeof fetch = async (_url, init) => {
-        seen.push(init ?? {});
-        return textResponse(() => JSON.stringify({ ok: true, result: {} }));
-      };
-      await createSidecarHttpTransport!({ fetchImpl }).callTool("team_ui_bootstrap");
-      await createSidecarHttpTransport!({ baseUrl: "http://127.0.0.1:10", fetchImpl }).callTool("team_ui_bootstrap");
-      expect(seen.map(init => new Headers(init.headers).get("X-Agent-Team-Token"))).toEqual([token, null]);
-      expect(seen[0]?.redirect).toBe("error");
-      expect(seen[0]?.referrerPolicy).toBe("same-origin");
-      expect(String(seen[0]?.body).includes(token)).toBe(false);
-    } finally {
-      vi.unstubAllGlobals();
-    }
-  });
-
-  it("times out while the response body never finishes and aborts the fetch", async () => {
-    const seen: RequestInit[] = [];
-    const bridge = bridgeWith(async (_url, init) => {
-      seen.push(init ?? {});
-      return textResponse(() => new Promise<string>(() => undefined));
-    });
-    const started = Date.now();
-    const result = await bridge.callTool("team_status", {}, { timeout: 30 });
-    expect(Date.now() - started).toBeLessThan(2000);
-    expect(result.isError).toBe(true);
-    expect(result.structuredContent).toMatchObject({ error: { code: "TEAM_UNAVAILABLE", message: "The Sidecar request timed out." } });
-    const signal = seen[0]?.signal;
-    expect(signal).toBeInstanceOf(AbortSignal);
-    expect((signal as AbortSignal).aborted).toBe(true);
-  });
-
-  it("times out while the headers never arrive", async () => {
-    const bridge = bridgeWith(() => new Promise<Response>(() => undefined));
-    const result = await bridge.callTool("team_status", {}, { timeout: 30 });
-    expect(result.isError).toBe(true);
-    expect(result.structuredContent).toMatchObject({ error: { message: "The Sidecar request timed out." } });
-  });
-
-  it("reports an external cancel instead of the timeout message", async () => {
-    const bridge = bridgeWith(() => new Promise<Response>(() => undefined));
-    const controller = new AbortController();
-    const pending = bridge.callTool("team_status", {}, { signal: controller.signal });
-    controller.abort();
-    const result = await pending;
-    expect(result.isError).toBe(true);
-    expect(result.structuredContent).toMatchObject({
-      error: { code: "TEAM_UNAVAILABLE", message: "The Sidecar request was cancelled." },
-    });
-  });
-
-  it("rejects an unreadable body instead of hanging on it", async () => {
-    const bridge = bridgeWith(async () => textResponse(async () => "<html>not json</html>"));
-    const result = await bridge.callTool("team_status");
-    expect(result.isError).toBe(true);
-    expect(result.structuredContent).toMatchObject({
-      error: { code: "TEAM_INTERNAL_ERROR", message: "The Sidecar returned an unreadable response." },
-    });
-  });
-
-  it("posts the tool name, arguments and workspace context to /api/tool", async () => {
-    let url = "";
-    let body: unknown = undefined;
-    const bridge = bridgeWith(async (requestUrl, init) => {
-      url = String(requestUrl);
-      body = JSON.parse(String(init?.body ?? "null")) as unknown;
-      return textResponse(async () => JSON.stringify({ ok: true, result: { members: [] } }));
-    });
-    const result = await bridge.callTool("team_status", { board_id: "default" });
-    expect(url).toBe("http://127.0.0.1:9/api/tool");
-    expect(body).toMatchObject({ name: "team_status", arguments: { board_id: "default" } });
-    expect((body as { context: { workspace_roots: unknown[] } }).context.workspace_roots).toEqual([]);
-    expect(result.isError).not.toBe(true);
-    expect(result.structuredContent).toEqual({ members: [] });
-    expect(result.content?.[0]?.text).toBe(JSON.stringify({ members: [] }));
-  });
-
-  it("passes a Sidecar tool failure through with its code", async () => {
-    const bridge = bridgeWith(async () => textResponse(async () => JSON.stringify({
-      ok: false,
-      error: { code: "TEAM_NOT_FOUND", message: "member is missing", details: { member_id: "ext:ghost" } },
-    })));
-    const result = await bridge.callTool("team_status");
-    expect(result.isError).toBe(true);
-    expect(result.structuredContent).toMatchObject({
-      error: { code: "TEAM_NOT_FOUND", message: "member is missing", details: { member_id: "ext:ghost" } },
-    });
-  });
-
-  it("rejects an empty tool name before reaching the Sidecar", async () => {
-    let calls = 0;
-    const bridge = bridgeWith(async () => { calls += 1; return textResponse(async () => "{}"); });
-    const result = await bridge.callTool("   ");
-    expect(calls).toBe(0);
-    expect(result.structuredContent).toMatchObject({ error: { code: "TEAM_INVALID_ARGUMENT" } });
-  });
-});
-
-interface FakeHostWindow {
-  parent?: FakeHostWindow;
-  top?: FakeHostWindow;
-  postMessage?: (message: unknown, targetOrigin?: string) => void;
-  location?: { origin: string; protocol: string; hostname: string; search: string };
-  document?: { querySelector?: (selector: string) => unknown };
-  sidecar?: Record<string, unknown>;
-}
-
-describe("Host prompt relay needs a real host (P2-08)", () => {
-  const unreachable = async (): Promise<Response> => { throw new Error("unexpected fetch"); };
-  function frame(posted: unknown[], extra: Partial<FakeHostWindow> = {}): FakeHostWindow {
-    return {
-      location: { origin: "http://127.0.0.1:9", protocol: "http:", hostname: "127.0.0.1", search: "" },
-      document: { querySelector: () => null },
-      postMessage: (message: unknown) => { posted.push(message); },
-      ...extra,
-    };
-  }
-  it("fails without self-posting from a hostless top-level window", async () => {
-    const posted: unknown[] = [];
-    const view = frame(posted);
-    view.parent = view;
-    view.top = view;
-    vi.stubGlobal("window", view);
-    try {
-      const bridge = bridgeWith(unreachable);
-      expect(await bridge.sendHostPrompt("请转达给 Lead")).toBe(false);
-      expect(await bridge.sendHostPrompt("   ")).toBe(false);
-      expect(posted).toEqual([]);
-    } finally { vi.unstubAllGlobals(); }
-  });
-  it("fails without self-posting when the host API rejects", async () => {
-    const posted: unknown[] = [];
-    const view = frame(posted, { sidecar: { agent: { sendMessage: async () => { throw new Error("host offline"); } } } });
-    view.parent = view;
-    view.top = view;
-    vi.stubGlobal("window", view);
-    try {
-      expect(await bridgeWith(unreachable).sendHostPrompt("请转达给 Lead")).toBe(false);
-      expect(posted).toEqual([]);
-    } finally { vi.unstubAllGlobals(); }
-  });
-  it("uses the injected host API without touching the parent frame", async () => {
-    const posted: unknown[] = [];
-    const sent: string[] = [];
-    const view = frame(posted, { sidecar: { agent: { sendMessage: async (value: string) => { sent.push(value); return true; } } } });
-    view.parent = view;
-    view.top = view;
-    vi.stubGlobal("window", view);
-    try {
-      expect(await bridgeWith(unreachable).sendHostPrompt("  请转达给 Lead  ")).toBe(true);
-      expect(sent).toEqual(["请转达给 Lead"]);
-      expect(posted).toEqual([]);
-    } finally { vi.unstubAllGlobals(); }
-  });
-  describe.each(["top-level", "embedded"] as const)("%s Sidecar host refusal", (placement) => {
-    it.each([
-      { kind: "synchronous", reply: () => false },
-      { kind: "asynchronous", reply: async () => false },
-    ])("treats $kind false as terminal without posting the prompt again", async ({ reply }) => {
-      const posted: unknown[] = [];
-      const parentPosted: unknown[] = [];
-      const sendMessage = vi.fn((_text: string) => reply());
-      const view = frame(posted, { sidecar: { agent: { sendMessage } } });
-      view.parent = view.top = placement === "embedded" ? frame(parentPosted) : view;
-      vi.stubGlobal("window", view);
-      try {
-        const ok = await bridgeWith(unreachable).sendHostPrompt("  请转达给 Lead  ");
-        expect(sendMessage).toHaveBeenCalledExactlyOnceWith("请转达给 Lead");
-        expect(posted).toEqual([]);
-        expect(parentPosted).toEqual([]);
-        expect(ok).toBe(false);
-      } finally { vi.unstubAllGlobals(); }
-    });
-  });
-
-  it.each([
-    { kind: "void", reply: (): void => {} },
-    { kind: "async undefined", reply: async () => undefined },
-    { kind: "true", reply: () => true },
-  ])("accepts a $kind result from the host API without parent fallback", async ({ reply }) => {
-    const posted: unknown[] = [];
-    const parentPosted: unknown[] = [];
-    const sendMessage = vi.fn((_text: string) => reply());
-    const view = frame(posted, { sidecar: { agent: { sendMessage } } });
-    view.parent = view.top = frame(parentPosted);
-    vi.stubGlobal("window", view);
-    try {
-      expect(await bridgeWith(unreachable).sendHostPrompt("  请转达给 Lead  ")).toBe(true);
-      expect(sendMessage).toHaveBeenCalledExactlyOnceWith("请转达给 Lead");
-      expect(posted).toEqual([]);
-      expect(parentPosted).toEqual([]);
-    } finally { vi.unstubAllGlobals(); }
-  });
-
-  it.each([
-    { kind: "synchronous exception", reply: () => { throw new Error("host offline"); } },
-    { kind: "rejected promise", reply: async () => { throw new Error("host offline"); } },
-  ])("preserves the embedded fallback on a $kind", async ({ reply }) => {
-    const posted: unknown[] = [];
-    const parentPost = vi.fn();
-    const sendMessage = vi.fn((_text: string) => reply());
-    const view = frame(posted, { sidecar: { agent: { sendMessage } } });
-    view.parent = view.top = { postMessage: parentPost };
-    vi.stubGlobal("window", view);
-    try {
-      expect(await bridgeWith(unreachable).sendHostPrompt("请转达给 Lead")).toBe(true);
-      expect(sendMessage).toHaveBeenCalledExactlyOnceWith("请转达给 Lead");
-      expect(posted).toEqual([]);
-      expect(parentPost).toHaveBeenCalledExactlyOnceWith({ type: "send-message", text: "请转达给 Lead" }, "*");
-    } finally { vi.unstubAllGlobals(); }
-  });
-
-  it("still hands the prompt to a supported embedded parent frame", async () => {
-    const parentPosted: unknown[] = [];
-    const posted: unknown[] = [];
-    const parent = frame(parentPosted);
-    const view = frame(posted);
-    view.parent = parent;
-    view.top = parent;
-    vi.stubGlobal("window", view);
-    try {
-      expect(await bridgeWith(unreachable).sendHostPrompt("请转达给 Lead")).toBe(true);
-      expect(posted).toEqual([]);
-      expect(parentPosted).toHaveLength(1);
-      expect(parentPosted[0]).toMatchObject({ type: "send-message", text: "请转达给 Lead" });
-    } finally { vi.unstubAllGlobals(); }
   });
 });

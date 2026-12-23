@@ -32,7 +32,7 @@ continue to use their existing runtime permissions.
 
 The MCP App provides both UI entrypoints. When enabled, the
 `agent-team/team-wake` Sidecar runs headlessly (`has_web_ui: false`) for
-automatic wakeups. Its manifest does not declare `ui_config`, so it adds no
+automatic wakeups and does not serve a Web UI. Its manifest does not declare `ui_config`, so it adds no
 duplicate **Agent Team** menu entry.
 For the experimental install name `rein1t--agent-team`, the corresponding
 unique Sidecar key is `rein1t--agent-team/team-wake`; use it only when actually
@@ -72,7 +72,7 @@ snapshot is read-only.
 
 Under **Settings → Appearance & Avatars**, **Display Language** offers
 **Follow system (Auto)** (`auto`), **简体中文** (`zh-CN`), and **English** (`en`).
-The MCP App and Sidecar share the global preference in
+The MCP App stores the global preference in
 `~/.gemini/config/agent-team/ui-preferences.json`. The MCP App uses the
 app-only tools `team_ui_preferences_get` and `team_ui_preferences_save`.
 An explicit saved language wins; in Auto, the order is URL `?lang=` →

@@ -160,7 +160,7 @@ export function createChromeView(ctx: ViewContext, actions: {
 
   function renderAttentionBanner(): void {
     const banner = elements.attentionBanner;
-    if (state.surface === "settings" || state.standaloneMember !== null) {
+    if (state.surface === "settings") {
       banner.hidden = true;
       elements.app.dataset.hasAttention = "false";
       return;
@@ -281,7 +281,7 @@ export function createChromeView(ctx: ViewContext, actions: {
     const memberCount = snapshot?.nodes.length ?? 0;
     setText(elements.topologyCount, String(memberCount));
     elements.topologyCount.hidden = memberCount <= 1;
-    elements.followLatest.hidden = state.autoFollowLatestBoard || state.standaloneMember !== null;
+    elements.followLatest.hidden = state.autoFollowLatestBoard;
     const totalTokens = snapshot?.totals?.total_tokens ?? 0;
     const durationMs = snapshot?.totals?.duration_ms ?? 0;
     const durShort = formatDurationShort(durationMs);
@@ -329,7 +329,7 @@ export function createChromeView(ctx: ViewContext, actions: {
         const openWithLead = actionButton(t("chrome.sync.openWithLead"), () => void sendHostMessage(
           t("chrome.sync.openWithLeadPrompt"),
         ));
-        openWithLead.disabled = !canSendHostMessage(app, state.sidecarBridge);
+        openWithLead.disabled = !canSendHostMessage(app);
         if (openWithLead.disabled) {
           const hint = el("div", "status-message");
           hint.textContent = t("chrome.sync.messageUnavailable");
@@ -374,10 +374,7 @@ export function createChromeView(ctx: ViewContext, actions: {
       if (bucket) bucket.push(option);
       else grouped.set(option.workspace_root, [option]);
     }
-    const priorityRoots = [
-      ...(state.workspaceRoot ? [state.workspaceRoot] : []),
-      ...(state.sidecarBridge?.getWorkspaceRoots() ?? []),
-    ].map((value) => value.toLowerCase());
+    const priorityRoots = state.workspaceRoot ? [state.workspaceRoot.toLowerCase()] : [];
     const orderedGroups = [...grouped.entries()].sort(([leftRoot], [rightRoot]) => {
       const leftIdx = priorityRoots.indexOf(leftRoot.toLowerCase());
       const rightIdx = priorityRoots.indexOf(rightRoot.toLowerCase());

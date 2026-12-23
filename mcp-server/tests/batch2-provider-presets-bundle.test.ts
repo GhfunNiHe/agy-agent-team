@@ -78,7 +78,6 @@ const usedProviderJsons = [...new Set(LEGACY_PRESETS.flatMap((row) => row[6] ? [
 
 const BUNDLE_ENTRIES = [
   "mcp-server/src/external/provider-presets.ts",
-  "mcp-server/src/sidecar-web-bridge.ts",
 ] as const;
 
 describe("provider presets catalog split", () => {

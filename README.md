@@ -114,7 +114,7 @@ Key operating boundaries during collaboration:
 
 ## Dashboard and settings
 
-**Entry points**: the MCP App provides both the standalone full page under **Plugins → Agent Team** in the left sidebar and the **Agent Team** panel in the right-side **Aux Pane**. The Lead can also call `team_ui_open` with the project's absolute path (`workspace_root`) and `board_id`. When enabled, the `team-wake` Sidecar runs headlessly (`has_web_ui: false`) for automatic wakeups and adds no duplicate **Agent Team** menu entry.
+**Entry points**: the MCP App provides both the standalone full page under **Plugins → Agent Team** in the left sidebar and the **Agent Team** panel in the right-side **Aux Pane**. The Lead can also call `team_ui_open` with the project's absolute path (`workspace_root`) and `board_id`. When enabled, the `team-wake` Sidecar runs headlessly (`has_web_ui: false`) for automatic wakeups. It does not serve a Web UI or add another **Agent Team** menu entry.
 
 Opening the board manually only restores already discovered boards—it never auto-creates or remembers a default board. Use the top bar to switch projects/boards, toggle **Show Archived**, or click **Retry**; if no board exists yet, specify the project and `board_id` in chat first. The standalone full page is not bound to a conversation and cannot send quick messages or relay requests, though unsent drafts stay intact so you can copy them back into chat. Live external-member actions remain governed by runtime permissions.
 
