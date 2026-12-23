@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AgentTool, AgentToolResult } from '@earendil-works/pi-agent-core';
@@ -37,7 +37,7 @@ function tempRoot(): string {
 function searchTools(root: string): AgentTool<any>[] {
   return createWorkspaceSearchTools({
     workspaceRoot: root,
-    allowedTools: ['grep_search', 'list_dir'],
+    allowedTools: ['grep_search', 'find_files', 'list_dir'],
     redact: (text: string) => text,
     env: { PATH: process.env.PATH ?? '', PATHEXT: process.env.PATHEXT ?? '' },
   }) as unknown as AgentTool<any>[];
@@ -104,6 +104,43 @@ describe('grep_search literal scan stays in-process', () => {
     expect(detailsOf(regex)).toMatchObject({ files_searched: 1, files_matched: 1, matches: 2 });
     expect(workerStats.created).toBe(1);
   }, 20_000);
+});
+
+describe('default workspace search traversal skips generated directories', () => {
+  it.each(['dist', 'build', '.next', 'target', '.venv', 'coverage'])(
+    'skips %s by default but searches explicit targets and child workspaces', async (directory) => {
+      const root = tempRoot();
+      const generated = join(root, directory);
+      const child = join(generated, 'nested');
+      mkdirSync(child, { recursive: true });
+      writeFileSync(join(root, 'source.txt'), 'needle normal source');
+      writeFileSync(join(child, 'generated.txt'), 'needle generated result');
+      // Explicitly selecting the parent must not relax the existing protected-file rules.
+      writeFileSync(join(child, '.env'), 'needle credential fixture');
+      const tools = searchTools(root);
+      const find = (within: AgentTool<any>[], path?: string) => toolNamed(within, 'find_files').execute('e3-call', {
+        pattern: '*.txt', ...(path ? { path } : {}),
+      });
+      const normalGrep = await runGrep(tools, { pattern: 'needle' });
+      expect(normalGrep.isError).toBeFalsy();
+      expect(detailsOf(normalGrep)).toMatchObject({ files_searched: 1, files_matched: 1, matches: 1 });
+      expect(textOf(normalGrep)).toBe('source.txt:1: needle normal source');
+      expect(textOf(await find(tools))).toBe('source.txt');
+      for (const path of [directory, `${directory}/nested`]) {
+        const explicit = await runGrep(tools, { pattern: 'needle', path });
+        expect(explicit.isError).toBeFalsy();
+        expect(detailsOf(explicit)).toMatchObject({ files_searched: 1, files_matched: 1, matches: 1 });
+        expect(textOf(explicit)).toBe(`${directory}/nested/generated.txt:1: needle generated result`);
+        expect(textOf(await find(tools, path))).toBe(`${directory}/nested/generated.txt`);
+      }
+      const childTools = searchTools(child);
+      expect(textOf(await runGrep(childTools, { pattern: 'needle' }))).toBe('generated.txt:1: needle generated result');
+      expect(textOf(await find(childTools))).toBe('generated.txt');
+      const protectedFile = await runGrep(tools, { pattern: 'needle', path: `${directory}/nested/.env` });
+      expect(protectedFile.isError).toBe(true);
+      expect(detailsOf(protectedFile)).toMatchObject({ error: { code: 'TEAM_UNAUTHORIZED' } });
+    },
+  );
 });
 
 describe('grep_search regex worker reuse', () => {
