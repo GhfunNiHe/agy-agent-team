@@ -264,18 +264,23 @@ describe("conditional MCP App snapshot", () => {
     const draft = await board.proposePlan({ tasks: [{ key: "A", subject: "Task", description: "Work" }] });
     await board.decidePlan({ expectedRevision: draft.revision, decision: "approve", caller: "lead", callerRole: "lead" });
     const approvedAt = Date.parse((await board.readSnapshot()).updated_at!);
-    const t = clock();
-    t.mockReturnValue(approvedAt + 3900);
-    const approved = await get(token);
-    expect(approved).toMatchObject({ nextRefreshMs: 101, nodes: expect.arrayContaining([expect.objectContaining({ id: "lead", state: "completed" })]) });
-    t.mockReturnValue(approvedAt + 4001);
-    expect(await get(token, approved.version)).not.toMatchObject({ nodes: expect.arrayContaining([expect.objectContaining({ id: "lead", state: "completed" })]) });
-    const task = (await board.readSnapshot()).tasks[0]!;
-    const claimed = await board.updateTask({ taskId: task.id, expectedRevision: task.revision, action: "claim", caller: "lead", callerRole: "lead" });
-    await board.updateTask({ taskId: task.id, expectedRevision: claimed.revision, action: "complete", caller: "lead", callerRole: "lead" });
-    const completedAt = Date.parse((await board.readSnapshot()).tasks[0]!.updated_at);
-    t.mockReturnValue(completedAt + 3950);
-    expect(await get(token)).toMatchObject({ nextRefreshMs: 51 });
+    vi.useFakeTimers({ toFake: ["Date"] }); // Keep journal I/O timers real.
+    try {
+      vi.setSystemTime(approvedAt + 3900);
+      const approved = await get(token);
+      expect(approved).toMatchObject({ nextRefreshMs: 101, nodes: expect.arrayContaining([expect.objectContaining({ id: "lead", state: "completed" })]) });
+      vi.setSystemTime(approvedAt + 4001);
+      expect(await get(token, approved.version)).not.toMatchObject({ nodes: expect.arrayContaining([expect.objectContaining({ id: "lead", state: "completed" })]) });
+      // Stamp claim and completion at the same instant after the plan highlight expires.
+      const task = (await board.readSnapshot()).tasks[0]!;
+      const claimed = await board.updateTask({ taskId: task.id, expectedRevision: task.revision, action: "claim", caller: "lead", callerRole: "lead" });
+      await board.updateTask({ taskId: task.id, expectedRevision: claimed.revision, action: "complete", caller: "lead", callerRole: "lead" });
+      const completedAt = Date.parse((await board.readSnapshot()).tasks[0]!.updated_at);
+      vi.setSystemTime(completedAt + 3950);
+      expect(await get(token)).toMatchObject({ nextRefreshMs: 51 });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("reprojects the final visible message edge after its inclusive five-second window", async () => {
