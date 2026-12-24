@@ -225,6 +225,7 @@ describe("codex-cli", () => {
     const final = await runtime.memberTranscript(board, member_id, tail.next_index);
     expect(final.entries).toHaveLength(1);
     expect(final.entries[0]).toMatchObject({ role: "assistant", blocks: [{ kind: "text", text: "final answer" }] });
+    expect(Date.parse(final.entries[0]!.at!)).toBeGreaterThanOrEqual(Date.parse(tail.entries.at(-1)!.at!));
     expect(record.agent?.state.messages.at(-1)).toMatchObject({ content: [{ type: "text", text: "final answer" }] });
   });
 

@@ -525,6 +525,7 @@ export function createCodexStreamFn(model: Model<Api>, member: CodexMember): Str
         member.threadId = observedThreadId;
         member.onThreadId?.(observedThreadId);
       }
+      partial.timestamp = Date.now();
       stream.push({ type: "start", partial });
       partial.content.push({ type: "text", text: "" });
       stream.push({ type: "text_start", contentIndex: 0, partial });
@@ -537,6 +538,7 @@ export function createCodexStreamFn(model: Model<Api>, member: CodexMember): Str
     }
     void run().catch((error: unknown) => {
       const reason = signal?.aborted ? "aborted" : "error";
+      partial.timestamp = Date.now();
       partial.stopReason = reason;
       partial.errorMessage = reason === "aborted" ? "Request was aborted"
         : redact(error instanceof Error ? error.message : "Codex CLI failed.");
