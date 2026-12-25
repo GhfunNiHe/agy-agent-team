@@ -20,6 +20,7 @@ import {
   redactPayload,
   resolveCodexBinary,
   resolveWorkspaceCodexHome,
+  startCodex,
   stopTree,
 } from "./codex-cli-adapter.js";
 import { EMPTY_USAGE, nonNegativeFiniteNumber } from "./runtime-usage.js";
@@ -37,6 +38,439 @@ const CONTROL_STRIP = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/gu;
 
 /** Process-wide registry so concurrent teammates in the same workspace never claim the same rollout file. */
 const claimedRolloutFiles = new Set<string>();
+
+/**
+ * Quotes one command-line argument according to Win32 CommandLineToArgvW rules.
+ */
+export function quoteWindowsArg(arg: string): string {
+  if (arg.length === 0) return '""';
+  if (!/[\s"]/u.test(arg)) return arg;
+  let out = '"';
+  let backslashes = 0;
+  for (let i = 0; i < arg.length; i += 1) {
+    const ch = arg[i]!;
+    if (ch === "\\") {
+      backslashes += 1;
+    } else if (ch === '"') {
+      out += "\\".repeat(backslashes * 2 + 1) + '"';
+      backslashes = 0;
+    } else {
+      if (backslashes > 0) {
+        out += "\\".repeat(backslashes);
+        backslashes = 0;
+      }
+      out += ch;
+    }
+  }
+  if (backslashes > 0) out += "\\".repeat(backslashes * 2);
+  out += '"';
+  return out;
+}
+
+/**
+ * Builds a Win32 CreateProcessW command line for `codex.exe` or a `.js`/`.cjs`/`.mjs` entrypoint.
+ * Returns null for `.cmd`/`.bat` shims carrying newlines or unsafe batch metacharacters so the caller
+ * can safely route through the stdin-fed exec compatibility path instead of cmd.exe escaping hazards.
+ */
+export function buildWindowsCommandLine(codexBin: string, codexArgs: readonly string[]): string | null {
+  if (/\.[cm]?js$/iu.test(codexBin)) {
+    return [process.execPath, codexBin, ...codexArgs].map(quoteWindowsArg).join(" ");
+  }
+  if (/\.(cmd|bat)$/iu.test(codexBin)) {
+    if (/["%\r\n]/u.test(codexBin) || codexArgs.some((arg) => /[&|<>^%!\r\n]/u.test(arg))) {
+      return null;
+    }
+    const inner = ['"' + codexBin + '"', ...codexArgs.map((arg) => '"' + arg.replaceAll('"', '\\"') + '"')].join(" ");
+    return `cmd.exe /d /v:off /s /c "${inner}"`;
+  }
+  return [codexBin, ...codexArgs].map(quoteWindowsArg).join(" ");
+}
+
+/**
+ * Zero-dependency Windows ConPTY supervisor (PowerShell 5.1 / 7 + inline C# 5.0 P/Invoke against
+ * kernel32.dll CreatePseudoConsole & Job Objects). Speaks the exact same NDJSON protocol as
+ * PYTHON_PTY_BRIDGE so Windows 10 1809+ / 11 runs genuine interactive `codex --no-alt-screen`,
+ * while emitting `{"type":"pty_unavailable"}` on restricted/older hosts for automatic fallback.
+ */
+export const WINDOWS_CONPTY_BRIDGE = String.raw`
+$ErrorActionPreference = 'Stop'
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+[Console]::InputEncoding = $utf8NoBom
+[Console]::OutputEncoding = $utf8NoBom
+
+function Emit-Json($obj) {
+  [Console]::Out.WriteLine(($obj | ConvertTo-Json -Compress))
+  [Console]::Out.Flush()
+}
+
+$cfgLine = [Console]::In.ReadLine()
+if (-not $cfgLine) { exit 0 }
+$cfg = $cfgLine | ConvertFrom-Json
+
+$csharp = @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using Microsoft.Win32.SafeHandles;
+
+public sealed class AgyConPtyBridge {
+  private const uint EXTENDED_STARTUPINFO_PRESENT = 0x00080000;
+  private const uint HANDLE_FLAG_INHERIT = 0x00000001;
+  private const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
+  private const int JobObjectExtendedLimitInformation = 9;
+  private static readonly IntPtr PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE = (IntPtr)0x00020016;
+
+  [StructLayout(LayoutKind.Sequential)]
+  private struct COORD { public short X; public short Y; }
+
+  [StructLayout(LayoutKind.Sequential)]
+  private struct SECURITY_ATTRIBUTES {
+    public int nLength;
+    public IntPtr lpSecurityDescriptor;
+    [MarshalAs(UnmanagedType.Bool)] public bool bInheritHandle;
+  }
+
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  private struct STARTUPINFO {
+    public int cb;
+    public string lpReserved;
+    public string lpDesktop;
+    public string lpTitle;
+    public int dwX; public int dwY; public int dwXSize; public int dwYSize;
+    public int dwXCountChars; public int dwYCountChars; public int dwFillAttribute;
+    public int dwFlags; public short wShowWindow; public short cbReserved2;
+    public IntPtr lpReserved2;
+    public IntPtr hStdInput; public IntPtr hStdOutput; public IntPtr hStdError;
+  }
+
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  private struct STARTUPINFOEX {
+    public STARTUPINFO StartupInfo;
+    public IntPtr lpAttributeList;
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
+  private struct PROCESS_INFORMATION {
+    public IntPtr hProcess; public IntPtr hThread;
+    public int dwProcessId; public int dwThreadId;
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
+  private struct JOBOBJECT_BASIC_LIMIT_INFORMATION {
+    public long PerProcessUserTimeLimit;
+    public long PerJobUserTimeLimit;
+    public uint LimitFlags;
+    public UIntPtr MinimumWorkingSetSize;
+    public UIntPtr MaximumWorkingSetSize;
+    public uint ActiveProcessLimit;
+    public UIntPtr Affinity;
+    public uint PriorityClass;
+    public uint SchedulingClass;
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
+  private struct IO_COUNTERS {
+    public ulong ReadOperationCount; public ulong WriteOperationCount; public ulong OtherOperationCount;
+    public ulong ReadTransferCount; public ulong WriteTransferCount; public ulong OtherTransferCount;
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
+  private struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+    public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+    public IO_COUNTERS IoInfo;
+    public UIntPtr ProcessMemoryLimit; public UIntPtr JobMemoryLimit;
+    public UIntPtr PeakProcessMemoryUsed; public UIntPtr PeakJobMemoryUsed;
+  }
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  private static extern bool CreatePipe(out SafeFileHandle hReadPipe, out SafeFileHandle hWritePipe, ref SECURITY_ATTRIBUTES lpPipeAttributes, int nSize);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  private static extern bool SetHandleInformation(SafeFileHandle hObject, uint dwMask, uint dwFlags);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  private static extern int CreatePseudoConsole(COORD size, SafeFileHandle hInput, SafeFileHandle hOutput, uint dwFlags, out IntPtr phPC);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  private static extern void ClosePseudoConsole(IntPtr hPC);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  private static extern bool InitializeProcThreadAttributeList(IntPtr lpAttributeList, int dwAttributeCount, int dwFlags, ref IntPtr lpSize);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  private static extern bool UpdateProcThreadAttribute(IntPtr lpAttributeList, uint dwFlags, IntPtr attribute, IntPtr lpValue, IntPtr cbSize, IntPtr lpPreviousValue, IntPtr lpReturnSize);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  private static extern void DeleteProcThreadAttributeList(IntPtr lpAttributeList);
+
+  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  private static extern bool CreateProcessW(string lpApplicationName, string lpCommandLine, IntPtr lpProcessAttributes, IntPtr lpThreadAttributes, bool bInheritHandles, uint dwCreationFlags, IntPtr lpEnvironment, string lpCurrentDirectory, ref STARTUPINFOEX lpStartupInfo, out PROCESS_INFORMATION lpProcessInformation);
+
+  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  private static extern IntPtr CreateJobObjectW(IntPtr lpJobAttributes, string lpName);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  private static extern bool SetInformationJobObject(IntPtr hJob, int infoType, IntPtr lpJobObjectInfo, uint cbJobObjectInfoLength);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  private static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  private static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  private static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  private static extern bool TerminateProcess(IntPtr hProcess, uint uExitCode);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  private static extern bool CloseHandle(IntPtr hObject);
+
+  private readonly object writeLock = new object();
+  private readonly object stdoutLock = new object();
+  private readonly object exitLock = new object();
+  private readonly UTF8Encoding utf8 = new UTF8Encoding(false);
+  private IntPtr hPC = IntPtr.Zero;
+  private IntPtr hJob = IntPtr.Zero;
+  private IntPtr hProcess = IntPtr.Zero;
+  private IntPtr hThread = IntPtr.Zero;
+  private FileStream inStream;
+  private FileStream outStream;
+  private volatile bool stopped = false;
+  private volatile bool exitEmitted = false;
+  public int Pid { get; private set; }
+
+  private static string EscapeJson(string s) {
+    StringBuilder sb = new StringBuilder(s.Length + 16);
+    for (int i = 0; i < s.Length; i++) {
+      char c = s[i];
+      if (c == '"') sb.Append("\\\"");
+      else if (c == '\\') sb.Append("\\\\");
+      else if (c == '\b') sb.Append("\\b");
+      else if (c == '\f') sb.Append("\\f");
+      else if (c == '\n') sb.Append("\\n");
+      else if (c == '\r') sb.Append("\\r");
+      else if (c == '\t') sb.Append("\\t");
+      else if (c < 0x20) sb.AppendFormat("\\u{0:x4}", (int)c);
+      else sb.Append(c);
+    }
+    return sb.ToString();
+  }
+
+  private void EmitRaw(string jsonLine) {
+    lock (stdoutLock) {
+      try {
+        Console.Out.WriteLine(jsonLine);
+        Console.Out.Flush();
+      } catch { }
+    }
+  }
+
+  public void Start(string cmdLine, string cwd) {
+    SECURITY_ATTRIBUTES sa = new SECURITY_ATTRIBUTES();
+    sa.nLength = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES));
+    sa.bInheritHandle = true;
+
+    SafeFileHandle inRead, inWrite, outRead, outWrite;
+    if (!CreatePipe(out inRead, out inWrite, ref sa, 0)) throw new InvalidOperationException("CreatePipe(in) failed: " + Marshal.GetLastWin32Error());
+    if (!CreatePipe(out outRead, out outWrite, ref sa, 0)) { inRead.Dispose(); inWrite.Dispose(); throw new InvalidOperationException("CreatePipe(out) failed: " + Marshal.GetLastWin32Error()); }
+    SetHandleInformation(inWrite, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(outRead, HANDLE_FLAG_INHERIT, 0);
+
+    COORD size = new COORD { X = 120, Y = 40 };
+    int hr = CreatePseudoConsole(size, inRead, outWrite, 0, out hPC);
+    inRead.Dispose();
+    outWrite.Dispose();
+    if (hr != 0) {
+      inWrite.Dispose();
+      outRead.Dispose();
+      throw new InvalidOperationException("CreatePseudoConsole failed: 0x" + hr.ToString("X8"));
+    }
+
+    IntPtr attrSize = IntPtr.Zero;
+    InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref attrSize);
+    IntPtr attrList = Marshal.AllocHGlobal(attrSize);
+    try {
+      if (!InitializeProcThreadAttributeList(attrList, 1, 0, ref attrSize)) {
+        throw new InvalidOperationException("InitializeProcThreadAttributeList failed: " + Marshal.GetLastWin32Error());
+      }
+      if (!UpdateProcThreadAttribute(attrList, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, hPC, (IntPtr)IntPtr.Size, IntPtr.Zero, IntPtr.Zero)) {
+        throw new InvalidOperationException("UpdateProcThreadAttribute failed: " + Marshal.GetLastWin32Error());
+      }
+      STARTUPINFOEX si = new STARTUPINFOEX();
+      si.StartupInfo.cb = Marshal.SizeOf(typeof(STARTUPINFOEX));
+      si.lpAttributeList = attrList;
+      PROCESS_INFORMATION pi;
+      if (!CreateProcessW(null, cmdLine, IntPtr.Zero, IntPtr.Zero, false, EXTENDED_STARTUPINFO_PRESENT, IntPtr.Zero, cwd, ref si, out pi)) {
+        throw new InvalidOperationException("CreateProcessW failed: " + Marshal.GetLastWin32Error());
+      }
+      hProcess = pi.hProcess;
+      hThread = pi.hThread;
+      Pid = pi.dwProcessId;
+    } finally {
+      DeleteProcThreadAttributeList(attrList);
+      Marshal.FreeHGlobal(attrList);
+    }
+
+    hJob = CreateJobObjectW(IntPtr.Zero, null);
+    if (hJob != IntPtr.Zero) {
+      JOBOBJECT_EXTENDED_LIMIT_INFORMATION info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+      info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+      int len = Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
+      IntPtr ptr = Marshal.AllocHGlobal(len);
+      try {
+        Marshal.StructureToPtr(info, ptr, false);
+        SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, ptr, (uint)len);
+        AssignProcessToJobObject(hJob, hProcess);
+      } finally {
+        Marshal.FreeHGlobal(ptr);
+      }
+    }
+
+    inStream = new FileStream(inWrite, FileAccess.Write, 4096, false);
+    outStream = new FileStream(outRead, FileAccess.Read, 8192, false);
+
+    EmitRaw("{\"type\":\"ready\",\"pid\":" + Pid + "}");
+
+    Thread reader = new Thread(ReadLoop);
+    reader.IsBackground = true;
+    reader.Start();
+  }
+
+  public void WriteRaw(string text) {
+    if (stopped || inStream == null || string.IsNullOrEmpty(text)) return;
+    byte[] data = utf8.GetBytes(text);
+    lock (writeLock) {
+      int offset = 0;
+      while (offset < data.Length && !stopped) {
+        int count = Math.Min(1024, data.Length - offset);
+        try {
+          inStream.Write(data, offset, count);
+          inStream.Flush();
+          offset += count;
+          if (offset < data.Length) Thread.Sleep(5);
+        } catch {
+          break;
+        }
+      }
+    }
+  }
+
+  public void WritePaste(string text) {
+    WriteRaw("\x1b[200~" + (text ?? "") + "\x1b[201~");
+    Thread.Sleep(120);
+    WriteRaw("\r");
+  }
+
+  private void ReadLoop() {
+    byte[] buf = new byte[8192];
+    string tail = "";
+    bool trustDismissed = false;
+    try {
+      while (!stopped) {
+        int n = outStream.Read(buf, 0, buf.Length);
+        if (n <= 0) break;
+        string chunk = utf8.GetString(buf, 0, n);
+        if (chunk.Contains("\x1b[6n")) {
+          WriteRaw("\x1b[1;1R");
+        }
+        tail = tail + chunk;
+        if (tail.Length > 8192) tail = tail.Substring(tail.Length - 8192);
+        if (!trustDismissed && (
+          tail.Contains("Trust this folder?") ||
+          tail.Contains("allow Codex to work in this folder") ||
+          tail.Contains("Do you trust the contents of this directory?")
+        )) {
+          trustDismissed = true;
+          Thread.Sleep(80);
+          WriteRaw("\r");
+        }
+        EmitRaw("{\"type\":\"pty_out\",\"text\":\"" + EscapeJson(chunk) + "\"}");
+      }
+    } catch { }
+    EmitExitAndClose();
+    Environment.Exit(0);
+  }
+
+  public void Terminate() {
+    stopped = true;
+    if (hPC != IntPtr.Zero) {
+      IntPtr pc = hPC;
+      hPC = IntPtr.Zero;
+      try { ClosePseudoConsole(pc); } catch { }
+    }
+    if (hProcess != IntPtr.Zero) {
+      try { TerminateProcess(hProcess, 1); } catch { }
+    }
+    if (hJob != IntPtr.Zero) {
+      IntPtr job = hJob;
+      hJob = IntPtr.Zero;
+      try { CloseHandle(job); } catch { }
+    }
+    try { if (inStream != null) inStream.Dispose(); } catch { }
+    try { if (outStream != null) outStream.Dispose(); } catch { }
+    EmitExitAndClose();
+  }
+
+  private void EmitExitAndClose() {
+    lock (exitLock) {
+      if (exitEmitted) return;
+      exitEmitted = true;
+      uint code = 0;
+      if (hProcess != IntPtr.Zero) {
+        WaitForSingleObject(hProcess, 1000);
+        GetExitCodeProcess(hProcess, out code);
+        CloseHandle(hProcess);
+        hProcess = IntPtr.Zero;
+      }
+      if (hThread != IntPtr.Zero) {
+        CloseHandle(hThread);
+        hThread = IntPtr.Zero;
+      }
+      if (hPC != IntPtr.Zero) {
+        ClosePseudoConsole(hPC);
+        hPC = IntPtr.Zero;
+      }
+      if (hJob != IntPtr.Zero) {
+        CloseHandle(hJob);
+        hJob = IntPtr.Zero;
+      }
+      EmitRaw("{\"type\":\"exit\",\"code\":" + code + "}");
+    }
+  }
+}
+'@
+
+try {
+  Add-Type -TypeDefinition $csharp -Language CSharp | Out-Null
+  $bridge = New-Object AgyConPtyBridge
+  $bridge.Start([string]$cfg.cmdLine, [string]$cfg.cwd)
+} catch {
+  Emit-Json @{ type = 'pty_unavailable'; reason = $_.Exception.Message }
+  exit 0
+}
+
+try {
+  while ($null -ne ($line = [Console]::In.ReadLine())) {
+    if ([string]::IsNullOrWhiteSpace($line)) { continue }
+    try { $msg = $line | ConvertFrom-Json } catch { continue }
+    $kind = [string]$msg.type
+    if ($kind -eq 'paste') {
+      $bridge.WritePaste([string]$msg.text)
+    } elseif ($kind -eq 'key') {
+      $bridge.WriteRaw([string]$msg.data)
+    } elseif ($kind -eq 'terminate') {
+      $bridge.Terminate()
+      break
+    }
+  }
+} finally {
+  $bridge.Terminate()
+}
+`;
 
 /**
  * Tiny stdlib-only Python PTY supervisor.
@@ -393,6 +827,43 @@ export function buildCodexTuiArgs({
   return args;
 }
 
+/**
+ * Builds argv for compatibility fallback (`codex exec --json` / `exec resume --json`) used ONLY
+ * on Windows hosts where ConPTY cannot be initialized (or when explicitly forced for testing).
+ */
+export function buildCodexExecFallbackArgs({
+  modelId,
+  reasoningEffort,
+  readOnly,
+  profile,
+  customBaseUrl,
+  hasApiKey,
+  threadId,
+}: Omit<CodexTuiArgs, "initialPrompt"> & { threadId?: string }): string[] {
+  const prefix = [
+    ...(profile ? ["-p", profile] : []),
+    ...buildCodexEndpointArgs(customBaseUrl, hasApiKey),
+  ];
+  const modelArgs = modelId && modelId !== "default" && modelId !== "inherit" ? ["-m", modelId] : [];
+  const effortArgs = reasoningEffort && reasoningEffort !== "off"
+    ? ["-c", 'model_reasoning_effort="' + reasoningEffort + '"']
+    : [];
+  if (threadId) {
+    return [...prefix, "exec", "resume", "--json", "--skip-git-repo-check", ...modelArgs, ...effortArgs, threadId, "-"];
+  }
+  return [
+    ...prefix,
+    "exec",
+    "--json",
+    "--skip-git-repo-check",
+    "-s", readOnly ? "read-only" : "workspace-write",
+    "-c", 'approval_policy="never"',
+    ...modelArgs,
+    ...effortArgs,
+    "-",
+  ];
+}
+
 export interface CodexTuiBinding {
   cwd: string;
   /** Workspace `.agent-team` directory; isolated Codex home lives at `<codexStateDir>/.codex`. */
@@ -435,12 +906,14 @@ interface ActiveTurn {
   failedTool: boolean;
   malformedEvent: boolean;
   settled: boolean;
-  resolve: (outcome: { status: "completed" | "interrupted" | "budget_reached" | "failed"; errorMessage?: string }) => void;
-  promise: Promise<{ status: "completed" | "interrupted" | "budget_reached" | "failed"; errorMessage?: string }>;
+  resolve: (outcome: { status: "completed" | "interrupted" | "budget_reached" | "pty_unavailable" | "failed"; errorMessage?: string }) => void;
+  promise: Promise<{ status: "completed" | "interrupted" | "budget_reached" | "pty_unavailable" | "failed"; errorMessage?: string }>;
 }
 
 /**
- * Persistent per-member interactive `codex` TUI session running inside a real kernel PTY.
+ * Persistent per-member interactive `codex` TUI session running inside a real kernel PTY
+ * (`python3` stdlib `pty` on Linux/macOS, native `kernel32.dll` ConPTY via PowerShell on Windows,
+ * with automatic compatibility fallback to `codex exec --json` if Windows ConPTY is unavailable).
  * - Sends Turn 1 as the initial interactive prompt and Turn 2+ via bracketed paste into the live composer.
  * - Supports live mid-turn steering (`steer`) and `ESC` interruption (`AbortSignal` / `dispose`).
  * - Tails Codex's own structured `$CODEX_HOME/sessions/.../rollout-*.jsonl` for clean replies,
@@ -449,6 +922,9 @@ interface ActiveTurn {
 export class CodexTuiSession {
   private binding: CodexTuiBinding;
   private bridge: ChildProcess | null = null;
+  private bridgeReady = false;
+  private useExecFallback = false;
+  private activeExecChild: ChildProcess | null = null;
   private launchedModelId: string | null = null;
   private launchedEffort: ReasoningEffort | undefined;
   private threadId: string | null = null;
@@ -473,14 +949,19 @@ export class CodexTuiSession {
       || this.binding.apiKey !== next.apiKey
       || this.binding.codexStateDir !== next.codexStateDir;
     this.binding = next;
-    if (restartRequired && this.bridge !== null) {
-      void this.resetProcess();
+    if (restartRequired) {
+      this.threadId = null;
+      if (this.bridge !== null || this.activeExecChild !== null) {
+        void this.resetProcess();
+      }
     }
   }
 
   canSteer(): boolean {
     return !this.disposed
+      && !this.useExecFallback
       && this.bridge !== null
+      && this.bridgeReady
       && this.bridge.exitCode === null
       && this.bridge.signalCode === null
       && this.activeTurn !== null
@@ -544,7 +1025,10 @@ export class CodexTuiSession {
     }
     this.rolloutOffset = 0;
     this.rolloutPartial = "";
-    this.threadId = null;
+    this.bridgeReady = false;
+    if (!this.useExecFallback) {
+      this.threadId = null;
+    }
     this.launchedModelId = null;
     this.launchedEffort = undefined;
     const proc = this.bridge;
@@ -554,16 +1038,22 @@ export class CodexTuiSession {
       try { proc.stdin?.end(); } catch { /* ignore */ }
       await stopTree(proc);
     }
+    const execProc = this.activeExecChild;
+    this.activeExecChild = null;
+    if (execProc !== null) {
+      await stopTree(execProc);
+    }
+  }
+
+  private allowExecFallback(): boolean {
+    return WINDOWS || readEnvValue(this.binding.env, "AGENT_TEAM_CODEX_PTY_FALLBACK")?.trim() === "1";
   }
 
   private launchInteractivePty(
     modelId: string,
     reasoningEffort: ReasoningEffort | undefined,
     initialPrompt: string,
-  ): { codexHome: string; existingRollouts: Set<string> } {
-    if (WINDOWS) {
-      throw new Error("Interactive Codex TUI PTY mode currently requires Linux or macOS (python3 pty).");
-    }
+  ): { codexHome: string; existingRollouts: Set<string>; fallbackImmediate?: true } {
     const codexBin = resolveCodexBinary(this.binding.env);
     if (!codexBin) throw new Error(INSTALL_HINT);
 
@@ -579,7 +1069,6 @@ export class CodexTuiSession {
       hasApiKey: Boolean(this.binding.apiKey),
       initialPrompt,
     });
-    const cmd = /\.[cm]?js$/iu.test(codexBin) ? [process.execPath, codexBin, ...codexArgs] : [codexBin, ...codexArgs];
 
     const codexHome = ensureIsolatedCodexHome(
       resolveWorkspaceCodexHome({
@@ -599,43 +1088,90 @@ export class CodexTuiSession {
     }
     const existingRollouts = new Set(listRecentRolloutFiles(codexHome));
 
-    const pythonBin = readEnvValue(this.binding.env, "AGENT_TEAM_PYTHON_BIN")?.trim() || "python3";
-    const bridge = spawn(pythonBin, ["-u", "-c", PYTHON_PTY_BRIDGE], {
-      cwd: this.binding.cwd,
-      env: childEnv,
-      detached: true,
-      windowsHide: true,
-    });
+    if (readEnvValue(this.binding.env, "AGENT_TEAM_CODEX_PTY_FALLBACK")?.trim() === "1") {
+      return { codexHome, existingRollouts, fallbackImmediate: true };
+    }
+
+    let bridge: ChildProcess;
+    let initPayload: Record<string, unknown>;
+    if (WINDOWS) {
+      const cmdLine = buildWindowsCommandLine(codexBin, codexArgs);
+      if (cmdLine === null) {
+        return { codexHome, existingRollouts, fallbackImmediate: true };
+      }
+      const psBin = readEnvValue(this.binding.env, "AGENT_TEAM_POWERSHELL_BIN")?.trim() || "powershell.exe";
+      const encoded = Buffer.from(WINDOWS_CONPTY_BRIDGE, "utf16le").toString("base64");
+      bridge = spawn(psBin, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded], {
+        cwd: this.binding.cwd,
+        env: childEnv,
+        detached: false,
+        windowsHide: true,
+      });
+      initPayload = { cmdLine, cwd: this.binding.cwd };
+    } else {
+      const cmd = /\.[cm]?js$/iu.test(codexBin) ? [process.execPath, codexBin, ...codexArgs] : [codexBin, ...codexArgs];
+      const pythonBin = readEnvValue(this.binding.env, "AGENT_TEAM_PYTHON_BIN")?.trim() || "python3";
+      bridge = spawn(pythonBin, ["-u", "-c", PYTHON_PTY_BRIDGE], {
+        cwd: this.binding.cwd,
+        env: childEnv,
+        detached: true,
+        windowsHide: true,
+      });
+      initPayload = { cmd, cwd: this.binding.cwd, env: childEnv };
+    }
+
     this.bridge = bridge;
+    this.bridgeReady = false;
     this.launchedModelId = modelId;
     this.launchedEffort = reasoningEffort;
     this.ptyTail = "";
 
     let bridgeStderr = "";
     bridge.stderr?.setEncoding("utf8").on("data", (chunk: string) => {
+      if (this.bridge !== bridge) return;
       bridgeStderr = (bridgeStderr + chunk).slice(-2048);
     });
     if (bridge.stdout) {
       readLines(
         bridge.stdout,
-        (line) => this.handleBridgeLine(line),
+        (line) => this.handleBridgeLine(bridge, line),
         () => { /* ignore oversize pty chunk */ },
       );
     }
     bridge.on("error", (error) => {
+      if (this.bridge !== bridge) return;
       const turn = this.activeTurn;
-      const hint = (error as NodeJS.ErrnoException).code === "ENOENT" ? ` ${PYTHON_PTY_HINT}` : "";
       if (turn && !turn.settled) {
         turn.settled = true;
+        if (!this.bridgeReady && this.allowExecFallback()) {
+          turn.resolve({ status: "pty_unavailable", errorMessage: this.binding.redact(error.message) });
+          return;
+        }
+        const hint = !WINDOWS && (error as NodeJS.ErrnoException).code === "ENOENT" ? ` ${PYTHON_PTY_HINT}` : "";
         turn.resolve({ status: "failed", errorMessage: `Codex TUI PTY error: ${this.binding.redact(error.message)}${hint}` });
       }
     });
     bridge.on("close", (code, signal) => {
-      if (this.bridge === bridge) this.bridge = null;
+      if (this.bridge !== bridge) return;
+      const wasReady = this.bridgeReady;
+      this.bridge = null;
+      this.bridgeReady = false;
       this.drainRolloutFile();
+      if (this.pollTimer !== null) {
+        clearInterval(this.pollTimer);
+        this.pollTimer = null;
+      }
+      if (this.rolloutPath !== null) {
+        claimedRolloutFiles.delete(this.rolloutPath);
+        this.rolloutPath = null;
+      }
       const turn = this.activeTurn;
       if (turn && !turn.settled) {
         turn.settled = true;
+        if (!wasReady && this.allowExecFallback()) {
+          turn.resolve({ status: "pty_unavailable" });
+          return;
+        }
         const tail = this.binding.redact(stripAnsi(this.ptyTail).trim().slice(-1500));
         const errDetail = [tail, this.binding.redact(bridgeStderr.trim())].filter(Boolean).join("\n");
         const suffix = errDetail ? `\n${errDetail}` : "";
@@ -647,11 +1183,12 @@ export class CodexTuiSession {
     });
 
     bridge.stdin?.on("error", () => { /* handled by close */ });
-    bridge.stdin?.write(JSON.stringify({ cmd, cwd: this.binding.cwd, env: childEnv }) + "\n");
+    bridge.stdin?.write(JSON.stringify(initPayload) + "\n");
     return { codexHome, existingRollouts };
   }
 
-  private handleBridgeLine(line: string): void {
+  private handleBridgeLine(bridge: ChildProcess, line: string): void {
+    if (this.bridge !== bridge) return;
     let parsed: unknown;
     try {
       parsed = JSON.parse(line);
@@ -659,6 +1196,19 @@ export class CodexTuiSession {
       return;
     }
     if (!isJsonObject(parsed)) return;
+    if (parsed.type === "ready") {
+      this.bridgeReady = true;
+      return;
+    }
+    if (parsed.type === "pty_unavailable") {
+      const turn = this.activeTurn;
+      if (turn && !turn.settled && this.allowExecFallback()) {
+        turn.settled = true;
+        const reason = typeof parsed.reason === "string" ? this.binding.redact(parsed.reason) : undefined;
+        turn.resolve({ status: "pty_unavailable", ...(reason ? { errorMessage: reason } : {}) });
+      }
+      return;
+    }
     if (parsed.type === "pty_out" && typeof parsed.text === "string") {
       this.ptyTail = (this.ptyTail + parsed.text).slice(-8192);
     }
@@ -715,6 +1265,7 @@ export class CodexTuiSession {
               status: "failed",
               errorMessage: `Timed out waiting for Codex CLI TUI session rollout.${tail ? `\n${tail}` : ""}`,
             });
+            void this.resetProcess();
           }
           return;
         }
@@ -792,6 +1343,7 @@ export class CodexTuiSession {
       if (!turn.settled) {
         turn.settled = true;
         turn.resolve({ status: "budget_reached" });
+        void this.resetProcess();
       }
     }, INTERRUPT_GRACE_MS);
     timer.unref();
@@ -1077,6 +1629,183 @@ export class CodexTuiSession {
     }
   }
 
+  private async executeExecFallbackTurn(
+    model: Model<Api>,
+    reasoningEffort: ReasoningEffort | undefined,
+    promptText: string,
+    partial: AssistantMessage,
+    stream: ReturnType<typeof createAssistantMessageEventStream>,
+    signal: AbortSignal | undefined,
+  ): Promise<void> {
+    const redact = this.binding.redact;
+    const customBaseUrl = this.binding.customBaseUrl && !isCodexInheritBaseUrl(this.binding.customBaseUrl)
+      ? this.binding.customBaseUrl
+      : undefined;
+    const codexHome = ensureIsolatedCodexHome(
+      resolveWorkspaceCodexHome({
+        env: this.binding.env,
+        stateDir: this.binding.codexStateDir,
+        workspaceRoot: this.binding.cwd,
+      }),
+    );
+    const args = buildCodexExecFallbackArgs({
+      modelId: model.id,
+      reasoningEffort,
+      readOnly: this.binding.readOnly || this.binding.reviewer,
+      profile: this.binding.profile,
+      customBaseUrl,
+      hasApiKey: Boolean(this.binding.apiKey),
+      threadId: this.threadId ?? undefined,
+    });
+    const extraEnv = this.binding.apiKey ? { [CODEX_PROVIDER_KEY_ENV]: this.binding.apiKey } : undefined;
+    const child = startCodex(this.binding.env, this.binding.cwd, args, extraEnv, codexHome);
+    this.activeExecChild = child;
+
+    let turnError: string | undefined;
+    let stderrText = "";
+    let meteredInExec = false;
+    const turn: ActiveTurn = {
+      model,
+      baselineTokens: { ...ZERO_TOKENS },
+      meteredTokens: { ...ZERO_TOKENS },
+      latestTokens: { ...ZERO_TOKENS },
+      signal,
+      seenToolCalls: new Set(),
+      responseToolNames: new Map(),
+      sawToolInStep: false,
+      budgetCutOff: false,
+      sequence: 0,
+      turnId: null,
+      reply: "",
+      pendingReply: "",
+      terminalReply: false,
+      failedTool: false,
+      malformedEvent: false,
+      settled: false,
+      resolve: () => undefined,
+      promise: Promise.resolve({ status: "completed" }),
+    };
+
+    const onAbort = (): void => {
+      void stopTree(child);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    try {
+      child.stderr?.setEncoding("utf8").on("data", (chunk: string) => {
+        stderrText = (stderrText + chunk).slice(-2048);
+      });
+      if (child.stdout) {
+        readLines(
+          child.stdout,
+          (line) => {
+            let parsed: unknown;
+            try {
+              parsed = JSON.parse(line);
+            } catch {
+              turn.malformedEvent = true;
+              return;
+            }
+            if (!isJsonObject(parsed)) return;
+            const evType = parsed.type;
+            if (evType === "thread.started" && typeof parsed.thread_id === "string") {
+              if (/^[a-z0-9][a-z0-9_.:-]{0,255}$/iu.test(parsed.thread_id)) {
+                this.threadId = parsed.thread_id;
+                this.binding.onThreadId?.(parsed.thread_id);
+              }
+              return;
+            }
+            if (evType === "turn.started") {
+              this.binding.onActivity?.("thinking");
+              return;
+            }
+            if (evType === "item.completed" && isJsonObject(parsed.item)) {
+              this.handleCompletedItem(turn, parsed.item);
+              return;
+            }
+            if (evType === "turn.completed") {
+              const totals = parseTokenTotals(parsed.usage);
+              if (totals) {
+                turn.latestTokens = totals;
+                const delta = usageFromTokenDelta(totals, turn.meteredTokens, model.cost);
+                if (delta.totalTokens > 0 || (delta.cacheWrite ?? 0) > 0) {
+                  turn.meteredTokens = { ...totals };
+                  meteredInExec = true;
+                  const sawTool = turn.sawToolInStep;
+                  turn.sawToolInStep = false;
+                  if (this.binding.onStepMetered?.(delta, sawTool) === true) {
+                    turn.budgetCutOff = true;
+                    void stopTree(child);
+                  }
+                }
+              }
+              return;
+            }
+            if (evType === "turn.failed" && isJsonObject(parsed.error) && typeof parsed.error.message === "string") {
+              turnError = redact(parsed.error.message);
+              return;
+            }
+            if (evType === "error" && typeof parsed.message === "string") {
+              turnError = redact(parsed.message);
+            }
+          },
+          () => { turn.malformedEvent = true; },
+        );
+      }
+
+      const exitCode = await new Promise<number | null>((resolve, reject) => {
+        child.on("error", reject);
+        child.once("close", (code) => resolve(code));
+        child.stdin?.on("error", () => { /* handled by close */ });
+        child.stdin?.end(promptText, "utf8");
+      });
+
+      signal?.throwIfAborted();
+      if (turn.budgetCutOff) {
+        partial.usage = EMPTY_USAGE;
+        partial.timestamp = Date.now();
+        const reply = redact(turn.reply);
+        stream.push({ type: "start", partial });
+        partial.content.push({ type: "text", text: "" });
+        stream.push({ type: "text_start", contentIndex: 0, partial });
+        partial.content[0] = { type: "text", text: reply };
+        stream.push({ type: "text_delta", contentIndex: 0, delta: reply, partial });
+        stream.push({ type: "text_end", contentIndex: 0, content: reply, partial });
+        if (reply && !turn.pendingReply) await this.binding.onPublishedReply?.(partial);
+        stream.push({ type: "done", reason: "stop", message: partial });
+        stream.end(partial);
+        return;
+      }
+
+      if (turnError) throw new Error(turnError);
+      if (exitCode !== 0) {
+        const detail = redact(stderrText.trim());
+        throw new Error(`Codex CLI exec fallback failed (code=${exitCode ?? "null"})${detail ? `: ${detail}` : ""}`);
+      }
+      if (this.binding.reviewer && (turn.malformedEvent || turn.failedTool || !turn.terminalReply || !turn.reply.trim())) {
+        throw new Error("Codex CLI review failed: invalid stream, failed tool or missing final reply.");
+      }
+
+      partial.usage = meteredInExec || this.binding.onStepMetered
+        ? usageFromTokenDelta(turn.latestTokens, turn.meteredTokens, model.cost)
+        : usageFromTokenDelta(turn.latestTokens, turn.baselineTokens, model.cost);
+      partial.timestamp = Date.now();
+      const reply = redact(turn.reply);
+      stream.push({ type: "start", partial });
+      partial.content.push({ type: "text", text: "" });
+      stream.push({ type: "text_start", contentIndex: 0, partial });
+      partial.content[0] = { type: "text", text: reply };
+      stream.push({ type: "text_delta", contentIndex: 0, delta: reply, partial });
+      stream.push({ type: "text_end", contentIndex: 0, content: reply, partial });
+      if (reply && !turn.pendingReply) await this.binding.onPublishedReply?.(partial);
+      stream.push({ type: "done", reason: "stop", message: partial });
+      stream.end(partial);
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+      if (this.activeExecChild === child) this.activeExecChild = null;
+    }
+  }
+
   private async executeTurn(
     model: Model<Api>,
     context: TranscriptContext,
@@ -1098,8 +1827,11 @@ export class CodexTuiSession {
       if (this.bridge !== null && (this.launchedModelId !== model.id || this.launchedEffort !== reasoningEffort)) {
         await this.resetProcess();
       }
+      if (this.useExecFallback && (this.launchedModelId !== null && (this.launchedModelId !== model.id || this.launchedEffort !== reasoningEffort))) {
+        this.threadId = null;
+      }
 
-      const alive = this.bridge !== null && this.bridge.exitCode === null && this.bridge.signalCode === null;
+      const alive = !this.useExecFallback && this.bridge !== null && this.bridge.exitCode === null && this.bridge.signalCode === null;
       const promptText = redact(promptFor(
         {
           cwd: this.binding.cwd,
@@ -1109,14 +1841,21 @@ export class CodexTuiSession {
           allowedTools: this.binding.allowedTools,
           readOnly: this.binding.readOnly,
           reviewer: this.binding.reviewer,
-          threadId: alive && this.threadId ? this.threadId : undefined,
+          threadId: (alive || this.useExecFallback) && this.threadId ? this.threadId : undefined,
           redact,
         },
         context,
       ));
 
-      let resolveTurn!: (outcome: { status: "completed" | "interrupted" | "budget_reached" | "failed"; errorMessage?: string }) => void;
-      const promise = new Promise<{ status: "completed" | "interrupted" | "budget_reached" | "failed"; errorMessage?: string }>((resolve) => {
+      if (this.useExecFallback) {
+        this.launchedModelId = model.id;
+        this.launchedEffort = reasoningEffort;
+        await this.executeExecFallbackTurn(model, reasoningEffort, promptText, partial, stream, signal);
+        return;
+      }
+
+      let resolveTurn!: (outcome: { status: "completed" | "interrupted" | "budget_reached" | "pty_unavailable" | "failed"; errorMessage?: string }) => void;
+      const promise = new Promise<{ status: "completed" | "interrupted" | "budget_reached" | "pty_unavailable" | "failed"; errorMessage?: string }>((resolve) => {
         resolveTurn = resolve;
       });
       turn = {
@@ -1163,8 +1902,17 @@ export class CodexTuiSession {
         this.threadTokenTotals = { ...ZERO_TOKENS };
         turn.meteredTokens = { ...ZERO_TOKENS };
         turn.latestTokens = { ...ZERO_TOKENS };
-        const { codexHome, existingRollouts } = this.launchInteractivePty(model.id, reasoningEffort, promptText);
-        this.startRolloutPoller(codexHome, existingRollouts, promptText);
+        const launched = this.launchInteractivePty(model.id, reasoningEffort, promptText);
+        if (launched.fallbackImmediate) {
+          this.activeTurn = null;
+          if (onAbort && signal) signal.removeEventListener("abort", onAbort);
+          this.useExecFallback = true;
+          this.launchedModelId = model.id;
+          this.launchedEffort = reasoningEffort;
+          await this.executeExecFallbackTurn(model, reasoningEffort, promptText, partial, stream, signal);
+          return;
+        }
+        this.startRolloutPoller(launched.codexHome, launched.existingRollouts, promptText);
       } else {
         this.sendBridge({ type: "paste", text: sanitizeForBracketedPaste(promptText) });
       }
@@ -1173,6 +1921,17 @@ export class CodexTuiSession {
       const outcome = await turn.promise;
       this.drainRolloutFile();
       signal?.throwIfAborted();
+
+      if (outcome.status === "pty_unavailable" && this.allowExecFallback()) {
+        this.activeTurn = null;
+        if (onAbort && signal) signal.removeEventListener("abort", onAbort);
+        await this.resetProcess();
+        this.useExecFallback = true;
+        this.launchedModelId = model.id;
+        this.launchedEffort = reasoningEffort;
+        await this.executeExecFallbackTurn(model, reasoningEffort, promptText, partial, stream, signal);
+        return;
+      }
 
       if (outcome.status === "budget_reached") {
         partial.usage = usageFromTokenDelta(turn.latestTokens, turn.meteredTokens, model.cost);

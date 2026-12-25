@@ -8,7 +8,13 @@ import {
   resolveCodexBinary,
   resolveWorkspaceCodexHome,
 } from "../src/external/codex-cli-adapter.js";
-import { buildCodexTuiArgs } from "../src/external/codex-tui-session.js";
+import {
+  buildCodexExecFallbackArgs,
+  buildCodexTuiArgs,
+  buildWindowsCommandLine,
+  quoteWindowsArg,
+  WINDOWS_CONPTY_BRIDGE,
+} from "../src/external/codex-tui-session.js";
 import { loadModelRegistry } from "../src/external/config.js";
 import { codexCliModels } from "../src/external/provider-presets.js";
 import {
@@ -41,6 +47,59 @@ if (argv[0] === "--version") {
   log({ cmd: "--version", codexHome: process.env.CODEX_HOME || null, envKeys: Object.keys(process.env) });
   console.log("codex-cli 0.180.0");
   process.exit(0);
+}
+
+// Compatibility fallback path (codex exec --json - / codex exec resume --json <threadId> -)
+const execIdx = argv.indexOf("exec");
+if (execIdx >= 0) {
+  let profile = null;
+  let model = "default";
+  let sandbox = null;
+  let resumeId = null;
+  const configOverrides = [];
+  const isResume = argv[execIdx + 1] === "resume";
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "-p" && i + 1 < argv.length) { profile = argv[++i]; continue; }
+    if (a === "-m" && i + 1 < argv.length) { model = argv[++i]; continue; }
+    if (a === "-s" && i + 1 < argv.length) { sandbox = argv[++i]; continue; }
+    if (a === "-c" && i + 1 < argv.length) { configOverrides.push(argv[++i]); continue; }
+  }
+  if (isResume) {
+    // exec resume ... <threadId> -
+    resumeId = argv[argv.length - 2];
+  }
+  let stdinText = "";
+  process.stdin.setEncoding("utf8");
+  process.stdin.on("data", (chunk) => { stdinText += chunk; });
+  process.stdin.on("end", () => {
+    const threadId = resumeId || ("01a2-exec-" + crypto.randomUUID().slice(0, 8));
+    log({
+      cmd: isResume ? "exec_resume" : "exec",
+      threadId,
+      codexHome: process.env.CODEX_HOME || null,
+      profile,
+      model,
+      sandbox,
+      configOverrides,
+      codexApiKey: process.env.AGENT_TEAM_CODEX_API_KEY || null,
+    });
+    if (!isResume) {
+      console.log(JSON.stringify({ type: "thread.started", thread_id: threadId }));
+    }
+    console.log(JSON.stringify({ type: "turn.started" }));
+    const reply = "EXEC " + (isResume ? "resumed" : "started") + " model=" + model + " thread=" + threadId + " prompt=" + stdinText.trim().split("\n").at(-1);
+    console.log(JSON.stringify({
+      type: "item.completed",
+      item: { type: "agent_message", id: "em-1", text: reply },
+    }));
+    console.log(JSON.stringify({
+      type: "turn.completed",
+      usage: { input_tokens: 1000, cached_input_tokens: 200, cache_write_input_tokens: 0, output_tokens: 100 },
+    }));
+    process.exit(0);
+  });
+  return;
 }
 
 // Parse options before positional initial prompt.
@@ -214,7 +273,7 @@ function emitTurn(promptText) {
       appendRollout({ type: "token_usage_record", payload: { thread_token_usage: step2Totals } });
       appendRollout({ type: "event_msg", payload: { type: "token_count", info: { total_token_usage: step2Totals } } });
       appendRollout({ type: "event_msg", payload: { type: "task_complete", turn_id: turnId, last_agent_message: finalReply } });
-    }, 350);
+    }, promptText.includes("IGNORE_ESC") ? 6000 : 350);
     return;
   }
 
@@ -310,8 +369,12 @@ process.stdin.on("data", (chunk) => {
     startSession();
     return;
   }
-  // ESC interrupt while holding a turn
+  // ESC interrupt while holding a turn (unless IGNORE_ESC is set to test 1.5s grace reset)
   if (holdingTurnId && s === "\x1b") {
+    if (initialPrompt.includes("IGNORE_ESC")) {
+      log({ event: "esc_ignored", turnId: holdingTurnId });
+      return;
+    }
     const id = holdingTurnId;
     holdingTurnId = null;
     if (holdTimer) { clearTimeout(holdTimer); holdTimer = null; }
@@ -793,5 +856,139 @@ describe("codex-cli interactive TUI (PTY) transport", () => {
     expect(costSnap?.turn_count).toBe(1);
     expect(costSnap?.budget.exhausted).toContain("cost");
     expect(costSnap?.usage.cost.total).toBeCloseTo(0.0031, 6);
+  });
+
+  it("supports Windows ConPTY helpers, exec compatibility fallback, loopback proxy auth, and budget timeout process reset", async () => {
+    // 1. Win32 command-line quoting & ConPTY bridge C# 5 compatibility checks.
+    expect(quoteWindowsArg("")).toBe('""');
+    expect(quoteWindowsArg("simple")).toBe("simple");
+    expect(quoteWindowsArg('say "hi" \\')).toBe('"say \\"hi\\" \\\\"');
+    expect(buildWindowsCommandLine("C:\\Program Files\\Codex\\codex.exe", ["--no-alt-screen", "hello world"])).toBe(
+      '"C:\\Program Files\\Codex\\codex.exe" --no-alt-screen "hello world"',
+    );
+    expect(buildWindowsCommandLine("C:\\bin\\codex.cmd", ["--no-alt-screen", "line1\nline2"])).toBeNull();
+    expect(WINDOWS_CONPTY_BRIDGE).toContain("CreatePseudoConsole");
+    expect(WINDOWS_CONPTY_BRIDGE).toContain("JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE");
+    expect(WINDOWS_CONPTY_BRIDGE).not.toContain("Marshal.SizeOf<");
+
+    const fallbackArgs1 = buildCodexExecFallbackArgs({
+      modelId: "gpt-6.3-astra",
+      reasoningEffort: "high",
+      readOnly: true,
+      profile: "work",
+      customBaseUrl: "https://provider.example.invalid/v1",
+      hasApiKey: true,
+    });
+    expect(fallbackArgs1).toContain("exec");
+    expect(fallbackArgs1).toContain("--json");
+    expect(fallbackArgs1.at(-1)).toBe("-");
+    const fallbackArgs2 = buildCodexExecFallbackArgs({
+      modelId: "gpt-6.3-astra",
+      threadId: "01a2-thread-1",
+    });
+    expect(fallbackArgs2).toContain("resume");
+    expect(fallbackArgs2).toContain("01a2-thread-1");
+
+    // 2. Loopback proxy with explicit credentials retains apiKey / apiKeyEnv, while keyless loopback still works.
+    const proxyKey = "sk-local-proxy-secret-9999";
+    const savedProxy = await saveModelProvider(ctx(), "workspace", {
+      id: "local-proxy",
+      displayName: "Local Proxy Codex",
+      protocol: "codex-cli",
+      baseUrl: "http://127.0.0.1:8080/v1",
+      apiKey: proxyKey,
+      models: [{
+        id: "gpt-6.3-astra",
+        alias: "local-proxy/astra",
+        allowedTools: [...allowedTools],
+        pricing: { input: 2.5, output: 10, cacheRead: 0.5, cacheWrite: 0 },
+      }],
+    });
+    const proxyRow = savedProxy.providers.find((p) => p.id === "local-proxy");
+    expect(proxyRow?.credential.configured).toBe(true);
+    expect(proxyRow?.credential.keyPreview).toBe("••••••••");
+    // Re-saving same-origin without re-typing apiKey preserves stored credential.
+    const resavedProxy = await saveModelProvider(ctx(), "workspace", {
+      id: "local-proxy",
+      displayName: "Local Proxy Codex v2",
+      protocol: "codex-cli",
+      baseUrl: "http://127.0.0.1:8080/v1",
+    });
+    expect(resavedProxy.providers.find((p) => p.id === "local-proxy")?.credential.keyPreview).toBe("••••••••");
+    const proxyRegistry = loadModelRegistry(root, { globalConfigPath, env });
+    expect(proxyRegistry.getApiKey("local-proxy/astra")).toBe(proxyKey);
+
+    // Keyless non-placeholder loopback proxy also saves cleanly.
+    const keylessProxy = await saveModelProvider(ctx(), "workspace", {
+      id: "local-open",
+      displayName: "Local Open Proxy",
+      protocol: "codex-cli",
+      baseUrl: "http://127.0.0.1:8081/v1",
+      models: [{ id: "gpt-6.3-astra", alias: "local-open/astra", allowedTools: [...allowedTools] }],
+    });
+    expect(keylessProxy.providers.find((p) => p.id === "local-open")?.credential.configured).toBe(true);
+    expect(keylessProxy.providers.find((p) => p.id === "local-open")?.credential.keyPreview).toBeUndefined();
+
+    // 3. Exec compatibility fallback (used when Windows ConPTY is unavailable): multi-turn resume,
+    // isolated .agent-team/.codex, loopback proxy API key, and USD pricing.
+    const fallbackEnv = { ...env, AGENT_TEAM_CODEX_PTY_FALLBACK: "1" };
+    const fallbackRuntime = new ExternalRuntime({
+      policyText: "Follow Agent Team protocol.",
+      home: root,
+      env: fallbackEnv,
+      globalConfigPath,
+    });
+    try {
+      await fallbackRuntime.spawn(board, {
+        name: "win-fallback",
+        modelAlias: "local-proxy/astra",
+        rolePrompt: "Work cleanly.",
+        initialMessage: "First fallback turn",
+        allowedTools,
+      });
+      const fb1 = await fallbackRuntime.wait(board, { memberIds: ["ext:win-fallback"], mode: "all", timeoutSeconds: 10 });
+      const fbSnap1 = fb1.members.find((m) => m.member_id === "ext:win-fallback");
+      expect(fbSnap1?.status).toBe("idle");
+      expect(fbSnap1?.last_summary).toContain("EXEC started");
+      expect(fbSnap1?.turn_count).toBe(1);
+      expect(fbSnap1?.usage.cost.total).toBeCloseTo(0.0031, 6);
+
+      await fallbackRuntime.message(board, { memberId: "ext:win-fallback", message: "Second fallback turn" });
+      const fb2 = await fallbackRuntime.wait(board, { memberIds: ["ext:win-fallback"], mode: "all", timeoutSeconds: 10 });
+      const fbSnap2 = fb2.members.find((m) => m.member_id === "ext:win-fallback");
+      expect(fbSnap2?.status).toBe("idle");
+      expect(fbSnap2?.last_summary).toContain("EXEC resumed");
+      expect(fbSnap2?.turn_count).toBe(2);
+
+      const execCalls = readCalls().filter((c) => c.cmd === "exec" || c.cmd === "exec_resume");
+      expect(execCalls).toHaveLength(2);
+      expect(execCalls[0]?.codexApiKey).toBe(proxyKey);
+      expect(execCalls[0]?.codexHome).toBe(realpathSync(join(root, ".agent-team", ".codex")));
+      expect(execCalls[1]?.threadId).toBe(execCalls[0]?.threadId);
+    } finally {
+      await fallbackRuntime.close();
+    }
+
+    // 4. Budget cutoff grace timeout resets hung PTY so the next turn launches a fresh PTY process.
+    const callsBeforeReset = readCalls().filter((c) => c.cmd === "tui").length;
+    await runtime.spawn(board, {
+      name: "hung-budget",
+      modelAlias: "local-proxy/astra",
+      rolePrompt: "Audit.",
+      initialMessage: "IGNORE_ESC MULTI_STEP_AUDIT",
+      allowedTools,
+      maxTurns: 1,
+    });
+    const hungDone = await runtime.wait(board, { memberIds: ["ext:hung-budget"], mode: "all", timeoutSeconds: 10 });
+    expect(hungDone.members.find((m) => m.member_id === "ext:hung-budget")?.status).toBe("blocked");
+    expect(readCalls().some((c) => c.event === "esc_ignored")).toBe(true);
+
+    // Wait briefly for resetProcess() to finish killing the hung bridge, then resume via continueMember.
+    await new Promise((r) => setTimeout(r, 400));
+    await runtime.continueMember(board, "ext:hung-budget", { extraTurns: 2 });
+    const recovered = await runtime.wait(board, { memberIds: ["ext:hung-budget"], mode: "all", timeoutSeconds: 10 });
+    expect(recovered.members.find((m) => m.member_id === "ext:hung-budget")?.status).toBe("idle");
+    // A brand-new PTY process must have been spawned rather than pasting into the hung one.
+    expect(readCalls().filter((c) => c.cmd === "tui").length).toBe(callsBeforeReset + 2);
   });
 });

@@ -671,21 +671,26 @@ export function createModelSettingsPanel(root: HTMLElement, call: Call, onStateC
     } catch { return undefined; }
   }
 
+  function isCodexInheritUrl(url: URL): boolean {
+    return loopback(url.hostname) && url.port === "" && /^\/codex(?:-[a-z0-9._-]+)?\/?$/iu.test(url.pathname);
+  }
+
   function updateCredential(target: Editor): void {
     const url = currentUrl(target.baseUrl.value);
     const local = !!url && loopback(url.hostname);
+    const keylessOnly = local && (target.protocol.value !== "codex-cli" || isCodexInheritUrl(url));
     const env = target.apiKeyEnv.value.trim();
     const stored = target.existing?.credential;
     const sameOrigin = !!url && !!target.existing && url.origin === currentUrl(target.existing.baseUrl)?.origin;
-    const canClear = !local && sameOrigin && !!stored?.keyPreview;
-    if (local) target.password.value = "";
+    const canClear = !keylessOnly && sameOrigin && !!stored?.keyPreview;
+    if (keylessOnly) target.password.value = "";
     if (!canClear) target.clearKey.checked = false;
     target.clearLabel.hidden = !canClear;
     target.clearKey.disabled = !canClear;
-    target.password.disabled = local || target.clearKey.checked;
-    target.apiKeyEnv.disabled = local;
+    target.password.disabled = keylessOnly || target.clearKey.checked;
+    target.apiKeyEnv.disabled = keylessOnly;
     const validEnv = ENV_NAME.test(env);
-    bindSettingsCopy(target.password, "placeholder", () => local ? t("modelSettings.updateCredential.passwordPlaceholder")
+    bindSettingsCopy(target.password, "placeholder", () => keylessOnly ? t("modelSettings.updateCredential.passwordPlaceholder")
       : validEnv && (target.mode === "preset" || !canClear) ? t("modelSettings.updateCredential.passwordPlaceholder2", { env })
       : canClear && !target.clearKey.checked ? t("modelSettings.updateCredential.passwordPlaceholder3") : t("modelSettings.updateCredential.passwordPlaceholder4"));
     const envRows = listing?.providers.filter((provider) => provider.credential.envVar === env) ?? [];
@@ -696,7 +701,7 @@ export function createModelSettingsPanel(root: HTMLElement, call: Call, onStateC
     const envDetected = presetStatus === true || envRows.some((provider) => provider.credential.envDetected);
     bindSettingsCopy(target.credential, "textContent", () => {
       const hints: string[] = [];
-      if (local) hints.push(t("modelSettings.updateCredential.push"));
+      if (keylessOnly) hints.push(t("modelSettings.updateCredential.push"));
       else {
         if (env && !validEnv) hints.push(t("modelSettings.updateCredential.push2"));
         if (validEnv) hints.push(envDetected ? t("modelSettings.updateCredential.push3", { env })
@@ -1462,19 +1467,20 @@ export function createModelSettingsPanel(root: HTMLElement, call: Call, onStateC
       throw new FormIssue(() => t("modelSettings.requestEditor.copy5"), target.baseUrl);
     }
     const local = loopback(url.hostname);
+    const keylessOnly = local && (protocol !== "codex-cli" || isCodexInheritUrl(url));
     if (url.username || url.password || baseUrl.includes("?") || baseUrl.includes("#") || /^https?:\/\/[^/?#]*@/iu.test(baseUrl) || (!local && url.protocol !== "https:")) {
       throw new FormIssue(() => t("modelSettings.requestEditor.copy6"), target.baseUrl);
     }
-    const apiKeyEnv = local ? "" : target.apiKeyEnv.value.trim();
+    const apiKeyEnv = keylessOnly ? "" : target.apiKeyEnv.value.trim();
     if (apiKeyEnv && !ENV_NAME.test(apiKeyEnv)) throw new FormIssue(() => t("modelSettings.requestEditor.copy7"), target.apiKeyEnv);
-    const clearKey = !local && target.clearKey.checked;
+    const clearKey = !keylessOnly && target.clearKey.checked;
     const models = action === "save" ? modelPayload(target, id) : undefined;
-    const apiKey = local || clearKey ? "" : target.password.value.trim();
+    const apiKey = keylessOnly || clearKey ? "" : target.password.value.trim();
     if (apiKey.length > 4096 || !/^[\x20-\x7e\x80-\xff]*$/u.test(apiKey)) throw new FormIssue(() => t("modelSettings.requestEditor.copy8"), target.password);
     const stored = target.existing?.credential;
     const sameOrigin = target.existing && url.origin === currentUrl(target.existing.baseUrl)?.origin;
     const retainsKey = sameOrigin && !clearKey && !!stored?.keyPreview;
-    if (!local && target.existing && !sameOrigin && apiKeyEnv && apiKeyEnv.toLowerCase() === target.existing.apiKeyEnv?.toLowerCase()) {
+    if (!keylessOnly && target.existing && !sameOrigin && apiKeyEnv && apiKeyEnv.toLowerCase() === target.existing.apiKeyEnv?.toLowerCase()) {
       throw new FormIssue(() => t("modelSettings.requestEditor.copy9"), target.apiKeyEnv);
     }
     if (!local && !apiKey && !retainsKey && !apiKeyEnv) {

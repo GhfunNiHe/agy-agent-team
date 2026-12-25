@@ -3,7 +3,7 @@ import { z } from "zod";
 import { isJsonObject, type ConfigScope, type JsonObject } from "../state-files.js";
 import { isLoopbackHost, requestConfiguredJson, type ConfiguredJsonRequest } from "./configured-json.js";
 import { ConfiguredJsonError } from "./provider-diagnostic.js";
-import { assertCodexTarget, DEFAULT_ALLOWED_TOOLS, DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_TOKENS, workspaceModelGuard, MAX_CONFIG_BYTES } from "./config.js";
+import { assertCodexTarget, DEFAULT_ALLOWED_TOOLS, DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_TOKENS, isCodexInheritBaseUrl, workspaceModelGuard, MAX_CONFIG_BYTES } from "./config.js";
 import {
   canonicalBase, configFiles, credentialValue, envNameMatches, envValue, fail, managedAlias, modelSettingsFields,
   nonControlText, parseBase, parseState, readState, settingsCredentials, usableKey,
@@ -63,10 +63,26 @@ function assertPublicDraft(draft: ProviderDraft, baseUrl: string, hasSecret: (va
 
 function providerCredentials(draft: z.output<typeof draftSchema>, url: URL, previous?: StoredProvider): Credentials {
   const baseUrl = canonicalBase(url);
-  if (isLoopbackHost(url.hostname)) {
-    if (draft.protocol === "codex-cli") assertCodexTarget(baseUrl, draft);
-    return {};
+  const loopback = isLoopbackHost(url.hostname);
+  if (draft.protocol === "codex-cli") {
+    if (isCodexInheritBaseUrl(baseUrl)) {
+      assertCodexTarget(baseUrl, draft);
+      return {};
+    }
+    const sameOrigin = previous === undefined || new URL(previous.baseUrl).origin === url.origin;
+    const apiKeyEnv = draft.apiKeyEnv || undefined;
+    if (!sameOrigin && apiKeyEnv !== undefined && previous?.apiKeyEnv !== undefined
+      && envNameMatches(previous.apiKeyEnv, apiKeyEnv)) {
+      fail("Choose a different environment variable or enter a new key when changing the provider origin.");
+    }
+    const apiKey = draft.clearKey ? undefined : draft.apiKey || (sameOrigin ? previous?.apiKey : undefined);
+    assertCodexTarget(baseUrl, { apiKey, apiKeyEnv });
+    if (!loopback && apiKey === undefined && apiKeyEnv === undefined) {
+      fail("A remote model provider requires an API key or environment variable.");
+    }
+    return { ...(apiKey === undefined ? {} : { apiKey }), ...(apiKeyEnv === undefined ? {} : { apiKeyEnv }) };
   }
+  if (loopback) return {};
   const sameOrigin = previous === undefined || new URL(previous.baseUrl).origin === url.origin;
   const apiKeyEnv = draft.apiKeyEnv || undefined;
   if (!sameOrigin && apiKeyEnv !== undefined && previous?.apiKeyEnv !== undefined
@@ -74,7 +90,6 @@ function providerCredentials(draft: z.output<typeof draftSchema>, url: URL, prev
     fail("Choose a different environment variable or enter a new key when changing the provider origin.");
   }
   const apiKey = draft.clearKey ? undefined : draft.apiKey || (sameOrigin ? previous?.apiKey : undefined);
-  if (draft.protocol === "codex-cli") assertCodexTarget(baseUrl, { apiKey, apiKeyEnv });
   if (apiKey === undefined && apiKeyEnv === undefined) fail("A remote model provider requires an API key or environment variable.");
   return { ...(apiKey === undefined ? {} : { apiKey }), ...(apiKeyEnv === undefined ? {} : { apiKeyEnv }) };
 }
@@ -128,7 +143,8 @@ function providerRows(context: ProviderContext, state: State, { hasSecret, block
   for (const [id, provider] of state.providers) {
     if ([id, provider.displayName, provider.baseUrl].some(hasSecret)) continue;
     const loopback = isLoopbackHost(new URL(provider.baseUrl).hostname);
-    const apiKeyEnv = !loopback && provider.apiKeyEnv !== undefined && !hasSecret(provider.apiKeyEnv) ? provider.apiKeyEnv : undefined;
+    const keylessLoopback = loopback && (provider.protocol !== "codex-cli" || isCodexInheritBaseUrl(provider.baseUrl));
+    const apiKeyEnv = !keylessLoopback && provider.apiKeyEnv !== undefined && !hasSecret(provider.apiKeyEnv) ? provider.apiKeyEnv : undefined;
     rows.push({
       id, displayName: provider.displayName, protocol: provider.protocol, baseUrl: provider.baseUrl, apiKeyEnv,
       presetId: provider.presetId !== undefined && !hasSecret(provider.presetId) ? provider.presetId : undefined,
@@ -143,9 +159,9 @@ function providerRows(context: ProviderContext, state: State, { hasSecret, block
       }),
       credential: {
         configured: !blocked.has(provider) && (loopback || credentialValue(context, provider) !== undefined),
-        keyPreview: !loopback && provider.apiKey !== undefined ? "••••••••" : undefined,
+        keyPreview: !keylessLoopback && provider.apiKey !== undefined ? "••••••••" : undefined,
         envVar: apiKeyEnv,
-        envDetected: !blocked.has(provider) && !loopback && usableKey(envValue(context, provider.apiKeyEnv)) !== undefined,
+        envDetected: !blocked.has(provider) && !keylessLoopback && usableKey(envValue(context, provider.apiKeyEnv)) !== undefined,
       },
     });
   }
