@@ -323,4 +323,90 @@ describe("quick tool preset buttons in the live model editor (R21)", () => {
     expect(secondModel.allowedTools).toEqual([...helpers.READ_ONLY_TOOLS]);
     panel.dispose();
   });
+
+  it("shows per-provider codexProfile control only in custom mode for codex-cli providers and persists it", async () => {
+    const doc = new MiniDoc();
+    const root = new MiniNode("div", doc);
+    const savedPayloads: Array<Record<string, unknown>> = [];
+    const listingFixture = {
+      legacyCount: 0,
+      presets: [],
+      providers: [
+        {
+          id: "http-demo",
+          displayName: "HTTP Demo",
+          protocol: "openai-completions",
+          baseUrl: "https://example.invalid/v1",
+          models: [{ id: "m1", alias: "http-demo/m1", allowedTools: ["read_file"] }],
+          credential: { configured: true, keyPreview: "••••••••", envDetected: false },
+        },
+        {
+          id: "custom-codex",
+          displayName: "Custom Codex",
+          protocol: "codex-cli",
+          baseUrl: "http://127.0.0.1/codex-cli",
+          models: [{ id: "default", alias: "custom-codex/default", allowedTools: ["read_file"] }],
+          credential: { configured: true, envDetected: false },
+        },
+      ],
+    };
+    const vmCtx = createContext({
+      document: doc,
+      Element: MiniNode,
+      HTMLElement: MiniNode,
+      AbortController,
+      URL,
+      window: {
+        matchMedia: () => ({ matches: true, addEventListener() {}, removeEventListener() {} }),
+        devicePixelRatio: 1,
+        visualViewport: { scale: 1, addEventListener() {}, removeEventListener() {} },
+      },
+    });
+    const parseInVm = new Script("(text) => JSON.parse(text)").runInContext(vmCtx) as (text: string) => Record<string, unknown>;
+    const panelApi = new Script(bundleText + "\nModelSettings;").runInContext(vmCtx) as Helpers;
+
+    const call = vi.fn(async (name: string, args: Record<string, unknown>) => {
+      if (name === "team_ui_models_list") return parseInVm(JSON.stringify(listingFixture));
+      if (name === "team_ui_models_save") {
+        savedPayloads.push(JSON.parse(JSON.stringify(args)) as Record<string, unknown>);
+        return parseInVm(JSON.stringify(listingFixture));
+      }
+      return parseInVm("{}");
+    });
+
+    const panel = panelApi.createModelSettingsPanel(root, call);
+    panel.update("global", true, "ctx-codex");
+    for (let i = 0; i < 6; i += 1) await setImmediate();
+
+    // HTTP provider keeps Codex controls hidden.
+    const editBtns = root.querySelectorAll("button").filter((b) => b.dataset.action === "edit-provider");
+    expect(editBtns).toHaveLength(2);
+    editBtns[0]!.click();
+    expect(root.querySelector(".ms-codex-fields")?.hidden).toBe(true);
+    root.querySelectorAll("button").find((b) => b.textContent === "取消")!.click();
+
+    // Custom Codex provider shows codexProfile control alongside displayName and saves changes.
+    root.querySelectorAll("button").filter((b) => b.dataset.action === "edit-provider")[1]!.click();
+    expect(root.querySelector(".ms-codex-fields")?.hidden).toBe(false);
+    expect(panel.isDirty()).toBe(false);
+
+    const nameInput = root.querySelectorAll("input").find((i) => (i as unknown as { name?: string }).name === "displayName")!;
+    const profileInput = root.querySelectorAll("input").find((i) => (i as unknown as { name?: string }).name === "codexProfile")!;
+    nameInput.value = "My Codex Provider";
+    nameInput.dispatch("input");
+    profileInput.value = "work";
+    profileInput.dispatch("input");
+    expect(panel.isDirty()).toBe(true);
+
+    root.querySelectorAll("button").find((b) => b.dataset.action === "save")!.click();
+    for (let i = 0; i < 6; i += 1) await setImmediate();
+    expect(savedPayloads).toHaveLength(1);
+    expect(savedPayloads[0]!.draft).toMatchObject({
+      id: "custom-codex",
+      displayName: "My Codex Provider",
+      protocol: "codex-cli",
+      codexProfile: "work",
+    });
+    panel.dispose();
+  });
 });

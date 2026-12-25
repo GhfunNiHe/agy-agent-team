@@ -75,6 +75,12 @@ export type TurnReasoningEffort = (typeof TURN_REASONING_EFFORTS)[number];
  * actually supports.
  */
 export type ReasoningEffort = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+export const CODEX_TRANSPORTS = ["exec", "app-server"] as const;
+export type CodexTransport = (typeof CODEX_TRANSPORTS)[number];
+export const CODEX_PROFILE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u;
+export function isCodexProfile(value: unknown): value is string {
+  return typeof value === "string" && CODEX_PROFILE_PATTERN.test(value) && !value.includes("..");
+}
 
 /** A fully resolved, credential-free model entry. */
 export interface ExternalModelConfig {
@@ -84,6 +90,8 @@ export interface ExternalModelConfig {
   readonly baseUrl: string;
   readonly modelId: string;
   readonly reasoningEffort?: ReasoningEffort;
+  readonly codexTransport?: CodexTransport;
+  readonly codexProfile?: string;
   readonly contextWindow: number;
   readonly maxTokens: number;
   readonly maxTurns: number;
@@ -198,6 +206,8 @@ const ENTRY_FIELDS: ReadonlySet<string> = new Set([
   "apiKeyEnv",
   "apiKey",
   "reasoningEffort",
+  "codexTransport",
+  "codexProfile",
   "contextWindow",
   "maxTokens",
   "maxTurns",
@@ -543,9 +553,27 @@ export function readEnvValue(env: NodeJS.ProcessEnv, name: string): string | und
   return undefined;
 }
 
-export function assertCodexTarget(hostname: string, credentials: { apiKey?: unknown; apiKeyEnv?: unknown }): void {
-  if (!isLoopbackHost(hostname) || credentials.apiKey !== undefined || credentials.apiKeyEnv !== undefined) {
-    fail("codex-cli requires a loopback baseUrl without apiKey or apiKeyEnv", { field: "protocol" });
+export function isCodexInheritBaseUrl(baseUrl: string): boolean {
+  try {
+    const url = new URL(baseUrl);
+    return isLoopbackHost(url.hostname) && url.port === "" && /^\/codex(?:-[a-z0-9._-]+)?\/?$/iu.test(url.pathname);
+  } catch {
+    return false;
+  }
+}
+
+export function assertCodexTarget(baseUrl: string, credentials: { apiKey?: unknown; apiKeyEnv?: unknown }): void {
+  const url = new URL(baseUrl);
+  const hasKey = credentials.apiKey !== undefined && credentials.apiKey !== "";
+  const hasEnv = credentials.apiKeyEnv !== undefined && credentials.apiKeyEnv !== "";
+  if (isCodexInheritBaseUrl(baseUrl)) {
+    if (hasKey || hasEnv) {
+      fail("codex-cli local config placeholder requires no apiKey or apiKeyEnv", { field: "protocol" });
+    }
+    return;
+  }
+  if (!isLoopbackHost(url.hostname) && !hasKey && !hasEnv) {
+    fail("codex-cli remote baseUrl requires an API key or environment variable", { field: "protocol" });
   }
 }
 
@@ -707,7 +735,7 @@ function parseEntry(
   const protocol = protocolValue as ExternalProtocol;
 
   const { baseUrl, origin } = normalizeBaseUrl(raw.baseUrl, where);
-  if (protocol === "codex-cli") assertCodexTarget(new URL(baseUrl).hostname, raw);
+  if (protocol === "codex-cli") assertCodexTarget(baseUrl, raw);
   const modelId = normalizeModelId(raw.modelId, where);
 
   let apiKeyEnv: string | undefined;
@@ -755,6 +783,34 @@ function parseEntry(
     reasoningEffort = raw.reasoningEffort as ReasoningEffort;
   }
 
+  let codexTransport: CodexTransport | undefined;
+  if (raw.codexTransport !== undefined) {
+    if (protocol !== "codex-cli") {
+      fail(`${where}: codexTransport is only valid for the codex-cli protocol`, { field: "codexTransport", alias_index: index });
+    }
+    if (typeof raw.codexTransport !== "string" || !(CODEX_TRANSPORTS as readonly string[]).includes(raw.codexTransport)) {
+      fail(`${where}: codexTransport must be one of ${CODEX_TRANSPORTS.join(", ")}`, {
+        field: "codexTransport",
+        alias_index: index,
+      });
+    }
+    codexTransport = raw.codexTransport as CodexTransport;
+  }
+
+  let codexProfile: string | undefined;
+  if (raw.codexProfile !== undefined) {
+    if (protocol !== "codex-cli") {
+      fail(`${where}: codexProfile is only valid for the codex-cli protocol`, { field: "codexProfile", alias_index: index });
+    }
+    if (typeof raw.codexProfile !== "string" || !isCodexProfile(raw.codexProfile.trim())) {
+      fail(`${where}: codexProfile must be a valid Codex profile name`, {
+        field: "codexProfile",
+        alias_index: index,
+      });
+    }
+    codexProfile = raw.codexProfile.trim();
+  }
+
   const contextWindow =
     raw.contextWindow === undefined
       ? DEFAULT_CONTEXT_WINDOW
@@ -781,6 +837,8 @@ function parseEntry(
     baseUrl,
     modelId,
     reasoningEffort,
+    ...(codexTransport === undefined ? {} : { codexTransport }),
+    ...(codexProfile === undefined ? {} : { codexProfile }),
     contextWindow,
     maxTokens,
     maxTurns,
@@ -983,6 +1041,7 @@ function assertNoCredentialInIdentity(entry: ParsedEntry, redact: Redactor): voi
     ["alias", config.alias],
     ["modelId", config.modelId],
     ["baseUrl", config.baseUrl],
+    ...(config.codexProfile === undefined ? [] : [["codexProfile", config.codexProfile] as const]),
   ];
   for (const [field, value] of fields) {
     if (redact(value) === value) continue;
@@ -1109,7 +1168,7 @@ function providerCredentials(document: unknown): { secrets: string[]; envNames: 
     if (!isPlainObject(provider)) continue;
     if (provider.protocol === "codex-cli") {
       const { baseUrl } = normalizeBaseUrl(provider.baseUrl, "Codex CLI provider");
-      assertCodexTarget(new URL(baseUrl).hostname, provider);
+      assertCodexTarget(baseUrl, provider);
     }
     for (const field of PROVIDER_CREDENTIAL_FIELDS) {
       const value = provider[field];

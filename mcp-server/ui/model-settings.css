@@ -134,12 +134,13 @@
   color: var(--ink);
 }
 .ms-panel .ms-mode-fixed { color: var(--muted); font-size: 11.5px; }
-.ms-panel :is(.ms-source-primary, .ms-provider-advanced-fields, .ms-field-grid) {
+.ms-panel :is(.ms-source-primary, .ms-provider-advanced-fields, .ms-codex-fields, .ms-field-grid) {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 8px;
   min-inline-size: 0;
 }
+.ms-panel .ms-codex-fields[hidden] { display: none; }
 .ms-panel .ms-source-primary > .ms-auth-hint { margin-block-start: -4px; }
 @container (min-width: 520px) {
   .ms-panel .ms-field-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }

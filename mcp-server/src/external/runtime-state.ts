@@ -8,6 +8,7 @@ import type { RuntimePolicy } from "../runtime-policy.js";
 import type { TaskBoard } from "../task-board.js";
 import { TeamError } from "../types.js";
 import { redactValue } from "./config.js";
+import type { CodexTuiSession } from "./codex-tui-session.js";
 import type { ExternalModelConfig, ExternalProtocol, ModelRegistry, Redactor, ReasoningEffort, TurnReasoningEffort, WorkspaceToolName } from "./config.js";
 import type { KillResult, MemberNotice, WakeDispatchFailure } from "./runtime-contracts.js";
 import { errorCodeOf, fsFailure, runtimeError, sanitizeUnexpected, unsafeStateError } from "./runtime-errors.js";
@@ -110,6 +111,9 @@ export interface MemberRecord {
   /** Provider stream bound to the current model's credential. */
   streamFn: StreamFn;
   codexThreadId?: string;
+  codexSession?: CodexTuiSession;
+  /** Number of Codex internal model round-trips already metered live during the active streamFn call. */
+  codexTurnMeteredSteps?: number;
   readonly rolePrompt: string;
   readonly initialMessage: string;
   readonly renderedReview?: true;

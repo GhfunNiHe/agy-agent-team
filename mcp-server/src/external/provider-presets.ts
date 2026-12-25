@@ -117,7 +117,6 @@ const DEFINITIONS = [
   ["openrouter", "OpenRouter", GATEWAY, COMPLETIONS, "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", "openrouter"],
   ["vercel-ai-gateway", "Vercel AI Gateway", GATEWAY, COMPLETIONS, "https://ai-gateway.vercel.sh/v1", "AI_GATEWAY_API_KEY", "vercel-ai-gateway"],
   ["cloudflare-ai-gateway", "Cloudflare AI Gateway", GATEWAY, COMPLETIONS, "https://gateway.ai.cloudflare.com/v1/<account>/<gateway>/compat", "CLOUDFLARE_API_TOKEN", "cloudflare-ai-gateway"],
-  ["codex-cli", "Codex CLI (本地订阅)", LOCAL, "codex-cli", "http://127.0.0.1/codex-cli"],
   ["ollama", "Ollama (本地)", LOCAL, COMPLETIONS, "http://127.0.0.1:11434/v1"],
   ["lmstudio", "LM Studio (本地)", LOCAL, COMPLETIONS, "http://127.0.0.1:1234/v1"],
   ["vllm", "vLLM (本地)", LOCAL, COMPLETIONS, "http://127.0.0.1:8000/v1"],
@@ -173,7 +172,6 @@ const DISPLAY_NAME_KEYS: Readonly<Partial<Record<string, string>>> = {
   "qianfan": "backend.providerPreset.displayName.qianfan",
   "stepfun": "backend.providerPreset.displayName.stepfun",
   "hunyuan": "backend.providerPreset.displayName.hunyuan",
-  "codex-cli": "backend.providerPreset.displayName.codex-cli",
   "ollama": "backend.providerPreset.displayName.ollama",
   "lmstudio": "backend.providerPreset.displayName.lmstudio",
   "vllm": "backend.providerPreset.displayName.vllm",
@@ -184,7 +182,7 @@ let cachedPresets: ProviderPreset[] | undefined;
 export function getProviderPresets(): ProviderPreset[] {
   cachedPresets ??= DEFINITIONS.map(([id, displayName, category, protocol, baseUrl, apiKeyEnv, piProvider]) => ({
     id, displayName, category, protocol, baseUrl, apiKeyEnv,
-    models: protocol === "codex-cli" ? codexCliModels() : piModels(piProvider),
+    models: piModels(piProvider),
   }));
   return cachedPresets.map((preset) => {
     const displayNameKey = DISPLAY_NAME_KEYS[preset.id];

@@ -3,7 +3,7 @@ import type { RedactionRuleObserver } from "./redaction-shapes.js";
 import { z } from "zod";
 import { ConfigFiles, isJsonObject, type ConfigScope, type JsonObject } from "../state-files.js";
 import { TeamError } from "../types.js";
-import { assertCodexTarget, DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_TOKENS, isModelAlias, WORKSPACE_TOOL_NAMES, workspaceModelGuard, type ExternalProtocol, type Redactor } from "./config.js";
+import { assertCodexTarget, CODEX_TRANSPORTS, DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_TOKENS, isCodexProfile, isModelAlias, WORKSPACE_TOOL_NAMES, workspaceModelGuard, type ExternalProtocol, type Redactor } from "./config.js";
 import { isLoopbackHost, parseConfiguredEndpoint } from "./configured-json.js";
 
 // On-disk validation limits; do not import the preset catalog to read credentials.
@@ -86,6 +86,8 @@ function createModelFields() {
     protocol: z.enum(PROVIDER_PROTOCOLS),
     baseUrl: nonControlText(MAX_BASE_URL_LENGTH),
     presetId: z.string().regex(PROVIDER_ID).optional(),
+    codexTransport: z.enum(CODEX_TRANSPORTS).optional(),
+    codexProfile: z.string().trim().max(64).refine((s) => s === "" || isCodexProfile(s)).transform((s) => s || undefined).optional(),
   };
   return { tuning, modelId, metadataFields };
 }
@@ -110,6 +112,8 @@ function createStoredSchemas() {
     protocol: z.enum(["openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai", "codex-cli"]),
     baseUrl: metadataFields.baseUrl,
     modelId,
+    codexTransport: metadataFields.codexTransport,
+    codexProfile: metadataFields.codexProfile,
     ...storedCredentials,
     ...tuning,
   });
@@ -173,7 +177,8 @@ export function parseState(value: JsonObject): State {
     const model = parsed.data;
     // Support the existing registry shape and its optional defaults.
     const url = parseBase(model.baseUrl);
-    if (model.protocol === "codex-cli") assertCodexTarget(url.hostname, model);
+    if (model.protocol === "codex-cli") assertCodexTarget(canonicalBase(url), model);
+    else if (model.codexTransport !== undefined || model.codexProfile !== undefined) return malformed();
     if ((!isLoopbackHost(url.hostname) && model.apiKey === undefined && model.apiKeyEnv === undefined)
       || (model.maxTokens ?? DEFAULT_MAX_TOKENS) > (model.contextWindow ?? DEFAULT_CONTEXT_WINDOW)) return malformed();
     models.set(alias, { ...model, baseUrl: canonicalBase(url) });
@@ -186,13 +191,15 @@ export function parseState(value: JsonObject): State {
     if (!PROVIDER_ID.test(id) || !parsed.success) return malformed();
     const provider = parsed.data;
     const url = parseBase(provider.baseUrl);
-    if (provider.protocol === "codex-cli") assertCodexTarget(url.hostname, provider);
+    if (provider.protocol === "codex-cli") assertCodexTarget(canonicalBase(url), provider);
+    else if (provider.codexTransport !== undefined || provider.codexProfile !== undefined) return malformed();
     const baseUrl = canonicalBase(url);
     if (!isLoopbackHost(url.hostname) && provider.apiKey === undefined && provider.apiKeyEnv === undefined) return malformed();
     for (const alias of provider.aliases) {
       const model = models.get(alias);
       if (owners.has(alias) || model === undefined || model.protocol !== LEGACY_PROTOCOLS[provider.protocol]
-        || model.baseUrl !== baseUrl || model.apiKey !== provider.apiKey || model.apiKeyEnv !== provider.apiKeyEnv) return malformed();
+        || model.baseUrl !== baseUrl || model.apiKey !== provider.apiKey || model.apiKeyEnv !== provider.apiKeyEnv
+        || model.codexTransport !== provider.codexTransport || model.codexProfile !== provider.codexProfile) return malformed();
       owners.set(alias, id);
     }
     providers.set(id, { ...provider, baseUrl });

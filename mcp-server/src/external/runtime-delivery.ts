@@ -180,6 +180,32 @@ export class RuntimeDelivery {
         turn_count: record.turnCount,
       };
     }
+    if (record.codexSession?.canSteer()) {
+      const steered = await record.codexSession.steer(redacted);
+      if (steered) {
+        steering.effort.delete(message);
+        this.releaseQueueSlot(record, message);
+        record.transcriptDiverged = true;
+        record.transcript.appendStep(message);
+        record.updatedAt = Date.now();
+        record.runFile?.append({
+          ts: nowIso(),
+          member_id: memberId,
+          event: "steer",
+          delivery: "queued_steering",
+          mode: "codex_tui_steer",
+          turn_count: record.turnCount,
+        });
+        const noted = this.noteMessage(record, source);
+        if (source !== "lead") await noted;
+        return {
+          member_id: memberId,
+          delivery: "queued_steering",
+          status: "running",
+          turn_count: record.turnCount,
+        };
+      }
+    }
     steering.queued.add(message);
     agent.steer(message);
     record.runFile?.append({

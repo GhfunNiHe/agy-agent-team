@@ -47,11 +47,14 @@ function otherScope(scope: ConfigScope): ConfigScope {
 function parseDraft(raw: unknown): z.output<typeof draftSchema> {
   const result = draftSchema.safeParse(raw);
   if (!result.success || (result.data.clearKey && result.data.apiKey)) fail("Invalid model provider settings.");
+  if (result.data.protocol !== "codex-cli" && (result.data.codexTransport !== undefined || result.data.codexProfile !== undefined)) {
+    fail("Codex CLI settings are only valid for the codex-cli protocol.");
+  }
   return result.data;
 }
 
 function assertPublicDraft(draft: ProviderDraft, baseUrl: string, hasSecret: (value: string) => boolean): void {
-  const publicText = [draft.id, draft.displayName, draft.baseUrl, baseUrl, draft.apiKeyEnv, draft.presetId,
+  const publicText = [draft.id, draft.displayName, draft.baseUrl, baseUrl, draft.apiKeyEnv, draft.presetId, draft.codexProfile,
     ...(draft.models ?? []).flatMap((model) => [model.id, model.alias])];
   if (publicText.some((value) => value !== undefined && hasSecret(value))) {
     fail("Do not include credentials in provider URLs, names, model IDs, aliases, or other public fields.");
@@ -59,8 +62,11 @@ function assertPublicDraft(draft: ProviderDraft, baseUrl: string, hasSecret: (va
 }
 
 function providerCredentials(draft: z.output<typeof draftSchema>, url: URL, previous?: StoredProvider): Credentials {
-  if (draft.protocol === "codex-cli") assertCodexTarget(url.hostname, draft);
-  if (isLoopbackHost(url.hostname)) return {};
+  const baseUrl = canonicalBase(url);
+  if (isLoopbackHost(url.hostname)) {
+    if (draft.protocol === "codex-cli") assertCodexTarget(baseUrl, draft);
+    return {};
+  }
   const sameOrigin = previous === undefined || new URL(previous.baseUrl).origin === url.origin;
   const apiKeyEnv = draft.apiKeyEnv || undefined;
   if (!sameOrigin && apiKeyEnv !== undefined && previous?.apiKeyEnv !== undefined
@@ -68,6 +74,7 @@ function providerCredentials(draft: z.output<typeof draftSchema>, url: URL, prev
     fail("Choose a different environment variable or enter a new key when changing the provider origin.");
   }
   const apiKey = draft.clearKey ? undefined : draft.apiKey || (sameOrigin ? previous?.apiKey : undefined);
+  if (draft.protocol === "codex-cli") assertCodexTarget(baseUrl, { apiKey, apiKeyEnv });
   if (apiKey === undefined && apiKeyEnv === undefined) fail("A remote model provider requires an API key or environment variable.");
   return { ...(apiKey === undefined ? {} : { apiKey }), ...(apiKeyEnv === undefined ? {} : { apiKeyEnv }) };
 }
@@ -125,6 +132,7 @@ function providerRows(context: ProviderContext, state: State, { hasSecret, block
     rows.push({
       id, displayName: provider.displayName, protocol: provider.protocol, baseUrl: provider.baseUrl, apiKeyEnv,
       presetId: provider.presetId !== undefined && !hasSecret(provider.presetId) ? provider.presetId : undefined,
+      ...(provider.codexProfile !== undefined && !hasSecret(provider.codexProfile) ? { codexProfile: provider.codexProfile } : {}),
       models: provider.aliases.flatMap((alias) => {
         const model = state.models.get(alias);
         if (!model || hasSecret(alias) || hasSecret(model.modelId)) return [];
@@ -200,6 +208,7 @@ export async function saveModelProvider(context: ProviderContext, scope: ConfigS
       aliases.push(alias);
       state.rawModels.set(alias, {
         protocol: LEGACY_PROTOCOLS[draft.protocol], baseUrl, modelId: model.id, ...credentials,
+        ...(draft.codexProfile === undefined ? {} : { codexProfile: draft.codexProfile }),
         // Persist only explicitly provided tuning. Omitted maxTurns must stay omitted
         // (config.ts marks it maxTurnsExplicit otherwise and the model stops inheriting
         // runtimePolicy.defaultMaxTurns). maxTokens is only materialized when the
@@ -217,6 +226,7 @@ export async function saveModelProvider(context: ProviderContext, scope: ConfigS
     if (previous === undefined && state.providers.size >= MAX_PROVIDERS) fail("Too many providers are configured in this settings scope.");
     state.providers.set(draft.id, {
       displayName: draft.displayName, protocol: draft.protocol, baseUrl, presetId: draft.presetId, ...credentials, aliases,
+      ...(draft.codexProfile === undefined ? {} : { codexProfile: draft.codexProfile }),
     });
     return documentFrom(state);
   });
@@ -310,7 +320,11 @@ export async function discoverModelProvider(
   };
   cancelled();
   if (draft.protocol === "codex-cli") {
-    await probeCodexBinary(context.env ?? process.env, signal);
+    await probeCodexBinary(context.env ?? process.env, signal, {
+      workspaceRoot: context.workspaceRoot,
+      home: context.home,
+    });
+    cancelled();
     return { models: codexCliModels() };
   }
   try {

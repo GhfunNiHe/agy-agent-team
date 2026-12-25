@@ -2,6 +2,7 @@ import type { AgentMessage, AgentTurnContext, AgentTurnDecision, StreamFn } from
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import type { Api, AssistantMessage, AssistantMessageEventStream, Model, TextContent, Usage } from "@earendil-works/pi-ai";
 import type { ActivityState } from "../activity.js";
+import { isCodexInheritBaseUrl } from "./config.js";
 import { compactConversation, computeCompactionThreshold, estimateTranscriptTokens, isContextOverflowError } from "./compaction.js";
 import type { ContinueMemberOptions } from "./runtime-contracts.js";
 import type { RuntimeDelivery } from "./runtime-delivery.js";
@@ -226,7 +227,9 @@ export class RuntimeMetering {
     addUsage(source.promptUsage, usage);
     const bucket = this.usageBucket(record, source.modelAlias, source.protocol);
     addUsage(bucket.usage, usage);
-    if (source.protocol === "codex-cli") return;
+    if (source.protocol === "codex-cli" && isCodexInheritBaseUrl(source.config.baseUrl) && source.config.pricing === undefined) {
+      return;
+    }
     const input = nonNegativeFiniteNumber(usage.input);
     const output = nonNegativeFiniteNumber(usage.output);
     const cacheRead = usage.cacheRead === undefined ? 0 : nonNegativeFiniteNumber(usage.cacheRead);
@@ -281,8 +284,98 @@ export class RuntimeMetering {
     return `${BUDGET_REASON}: ${statuses.map((status) => budgetBlockerHint(status)).join("; ")}`;
   }
 
+  /**
+   * Real-time per-step metering for interactive Codex TUI sessions.
+   * Each internal Codex LLM round-trip updates lifetime/prompt usage, USD cost,
+   * turn counts, request counts, and live activity immediately — and returns true
+   * when any configured budget ceiling (turns, tokens, USD cost) is exhausted so
+   * the session can send ESC and pause mid-turn instead of running unbounded.
+   */
+  noteCodexStep(record: MemberRecord, usage: Usage, sawTool: boolean): boolean {
+    record.codexTurnMeteredSteps = (record.codexTurnMeteredSteps ?? 0) + 1;
+    record.turnCount += 1;
+    record.turnsThisPrompt += 1;
+    if (record.codexTurnMeteredSteps > 1) {
+      this.noteModelRequest(record);
+    }
+    this.noteModelUsage(record, usage);
+    record.updatedAt = Date.now();
+    record.runFile?.append({
+      ts: nowIso(),
+      member_id: record.memberId,
+      event: "turn",
+      turn: record.turnCount,
+      prompt_turn: record.turnsThisPrompt,
+      model_alias: record.modelAlias,
+      protocol: record.protocol,
+      stop_reason: sawTool ? "toolUse" : "stop",
+      tool_calls: sawTool ? 1 : 0,
+      tool_results: sawTool ? 1 : 0,
+      prompt_total_tokens: record.promptUsage.totalTokens,
+      prompt_cost_usd: record.promptUsage.costTotal,
+      prompt_cost_estimable: !record.costUnmeasurable,
+      cumulative_total_tokens: record.usage.totalTokens,
+      cumulative_cost_usd: record.usage.costTotal,
+      cumulative_cost_estimable: costEstimable(record),
+      total_tokens: record.usage.totalTokens,
+      cost_usd: record.promptUsage.costTotal,
+    });
+    this.deps.markDirty(record.state);
+    this.deps.scheduleActivity(record.state);
+    if (record.killed) return true;
+    if (budgetExceededByUsage(record)) {
+      this.markBudgetReached(record);
+      return true;
+    }
+    if (budgetExceededByTurns(record)) {
+      if (!record.turnLimitNoted) {
+        record.turnLimitNoted = true;
+        record.runFile?.append({
+          ts: nowIso(),
+          member_id: record.memberId,
+          event: "turn_limit",
+          max_turns: record.maxTurns,
+          prompt_turn_limit: record.promptTurnLimit,
+          turns: record.turnsThisPrompt,
+        });
+      }
+      if (sawTool || record.turnsThisPrompt > record.promptTurnLimit) {
+        this.markBudgetReached(record);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** Mid-turn guard when Codex starts another tool step after already spending its turn budget. */
+  checkCodexBudgetBeforeTool(record: MemberRecord): boolean {
+    if (record.killed) return true;
+    if (budgetExceededByUsage(record) || budgetExceededByTurns(record)) {
+      this.markBudgetReached(record);
+      this.deps.markDirty(record.state);
+      this.deps.scheduleActivity(record.state);
+      return true;
+    }
+    return false;
+  }
+
   /** Per-turn hook: counts turns, accumulates usage and enforces the per-prompt bound. */
   finishTurn(record: MemberRecord, turn: AgentTurnContext): AgentTurnDecision | undefined {
+    if (record.protocol === "codex-cli" && (record.codexTurnMeteredSteps ?? 0) > 0) {
+      record.codexTurnMeteredSteps = 0;
+      const tail = turn.message.usage;
+      if (tail !== undefined && (tail.totalTokens > 0 || (tail.cacheWrite ?? 0) > 0 || (tail.cost?.total ?? 0) > 0)) {
+        this.noteModelUsage(record, tail);
+      }
+      record.updatedAt = Date.now();
+      this.deps.markDirty(record.state);
+      if (record.killed || record.budgetReached) return { action: "end" };
+      if (budgetExceededByUsage(record)) {
+        this.markBudgetReached(record);
+        return { action: "end" };
+      }
+      return undefined;
+    }
     record.turnCount += 1;
     record.turnsThisPrompt += 1;
     this.noteModelUsage(record, turn.message.usage);
@@ -400,6 +493,9 @@ export class RuntimeMetering {
           return errorStream(model, "Review rework exceeds the remaining prompt budget.");
         }
         this.noteModelRequest(record);
+        if (record.protocol === "codex-cli") {
+          record.codexTurnMeteredSteps = 0;
+        }
         const result = inner(model, sanitized, record.maxTotalTokens === undefined && record.maxCostUsd === undefined
           ? options : { ...options, maxTokens: Math.max(1, Math.floor(output)) });
         return Promise.resolve(result).catch((error: unknown) => errorStream(model, redact(errorMessageOf(error))));

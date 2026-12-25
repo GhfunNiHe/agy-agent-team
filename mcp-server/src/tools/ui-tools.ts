@@ -9,7 +9,7 @@ import { decideUiPlan, readApproval, reviewUiTask, saveApproval, uiPlanDecideArg
 import { archiveBoard, isBoardArchived, isTempWorkspacePath, pickPreferredBoard, readActiveWorkspace, recentBoards, rememberActiveWorkspace, rememberBoard, sameWorkspace, scanWorkspaceBoards, type AvailableBoard } from '../ui/board-recovery.js';
 import type { TaskBoard } from '../task-board.js';
 import { normalizeBoardId, TeamError } from '../types.js';
-import { MAX_MODEL_ALIAS_LENGTH, WORKSPACE_TOOL_NAMES } from '../external/config.js';
+import { CODEX_TRANSPORTS, MAX_MODEL_ALIAS_LENGTH, WORKSPACE_TOOL_NAMES } from '../external/config.js';
 import { PROVIDER_PROTOCOLS } from '../external/provider-presets.js';
 import { memberCapability, replaceMemberContinuationEvidence, replaceMemberRuntimeEvidence, type MemberCapabilitySource } from '../external/member-capabilities.js';
 import { REDACTED, type Redactor } from '../external/redaction-shapes.js';
@@ -110,6 +110,8 @@ const uiModelDraft = z.strictObject({
   protocol: z.enum(PROVIDER_PROTOCOLS),
   baseUrl: z.string().min(1).max(4096), apiKeyEnv: uiKeyEnv, apiKey: uiWriteOnlyKey,
   clearKey: z.boolean().optional(), presetId: uiSettingsId.optional(),
+  codexTransport: z.enum(CODEX_TRANSPORTS).optional(),
+  codexProfile: z.string().max(64).optional(),
   models: z.array(z.strictObject({
     id: z.string().min(1).max(200), alias: z.string().max(MAX_MODEL_ALIAS_LENGTH).optional(),
     contextWindow: z.int().min(1).max(10_000_000).optional(), maxTokens: z.int().min(1).max(1_000_000).optional(),

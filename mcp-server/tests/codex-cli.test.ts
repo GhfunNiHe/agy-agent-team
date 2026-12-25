@@ -1,168 +1,400 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { createAssistantMessageEventStream, normalizeContext, type Message } from "@earendil-works/pi-ai";
-import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { buildCodexChildEnv, buildCodexCliArgs, createCodexStreamFn, resolveCodexBinary } from "../src/external/codex-cli-adapter.js";
-import { loadModelRegistry } from "../src/external/config.js";
-import { createExternalModel } from "../src/external/model-factory.js";
 import {
-  discoverModelProvider, listModelProviders, saveModelProvider, testModelProvider, type ProviderDraft,
+  buildCodexChildEnv,
+  ensureIsolatedCodexHome,
+  resolveCodexBinary,
+  resolveWorkspaceCodexHome,
+} from "../src/external/codex-cli-adapter.js";
+import { buildCodexTuiArgs } from "../src/external/codex-tui-session.js";
+import { loadModelRegistry } from "../src/external/config.js";
+import { codexCliModels } from "../src/external/provider-presets.js";
+import {
+  discoverModelProvider,
+  listModelProviders,
+  saveModelProvider,
+  testModelProvider,
+  type ProviderDraft,
 } from "../src/external/provider-settings.js";
 import { ExternalRuntime } from "../src/external/runtime.js";
-import { MemberTranscript } from "../src/external/runtime-state.js";
 import { TaskBoard } from "../src/task-board.js";
-import { createToolContext } from "../src/tools/context.js";
-import { registerUiTools } from "../src/tools/ui-tools.js";
 
-const stub = String.raw`
+/**
+ * Fake interactive `codex` CLI stub that runs inside our real Python3 PTY bridge,
+ * optionally prints a trust prompt, writes structured `rollout-*.jsonl` events under
+ * `$CODEX_HOME/sessions/YYYY/MM/DD/`, reads subsequent turns via bracketed paste on
+ * stdin, handles mid-turn steering, and handles ESC (`\x1b`) interrupts cleanly.
+ */
+const tuiStub = String.raw`
 const fs = require("node:fs");
 const path = require("node:path");
-const args = process.argv.slice(2);
-const log = (data) => fs.appendFileSync(path.join(__dirname, "calls.jsonl"), JSON.stringify({ ...data, env: process.env }) + "\n");
-if (args[0] === "--version") {
-  log({ args });
-  console.log("codex-cli 1.0.0");
-  process.exit(fs.existsSync(path.join(__dirname, "fail-version")) ? 1 : 0);
+const crypto = require("node:crypto");
+
+const argv = process.argv.slice(2);
+const logFile = path.join(__dirname, "tui-calls.jsonl");
+const log = (entry) => fs.appendFileSync(logFile, JSON.stringify(entry) + "\n");
+
+if (argv[0] === "--version") {
+  if (fs.existsSync(path.join(__dirname, "fail-version"))) process.exit(1);
+  log({ cmd: "--version", codexHome: process.env.CODEX_HOME || null, envKeys: Object.keys(process.env) });
+  console.log("codex-cli 0.180.0");
+  process.exit(0);
 }
-const input = fs.readFileSync(0, "utf8");
-const emit = row => console.log(JSON.stringify(row));
-const item = (type, data = {}, phase = "completed") => emit({ type: "item." + phase, item: { type, ...data } });
-if (input.endsWith("hang")) {
-  const child = require("node:child_process").spawn(process.execPath, ["-e", "setTimeout(()=>{}, 15000)"], { stdio: "ignore" });
-  log({ args, input, pid: process.pid, child: child.pid });
-  emit({ type: "thread.started", thread_id: "thread-42" });
-  item("command_execution", {}, "started");
-  setTimeout(() => process.exit(1), 15000);
-  return;
+
+// Parse options before positional initial prompt.
+let profile = null;
+let model = "default";
+let sandbox = null;
+const configOverrides = [];
+let initialPrompt = "";
+for (let i = 0; i < argv.length; i++) {
+  const a = argv[i];
+  if (a === "-p" && i + 1 < argv.length) { profile = argv[++i]; continue; }
+  if (a === "-m" && i + 1 < argv.length) { model = argv[++i]; continue; }
+  if (a === "-s" && i + 1 < argv.length) { sandbox = argv[++i]; continue; }
+  if (a === "-a" && i + 1 < argv.length) { i++; continue; }
+  if (a === "-c" && i + 1 < argv.length) { configOverrides.push(argv[++i]); continue; }
+  if (a === "--disable" && i + 1 < argv.length) { i++; continue; }
+  if (a.startsWith("-")) continue;
+  initialPrompt = a;
 }
-log({ args, input, cwd: process.cwd() });
-if (input.endsWith("early")) item("file_change", { file_path: "too-early.ts" });
-if (!input.endsWith("missing-id")) {
-  const thread_id = input.endsWith("wrong-id") ? "thread-other" : input.endsWith("invalid-id") ? "--bad" : "thread-42";
-  emit({ type: "thread.started", thread_id });
-}
-if (input.endsWith("redact")) {
-  emit({ type: "turn.failed", error: { message: "a".repeat(2040) + " protected-value" } });
-  console.error("protected-value " + "b".repeat(4088));
-  return;
-}
-if (input.endsWith("fail")) {
-  emit({ type: "error", message: "Reconnecting... 1/5" });
-  emit({ type: "turn.failed", error: { message: "request rejected" } });
-  console.error("Authorization: Bearer secret1234567890");
-  process.exitCode = 1;
-  return;
-}
-if (input.endsWith("live steps")) {
-  const secret = "fixture-private-437";
-  item("reasoning", { summary: [{ text: "inspect " + secret }] });
-  item("agent_message", { text: "checking " + secret });
-  const command = { id: "cmd-1", command: "inspect-files " + secret };
-  item("command_execution", command, "started");
-  item("command_execution", { ...command, exit_code: 0,
-    aggregated_output: "report-data Bearer abcdefghijklmnop " + "x".repeat(4038) + " " + secret + "y".repeat(5000) + " tail-data" });
-  item("web_search", { id: "web-1", query: "lookup " + secret }, "started");
-  item("web_search", { id: "web-1", result: "search result" });
-  item("mcp_tool_call", { id: "mcp-1", server: "docs", tool: "find", arguments: { term: secret },
-    status: "failed", error: { message: "lookup error " + secret } });
-  item("assistant_message", { text: "preparing patch" });
-  item("message", { text: "editing now" });
-  item("file_change", { id: "edit-1" }, "started");
-  item("file_change", { id: "edit-1", status: "completed", changes: [{ path: "inside.ts" }, { path: "../outside.ts" }] });
-  const timer = setTimeout(() => process.exit(2), 10000);
-  const wait = setInterval(() => {
-    if (!fs.existsSync(path.join(__dirname, "release"))) return;
-    clearInterval(wait);
-    clearTimeout(timer);
-    item("agent_message", { text: "final answer" });
-    emit({ type: "turn.completed", usage: { input_tokens: 100, cached_input_tokens: 80, output_tokens: 7 } });
-  }, 20);
-  return;
-}
-if (input.endsWith("rotation")) {
-  const keys = "fixture-private-437 rotated-private-198";
-  item("command", { command: "show " + keys, output: "report " + keys });
-  item("agent_message", { text: "summary " + keys });
-  emit({ type: "turn.completed" });
-  return;
-}
-if (input.endsWith("deep payload")) {
-  item("file_change", { status: { toString: null }, file_path: "valid.ts" });
-  const deep = "[".repeat(20000) + "0" + "]".repeat(20000);
-  console.log('{"type":"item.completed","item":{"type":"mcp_tool_call","arguments":' + deep + ',"result":' + deep + '}}');
-  item("mcp_tool_call", { tool: "a".repeat(500), id: "b".repeat(500), arguments: Array(2000).fill("arg") });
-}
-if (input.endsWith("many calls") || input.endsWith("too many open")) {
-  for (let i = 0; i < 513; i++) {
-    item("command", { id: "c" + i, command: "ok" }, "started");
-    if (input.endsWith("many calls")) item("command", { id: "c" + i, exit_code: 0 });
+
+const codexHome = process.env.CODEX_HOME || path.join(process.env.HOME || __dirname, ".codex");
+const now = new Date();
+const dayDir = path.join(
+  codexHome,
+  "sessions",
+  String(now.getUTCFullYear()),
+  String(now.getUTCMonth() + 1).padStart(2, "0"),
+  String(now.getUTCDate()).padStart(2, "0"),
+);
+fs.mkdirSync(dayDir, { recursive: true });
+const threadId = "01a2-" + crypto.randomUUID().slice(0, 12);
+const rolloutPath = path.join(dayDir, "rollout-" + Date.now() + "-" + threadId + ".jsonl");
+const appendRollout = (obj) => fs.appendFileSync(rolloutPath, JSON.stringify(obj) + "\n");
+
+log({
+  cmd: "tui",
+  pid: process.pid,
+  isTTY: Boolean(process.stdout.isTTY),
+  term: process.env.TERM || "",
+  cwd: process.cwd(),
+  codexHome: process.env.CODEX_HOME || null,
+  profile,
+  model,
+  sandbox,
+  configOverrides,
+  argv,
+  codexApiKey: process.env.AGENT_TEAM_CODEX_API_KEY || null,
+  envKeys: Object.keys(process.env),
+});
+
+let totalIn = 0;
+let totalCached = 0;
+let totalOut = 0;
+let turnCount = 0;
+let holdingTurnId = null;
+let holdTimer = null;
+
+function emitTurn(promptText) {
+  turnCount += 1;
+  const turnId = "turn-" + threadId + "-" + turnCount;
+  appendRollout({ type: "event_msg", payload: { type: "task_started", turn_id: turnId, turn_attribution: { turn_id: turnId, turn_trigger: "user" } } });
+  appendRollout({
+    type: "event_msg",
+    payload: {
+      type: "item_completed",
+      thread_id: threadId,
+      turn_id: turnId,
+      item: { type: "UserMessage", id: "u-" + turnCount, content: [{ type: "text", text: promptText }] },
+    },
+  });
+
+  if (promptText.includes("TRIGGER_403")) {
+    appendRollout({
+      type: "event_msg",
+      payload: {
+        type: "task_complete",
+        turn_id: turnId,
+        last_agent_message: null,
+        error: { message: "unexpected status 403 Forbidden: simulated relay rejection" },
+      },
+    });
+    return;
   }
+
+  if (promptText.includes("HOLD_FOR_EVENT")) {
+    holdingTurnId = turnId;
+    holdTimer = setTimeout(() => {
+      if (holdingTurnId === turnId) {
+        holdingTurnId = null;
+        appendRollout({
+          type: "event_msg",
+          payload: { type: "task_complete", turn_id: turnId, last_agent_message: "Hold timed out" },
+        });
+      }
+    }, 6000);
+    return;
+  }
+
+  if (promptText.includes("FAIL_REVIEW_TOOL")) {
+    appendRollout({
+      type: "event_msg",
+      payload: {
+        type: "item_completed",
+        thread_id: threadId,
+        turn_id: turnId,
+        item: { type: "CommandExecution", id: "cmd-fail", command: "false", exit_code: 1, aggregated_output: "failed" },
+      },
+    });
+    appendRollout({
+      type: "event_msg",
+      payload: { type: "task_complete", turn_id: turnId, last_agent_message: "Review summary despite failure" },
+    });
+    return;
+  }
+
+  if (promptText.includes("MULTI_STEP_AUDIT")) {
+    // Step 1: commentary + custom_tool_call (code_mode exec) + array CommandExecution + usage + duplicate token_count
+    appendRollout({
+      type: "event_msg",
+      payload: {
+        type: "item_completed",
+        thread_id: threadId,
+        turn_id: turnId,
+        item: { type: "AgentMessage", id: "m-c1", phase: "commentary", content: [{ type: "Text", text: "Checking diff and tools first." }] },
+      },
+    });
+    appendRollout({
+      type: "response_item",
+      payload: { type: "custom_tool_call", call_id: "call_exec_1", name: "exec", input: "text(ALL_TOOLS.map(t=>t.name))" },
+    });
+    appendRollout({
+      type: "event_msg",
+      payload: {
+        type: "item_completed",
+        thread_id: threadId,
+        turn_id: turnId,
+        item: { type: "CommandExecution", id: "cmd-arr-1", command: ["/usr/bin/zsh", "-c", "git diff --stat"], exit_code: 0, aggregated_output: "2 files changed" },
+      },
+    });
+    totalIn += 1000;
+    totalCached += 200;
+    totalOut += 100;
+    const step1Totals = { input_tokens: totalIn, cached_input_tokens: totalCached, cache_write_input_tokens: 0, output_tokens: totalOut };
+    appendRollout({ type: "token_usage_record", payload: { thread_token_usage: step1Totals } });
+    appendRollout({
+      type: "response_item",
+      payload: { type: "custom_tool_call_output", call_id: "call_exec_1", output: [{ type: "input_text", text: "[\"exec_command\",\"apply_patch\"]" }] },
+    });
+    // Duplicate token_count carrying exact same thread totals (real Codex emits both)
+    appendRollout({ type: "event_msg", payload: { type: "token_count", info: { total_token_usage: step1Totals } } });
+
+    // Hold briefly before Step 2 so mid-turn ESC budget cutoff can intercept before Step 2 runs!
+    holdingTurnId = turnId;
+    holdTimer = setTimeout(() => {
+      if (holdingTurnId !== turnId) return;
+      holdingTurnId = null;
+      totalIn += 2000;
+      totalCached += 1000;
+      totalOut += 200;
+      const step2Totals = { input_tokens: totalIn, cached_input_tokens: totalCached, cache_write_input_tokens: 0, output_tokens: totalOut };
+      const finalReply = "Audit complete across 2 Codex model steps.";
+      appendRollout({
+        type: "event_msg",
+        payload: {
+          type: "item_completed",
+          thread_id: threadId,
+          turn_id: turnId,
+          item: { type: "AgentMessage", id: "m-final-2", phase: "final_answer", content: [{ type: "Text", text: finalReply }] },
+        },
+      });
+      appendRollout({ type: "token_usage_record", payload: { thread_token_usage: step2Totals } });
+      appendRollout({ type: "event_msg", payload: { type: "token_count", info: { total_token_usage: step2Totals } } });
+      appendRollout({ type: "event_msg", payload: { type: "task_complete", turn_id: turnId, last_agent_message: finalReply } });
+    }, 350);
+    return;
+  }
+
+  if (promptText.includes("DO_TOOLS")) {
+    appendRollout({
+      type: "event_msg",
+      payload: {
+        type: "item_completed",
+        thread_id: threadId,
+        turn_id: turnId,
+        item: { type: "Reasoning", id: "r-1", summary_text: ["Inspecting workspace files"] },
+      },
+    });
+    appendRollout({
+      type: "event_msg",
+      payload: {
+        type: "item_completed",
+        thread_id: threadId,
+        turn_id: turnId,
+        item: { type: "CommandExecution", id: "cmd-1", command: "ls -la", exit_code: 0, aggregated_output: "src/app.ts" },
+      },
+    });
+    appendRollout({
+      type: "event_msg",
+      payload: {
+        type: "item_completed",
+        thread_id: threadId,
+        turn_id: turnId,
+        item: { type: "FileChange", id: "fc-1", status: "completed", changes: [{ path: "src/app.ts" }] },
+      },
+    });
+  }
+
+  totalIn += 120;
+  totalCached += 40;
+  totalOut += 25;
+  appendRollout({
+    type: "token_usage_record",
+    payload: {
+      thread_token_usage: {
+        input_tokens: totalIn,
+        cached_input_tokens: totalCached,
+        cache_write_input_tokens: 0,
+        output_tokens: totalOut,
+      },
+    },
+  });
+  const keyEcho = process.env.AGENT_TEAM_CODEX_API_KEY ? " key=" + process.env.AGENT_TEAM_CODEX_API_KEY : "";
+  const reply = "TUI turn " + turnCount + " model=" + model + " sandbox=" + sandbox + " profile=" + (profile || "default") + " prompt=" + promptText.trim().split("\n").at(-1) + keyEcho;
+  appendRollout({
+    type: "event_msg",
+    payload: {
+      type: "item_completed",
+      thread_id: threadId,
+      turn_id: turnId,
+      item: { type: "AgentMessage", id: "m-" + turnCount, content: [{ type: "Text", text: reply }] },
+    },
+  });
+  appendRollout({
+    type: "event_msg",
+    payload: { type: "task_complete", turn_id: turnId, last_agent_message: reply },
+  });
 }
-if (input.endsWith("malformed")) console.log("not json");
-if (input.endsWith("non-object")) console.log("[]");
-if (input.endsWith("open")) item("command", { id: "unfinished" }, "started");
-if (input.endsWith("error-event")) emit({ type: "error", message: "invalid request" });
-if (input.endsWith("retry")) emit({ type: "error", message: "Reconnecting... 1/5" });
-item("reasoning", {}, "started");
-item("web_search");
-item("mcp_tool_call");
-item("command_execution", {}, "started");
-item("command_execution", { command: "status", exit_code: 0 });
-item("file_change", { changes: [{ path: "src/a.ts" }, { path: "../outside.ts" }], file_path: path.resolve("b.ts") });
-if (input.endsWith("bad-command")) item("command_execution", { exit_code: 1 });
-if (input.endsWith("bad-mcp")) item("mcp_tool_call", { status: "failed" });
-if (input.endsWith("bad-change")) item("file_change", { status: "failed" });
-if (!input.endsWith("no-reply")) {
-  item("agent_message", { text: "progress" });
-  item("agent_message", { text: input.startsWith("You are an independent") ? "APPROVED: ok" : "finished" });
+
+let started = false;
+function startSession() {
+  if (started) return;
+  started = true;
+  appendRollout({ type: "session_meta", payload: { id: threadId, cwd: process.cwd(), cli_version: "0.180.0", base_instructions: "x".repeat(24000) } });
+  emitTurn(initialPrompt);
 }
-item("agent_message", { text: "" });
-if (input.endsWith("trailing command")) item("command", { id: "last", command: "check", exit_code: 1, output: "failed" });
-if (input.endsWith("oversized")) console.log("x".repeat(1100000));
-if (input.endsWith("stale")) item("command", { command: "status", exit_code: 0 });
-if (input.endsWith("post-reasoning")) item("reasoning", { text: "checking" });
-if (input.endsWith("bad-exit")) process.exitCode = 1;
-const usage = input.endsWith("boundary")
-  ? { input_tokens: 2, cached_input_tokens: 3, output_tokens: -1 }
-  : { input_tokens: 10000, cached_input_tokens: 8500, output_tokens: 500 };
-process.stdout.write(JSON.stringify({ type: "turn.completed", usage }));
+
+if (process.stdin.isTTY) {
+  try { process.stdin.setRawMode(true); } catch {}
+}
+process.stdin.resume();
+
+let pasteBuf = "";
+let inPaste = false;
+let awaitingTrust = initialPrompt.includes("SHOW_TRUST_PROMPT");
+
+if (awaitingTrust) {
+  process.stdout.write("Trust this folder?\nPress enter to continue\n");
+} else {
+  setTimeout(startSession, 40);
+}
+
+process.stdin.on("data", (chunk) => {
+  const s = chunk.toString("utf8");
+  if (awaitingTrust && (s.includes("\r") || s.includes("\n"))) {
+    awaitingTrust = false;
+    log({ event: "trust_confirmed", threadId });
+    startSession();
+    return;
+  }
+  // ESC interrupt while holding a turn
+  if (holdingTurnId && s === "\x1b") {
+    const id = holdingTurnId;
+    holdingTurnId = null;
+    if (holdTimer) { clearTimeout(holdTimer); holdTimer = null; }
+    log({ event: "esc_interrupt", turnId: id });
+    appendRollout({ type: "event_msg", payload: { type: "turn_aborted", turn_id: id, reason: "interrupted" } });
+    return;
+  }
+  if (s.includes("\x1b[200~")) {
+    inPaste = true;
+    pasteBuf += s.split("\x1b[200~").slice(1).join("");
+  } else if (inPaste) {
+    pasteBuf += s;
+  }
+  if (inPaste && pasteBuf.includes("\x1b[201~")) {
+    const text = pasteBuf.split("\x1b[201~")[0];
+    pasteBuf = "";
+    inPaste = false;
+    if (holdingTurnId) {
+      const id = holdingTurnId;
+      holdingTurnId = null;
+      if (holdTimer) { clearTimeout(holdTimer); holdTimer = null; }
+      log({ event: "mid_turn_steer", turnId: id, text });
+      const reply = "Steered mid-turn: " + text.trim();
+      appendRollout({
+        type: "event_msg",
+        payload: { type: "item_completed", thread_id: threadId, turn_id: id, item: { type: "AgentMessage", id: "m-steer", content: [{ type: "Text", text: reply }] } },
+      });
+      appendRollout({ type: "event_msg", payload: { type: "task_complete", turn_id: id, last_agent_message: reply } });
+    } else {
+      emitTurn(text);
+    }
+  }
+});
+
+process.on("SIGTERM", () => process.exit(0));
 `;
 
-const allowedTools = ["read_file", "edit_file", "run_command"] as const;
-const draft: ProviderDraft = {
-  id: "codex-cli", displayName: "Codex CLI (本地订阅)", protocol: "codex-cli", baseUrl: "http://127.0.0.1/codex-cli",
-  models: [{ id: "default", alias: "local", contextWindow: 256, maxTokens: 64, allowedTools: [...allowedTools] },
-    { id: "limited", alias: "limited", allowedTools: ["read_file", "edit_file"] },
-    { id: "gpt-5.3-codex", alias: "high", reasoningEffort: "high" }],
-};
-const worker = { name: "worker", modelAlias: "local", rolePrompt: "Implement carefully", initialMessage: "first task", allowedTools };
-const readOnlyArgs = ["-c", 'sandbox_mode="read-only"', "-c", 'approval_policy="never"'];
 let root: string;
 let env: NodeJS.ProcessEnv;
 let board: TaskBoard;
 let runtime: ExternalRuntime;
 let globalConfigPath: string;
 
-function context() {
+const allowedTools = ["read_file", "edit_file", "write_file", "run_command", "team_send_message"] as const;
+const baseDraft: ProviderDraft = {
+  id: "codex-custom",
+  displayName: "Codex Local",
+  protocol: "codex-cli",
+  baseUrl: "http://127.0.0.1/codex-cli",
+  models: [
+    { id: "default", alias: "codex-default", allowedTools: [...allowedTools], reasoningEffort: "medium" },
+    { id: "gpt-6.3-astra", alias: "codex-astra", allowedTools: ["read_file", "list_dir", "grep_search", "find_files", "git_status", "git_diff"], reasoningEffort: "high" },
+  ],
+};
+
+function ctx() {
   return { workspaceRoot: root, home: root, env };
 }
 
-function calls(): { args: string[]; input: string; cwd: string; pid: number; child: number; env: NodeJS.ProcessEnv }[] {
-  const file = join(root, "calls.jsonl");
-  return existsSync(file) ? readFileSync(file, "utf8").trim().split("\n").map(line => JSON.parse(line)) : [];
+function readCalls(): Record<string, unknown>[] {
+  const file = join(root, "tui-calls.jsonl");
+  if (!existsSync(file)) return [];
+  return readFileSync(file, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown>);
 }
 
 beforeEach(async () => {
-  root = mkdtempSync(join(tmpdir(), "codex cli test "));
+  root = mkdtempSync(join(tmpdir(), "codex-tui-test-"));
+  const codexHome = join(root, ".codex");
+  mkdirSync(codexHome, { recursive: true });
   const script = join(root, "codex.cjs");
-  writeFileSync(script, stub);
-  env = { AGENT_TEAM_CODEX_BIN: script };
+  writeFileSync(script, tuiStub);
+  env = {
+    PATH: process.env.PATH,
+    HOME: root,
+    CODEX_HOME: codexHome,
+    AGENT_TEAM_CODEX_BIN: script,
+    OPENAI_API_KEY: "host-openai-secret-must-not-leak",
+    ANTHROPIC_API_KEY: "host-anthropic-secret-must-not-leak",
+  };
   globalConfigPath = join(root, "global.json");
   board = new TaskBoard({ workspaceRoot: root, boardId: "default" });
-  runtime = new ExternalRuntime({ policyText: "API policy: team_task_get", home: root, env, globalConfigPath });
-  await saveModelProvider(context(), "workspace", draft);
+  runtime = new ExternalRuntime({ policyText: "Follow Agent Team protocol.", home: root, env, globalConfigPath });
+  await saveModelProvider(ctx(), "workspace", baseDraft);
 });
 
 afterEach(async () => {
@@ -172,487 +404,394 @@ afterEach(async () => {
   rmSync(root, { recursive: true, force: true });
 });
 
-function testStream(options: Partial<Parameters<typeof createCodexStreamFn>[1]> = {}) {
-  const registry = loadModelRegistry(root, { globalConfigPath, env });
-  const { model } = createExternalModel(registry.getModel("local"), registry.getApiKey("local"));
-  const fn = createCodexStreamFn(model, { cwd: root, env, name: "worker", ...options });
-  return (content: string | Message[]) => fn(model, normalizeContext({
-    messages: typeof content === "string" ? [{ role: "user", content, timestamp: 0 }] : content,
-  }));
-}
-
-describe("codex-cli", () => {
-  it("publishes redacted steps on all journal pages before exit and appends the final answer once", async () => {
-    writeFileSync(globalConfigPath, JSON.stringify({ models: { other: {
-      protocol: "openai-completions", baseUrl: "https://example.invalid", modelId: "example", apiKey: "fixture-private-437",
-    } } }));
-    const { member_id } = await runtime.spawn(board, { ...worker, initialMessage: "private request live steps" });
-    const record = runtime["boardState"](board).members.get(member_id)!;
-    await expect.poll(() => record.modifiedFiles.has("inside.ts"), { timeout: 4000 }).toBe(true);
-    const tail = await runtime.memberTranscriptTail(board, member_id);
-    expect(record.agent?.state.isStreaming).toBe(true);
-    expect(record.activityState).toBe("thinking");
-    expect(record.usage.totalTokens).toBe(0);
-    expect(record.codexThreadId).toBeUndefined();
-    expect(record.transcriptDiverged).toBe(true);
-    expect((await runtime.memberTranscript(board, member_id)).entries).toEqual(tail.entries);
-    expect((await runtime.memberTranscriptBefore(board, member_id, tail.latest_index)).entries).toEqual(tail.entries.slice(0, -1));
-    const blocks = tail.entries.flatMap(entry => entry.blocks);
-    expect(blocks.map(block => block.kind)).toEqual([
-      "text", "thinking", "text", "tool_call", "tool_result", "tool_call", "tool_result",
-      "tool_call", "tool_result", "text", "text", "tool_call", "tool_result",
-    ]);
-    expect(blocks[1]!.text).toBe("inspect [redacted]");
-    expect(blocks[2]!.text).toBe("checking [redacted]");
-    expect(blocks[3]).toMatchObject({ id: "cmd-1", tool: "run_command", text: '{"command":"inspect-files [redacted]"}' });
-    expect(blocks[4]).toMatchObject({ id: "cmd-1", tool: "run_command", text: expect.stringContaining("Exit code: 0\nreport-data Bearer [redacted]") });
-    expect(blocks[4]!.truncated).toBe(true);
-    expect(blocks[4]!.text.length).toBe(4096);
-    expect(blocks[5]).toMatchObject({ id: "web-1", tool: "web_search", text: '{"query":"lookup [redacted]"}' });
-    expect(blocks[6]).toMatchObject({ id: "web-1", text: "search result" });
-    expect(blocks[7]).toMatchObject({ id: "mcp-1", tool: "docs/find", text: '{"term":"[redacted]"}' });
-    expect(blocks[8]!.text).toContain("[error]");
-    expect(blocks.slice(9, 11).map(block => block.text)).toEqual(["preparing patch", "editing now"]);
-    expect(blocks[11]).toMatchObject({ id: "edit-1", tool: "edit_file", text: '{"files":["inside.ts"]}' });
-    expect(blocks[12]!.text).toContain("completed\ninside.ts");
-    expect(readFileSync(record.transcript.filePath, "utf8")).not.toMatch(/fixture-priv|abcdefghijklmnop|outside\.ts|tail-data/u);
-    const activity = () => readFileSync(join(root, ".agent-team", "default", "activity.json"), "utf8");
-    await expect.poll(activity, { timeout: 3000 }).toContain("edit_file");
-    expect(activity()).not.toMatch(/private request|inspect-files|report-data|fixture-private|inside\.ts|editing now|docs\/find|lookup error/u);
-    writeFileSync(join(root, "release"), "");
-    const result = await runtime.wait(board, { timeoutSeconds: 4 });
-    expect(result.members[0]).toMatchObject({ status: "idle", last_summary: "final answer", usage: { total_tokens: 107 } });
-    const final = await runtime.memberTranscript(board, member_id, tail.next_index);
-    expect(final.entries).toHaveLength(1);
-    expect(final.entries[0]).toMatchObject({ role: "assistant", blocks: [{ kind: "text", text: "final answer" }] });
-    expect(Date.parse(final.entries[0]!.at!)).toBeGreaterThanOrEqual(Date.parse(tail.entries.at(-1)!.at!));
-    expect(record.agent?.state.messages.at(-1)).toMatchObject({ content: [{ type: "text", text: "final answer" }] });
-  });
-
-  it("keeps a reply already published before a trailing command exactly once", async () => {
-    const { member_id } = await runtime.spawn(board, { ...worker, initialMessage: "trailing command" });
-    const result = await runtime.wait(board, { timeoutSeconds: 4 });
-    expect(result.members[0]).toMatchObject({ status: "idle", last_summary: "finished" });
-    const { entries } = await runtime.memberTranscriptTail(board, member_id);
-    const blocks = entries.flatMap(entry => entry.blocks);
-    expect(blocks.filter(block => block.text === "finished")).toHaveLength(1);
-    expect(blocks.slice(-2)).toMatchObject([
-      { id: "last", kind: "tool_call", tool: "run_command" },
-      { id: "last", kind: "tool_result", text: "[error]\nExit code: 1\nfailed" },
-    ]);
-  });
-
-  it("writes the final reply if a failed progress batch was followed by a successful write", async () => {
-    const store = new MemberTranscript(root, "default", "ext:worker", text => text);
-    const reply = { role: "assistant", content: [{ type: "text", text: "final" }], timestamp: 1 };
-    const writer = store as unknown as { writeChunk: () => Promise<void> };
-    vi.spyOn(writer, "writeChunk").mockRejectedValueOnce(new Error("temporary write failure"));
-    store.appendStep(reply, true);
-    await expect(store.flush()).rejects.toThrow("temporary write failure");
-    store.appendStep({ role: "assistant", content: [{ type: "thinking", thinking: "later" }] });
-    await store.flush();
-    await store.markPublished(reply);
-    store.append([reply]);
-    expect((await store.readTail()).entries.map(entry => entry.blocks[0]?.text)).toEqual(["later", "final"]);
-  });
-
-  it("recovers a user request behind several pages of tool results", async () => {
-    const { member_id } = await runtime.spawn(board, worker);
-    await runtime.wait(board, { timeoutSeconds: 4 });
-    const record = runtime["boardState"](board).members.get(member_id)!;
-    record.transcript.append(Array.from({ length: 220 }, (_, i) => ({
-      role: "toolResult", toolCallId: "id-" + i, toolName: "run_command", isError: false,
-      content: [{ type: "text", text: "tool noise" }], timestamp: Date.now(),
-    })));
-    const before = vi.spyOn(record.transcript, "readBefore");
-    const prior = await runtime["recovery"]["loadResumeMessages"](record);
-    expect(before).toHaveBeenCalledTimes(2);
-    expect(prior.messages[0]).toMatchObject({
-      role: "user", content: [{ type: "text", text: expect.stringContaining("User: first task") }],
+describe("codex-cli interactive TUI (PTY) transport", () => {
+  it("filters host secrets in buildCodexChildEnv, resolves binaries, and builds clean TUI args", () => {
+    const filtered = buildCodexChildEnv({
+      PATH: "/usr/bin",
+      HOME: root,
+      CODEX_HOME: join(root, ".codex"),
+      LANG: "C.UTF-8",
+      TERM: "xterm-256color",
+      https_proxy: "http://127.0.0.1:7890",
+      OPENAI_API_KEY: "must-strip",
+      ANTHROPIC_API_KEY: "must-strip",
+      AGENT_TEAM_CODEX_API_KEY: "must-strip-unless-explicit",
     });
-    expect(JSON.stringify(prior.messages)).not.toContain("tool noise");
-  });
+    expect(filtered.OPENAI_API_KEY).toBeUndefined();
+    expect(filtered.ANTHROPIC_API_KEY).toBeUndefined();
+    expect(filtered.AGENT_TEAM_CODEX_API_KEY).toBeUndefined();
+    expect(filtered.https_proxy).toBe("http://127.0.0.1:7890");
+    expect(filtered.CODEX_HOME).toBe(join(root, ".codex"));
 
-  it("keeps journal cursors monotonic while streaming after switching away from Codex", async () => {
-    await saveModelProvider(context(), "workspace", {
-      id: "api", displayName: "Local API", protocol: "openai-completions", baseUrl: "http://127.0.0.1/v1",
-      models: [{ id: "other", alias: "other" }],
-    });
-    const { member_id } = await runtime.spawn(board, worker);
-    await runtime.wait(board, { timeoutSeconds: 4 });
-    const previous = await runtime.memberTranscriptTail(board, member_id);
-    const record = runtime["boardState"](board).members.get(member_id)!;
-    expect(previous.entries.length).toBeGreaterThan(record.agent!.state.messages.length);
-    await runtime.switchModel(board, member_id, "other");
-    const stream = createAssistantMessageEventStream();
-    const next = vi.fn(() => stream);
-    record.streamFn = next;
-    await runtime.message(board, { memberId: member_id, message: "next request" });
-    await expect.poll(() => next.mock.calls.length).toBe(1);
-    expect(record.agent?.state.isStreaming).toBe(true);
-    const live = await runtime.memberTranscript(board, member_id, previous.next_index);
-    expect(live.entries).toMatchObject([{ index: previous.latest_index + 1, role: "user", blocks: [{ text: "next request" }] }]);
-    expect((await runtime.memberTranscriptTail(board, member_id, 1)).entries).toEqual(live.entries);
-    expect((await runtime.memberTranscriptBefore(board, member_id, live.next_index)).entries).toEqual(previous.entries);
-    const last = record.agent!.state.messages.find(message => message.role === "assistant");
-    if (last?.role !== "assistant") throw new Error("Missing Codex response");
-    stream.end({ ...last, api: "openai-completions", model: "other", content: [{ type: "text", text: "next answer" }] });
-    await runtime.wait(board, { timeoutSeconds: 4 });
-    const after = await runtime.memberTranscript(board, member_id, live.next_index);
-    expect(after.entries).toMatchObject([{ index: previous.latest_index + 2, role: "assistant", blocks: [{ text: "next answer" }] }]);
-    await runtime.switchModel(board, member_id, "high");
-    await runtime.message(board, { memberId: member_id, message: "continue here" });
-    await runtime.wait(board, { timeoutSeconds: 4 });
-    expect(calls().at(-1)!.input).toContain("user: next request\n\nassistant: next answer\n\ncontinue here");
-    expect(calls().at(-1)!.input).not.toContain("team_task_get");
-  });
-
-  it("bounds and redacts prior context and continues from a trailing tool result", async () => {
-    const run = testStream({ redact: text => text.replaceAll("private-value", "[redacted]") });
-    const first = await (await run("initial")).result();
-    const fresh = testStream({ redact: text => text.replaceAll("private-value", "[redacted]") });
-    const result = await (await fresh([
-      { role: "user", content: "omitted " + "x".repeat(14000) + " private-value", timestamp: 1 },
-      first,
-      { role: "toolResult", toolCallId: "cmd", toolName: "run_command", isError: false, timestamp: 2,
-        content: [{ type: "text", text: "recent tool result private-value" }] },
-    ])).result();
-    expect(result.stopReason).toBe("stop");
-    const prompt = calls().at(-1)!.input;
-    expect(prompt.length).toBeLessThan(12500);
-    expect(prompt).toContain("[redacted]\n\nassistant: finished");
-    expect(prompt).toContain("Continue from the latest tool result:\nrecent tool result [redacted]");
-    expect(prompt).not.toMatch(/omitted|private-value/u);
-  });
-
-  it("retains previous credential rules and redacts rotated credentials in streams, journals and summaries", async () => {
-    const configure = (apiKey: string) => writeFileSync(globalConfigPath, JSON.stringify({ models: { other: {
-      protocol: "openai-completions", baseUrl: "https://example.invalid", modelId: "example", apiKey,
-    } } }));
-    configure("fixture-private-437");
-    const { member_id } = await runtime.spawn(board, worker);
-    await runtime.wait(board, { timeoutSeconds: 4 });
-    const record = runtime["boardState"](board).members.get(member_id)!;
-    const redact = record.redact;
-    configure("rotated-private-198");
-    await runtime.switchModel(board, member_id, "high");
-    const secrets = "fixture-private-437 rotated-private-198";
-    expect(redact(secrets)).toBe("[redacted] [redacted]");
-    await runtime.message(board, { memberId: member_id, message: "rotation" });
-    const result = await runtime.wait(board, { timeoutSeconds: 4 });
-    expect(result.members[0]?.last_summary).toBe("summary [redacted] [redacted]");
-    await record.transcript.flush();
-    const lines = readFileSync(record.transcript.filePath, "utf8");
-    expect(lines).toContain("report [redacted] [redacted]");
-    expect(lines).not.toMatch(/fixture-private|rotated-private/u);
-    const log = record.runFile!;
-    log.append({ event: "diagnostic", message: secrets });
-    await log.close();
-    expect(readFileSync(log.path, "utf8")).toContain('"message":"[redacted] [redacted]"');
-  });
-
-  it("accepts fetch, test and save through the MCP app's bound model settings dispatch", async () => {
-    for (const key of ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"]) vi.stubEnv(key, root);
-    const server = new Server({ name: "codex-settings", version: "1" });
-    vi.spyOn(server, "getClientCapabilities").mockReturnValue({ extensions: { "io.modelcontextprotocol/ui": {} } });
-    const tools = createToolContext(server, false);
-    const { dispatchUiTool } = registerUiTools({ ...tools, providerEnv: env });
-    const signal = new AbortController().signal;
-    try {
-      const opened = await dispatchUiTool("team_ui_open", { workspace_root: root }, signal);
-      const args = { scope: "workspace", view_token: opened._meta?.view_token, draft };
-      const call = async (action: string) => (await dispatchUiTool("team_ui_models_" + action, args, signal)).structuredContent;
-      expect((await call("fetch"))?.models).toHaveLength(5);
-      expect(await call("test")).toMatchObject({ ok: true, modelCount: 5 });
-      expect(await call("save")).toMatchObject({ providers: [{ id: "codex-cli", protocol: "codex-cli" }] });
-      expect(calls().map(call => call.args)).toEqual([["--version"], ["--version"]]);
-    } finally {
-      await tools.closeBoards();
-      await server.close();
-    }
-  });
-
-  it("filters credentials and unrelated variables for both probe and exec", async () => {
-    const allowed = { CODEX_HOME: root, LANG: "C", LC_ALL: "C", https_proxy: "http://localhost:8888",
-      NO_PROXY: "localhost", USERPROFILE: root, Path: root, TEMP: root, COMMANDCODEX_CODEX_BIN: env.AGENT_TEAM_CODEX_BIN };
-    const denied = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "XAI_API_KEY", "DEEPSEEK_API_KEY", "GEMINI_API_KEY", "OTHER_SECRET"];
-    Object.assign(env, allowed);
-    for (const key of denied) env[key] = "must-not-leak";
-    expect(buildCodexChildEnv(env)).toEqual({ ...allowed, AGENT_TEAM_CODEX_BIN: env.AGENT_TEAM_CODEX_BIN });
-    await testModelProvider(context(), "workspace", draft);
-    expect((await (await testStream()("hello")).result()).stopReason).toBe("stop");
-    expect(calls()).toHaveLength(2);
-    for (const call of calls()) {
-      expect(call.env).toMatchObject(allowed);
-      for (const key of denied) expect(call.env).not.toHaveProperty(key);
-    }
-  });
-
-  it("uses the read-only sandbox for default tools even without a role lock", async () => {
-    const { member_id } = await runtime.spawn(board, { ...worker, modelAlias: "high" });
-    await runtime.wait(board, { timeoutSeconds: 4 });
-    const record = runtime["boardState"](board).members.get(member_id)!;
-    expect(record.readOnly).toBe(false);
-    expect(record.allowedTools).toEqual(["read_file"]);
-    expect(calls()[0]!.args.slice(-6)).toEqual([...readOnlyArgs, "--skip-git-repo-check", "-"]);
-  });
-
-  it("rejects write access without shell opt-in before spawn or switch changes a member", async () => {
-    const invalid = { code: "TEAM_INVALID_ARGUMENT", message: expect.stringMatching(/run_command/u) };
-    await expect(runtime.spawn(board, { ...worker, allowedTools: ["read_file", "edit_file"] })).rejects.toMatchObject(invalid);
-    expect(runtime["boardState"](board).members.size).toBe(0);
-    const { member_id } = await runtime.spawn(board, worker);
-    await runtime.wait(board, { timeoutSeconds: 4 });
-    const record = runtime["boardState"](board).members.get(member_id)!;
-    const original = record.streamFn;
-    await expect(runtime.switchModel(board, member_id, "limited")).rejects.toMatchObject(invalid);
-    expect(record.modelAlias).toBe("local");
-    expect(record.allowedTools).toEqual(allowedTools);
-    expect(record.streamFn).toBe(original);
-    expect(calls()).toHaveLength(1);
-  });
-
-  it("protects global protocol identity even for the same keyless URL", async () => {
-    const global = { id: "api", displayName: "HTTP", protocol: "openai-responses", baseUrl: draft.baseUrl,
-      models: [{ id: "default", alias: "LOCAL" }] };
-    await saveModelProvider(context(), "global", global);
-    await expect(saveModelProvider(context(), "workspace", draft)).rejects.toThrow(/cannot override protocol/u);
-    await expect(discoverModelProvider(context(), "workspace", draft)).rejects.toThrow(/cannot override protocol/u);
-    const config = join(root, ".gemini", "config", "agent-team", "models.json");
-    expect(() => loadModelRegistry(root, { globalConfigPath: config, env })).toThrow(/cannot override protocol/u);
-    expect(calls()).toEqual([]);
-  });
-
-  it.each([{ baseUrl: "https://remote.invalid" }, { apiKey: "forbidden" }, { apiKeyEnv: "OPENAI_API_KEY" }])(
-    "rejects non-local or credentialed Codex entries in drafts and storage (%#)", async change => {
-      await expect(saveModelProvider(context(), "workspace", { ...draft, ...change })).rejects.toThrow(/codex-cli/u);
-      const model = { modelId: "default", protocol: draft.protocol, baseUrl: draft.baseUrl, ...change };
-      writeFileSync(join(root, ".agent-team", "models.json"), JSON.stringify({ models: { local: model } }));
-      expect(() => loadModelRegistry(root, { globalConfigPath, env })).toThrow(/codex-cli/u);
-      expect(() => listModelProviders(context(), "workspace")).toThrow(/codex-cli/u);
-    },
-  );
-
-  it("commits only successful thread IDs and keeps the known thread after a resume mismatch", async () => {
-    const onThreadId = vi.fn();
-    const run = testStream({ onThreadId });
-    for (const input of ["fail", "bad-exit", "missing-id", "invalid-id"]) {
-      expect((await (await run(input)).result()).stopReason).toBe("error");
-    }
-    expect(onThreadId).not.toHaveBeenCalled();
-    expect((await (await run("ok")).result()).stopReason).toBe("stop");
-    expect(calls().every(call => !call.args.includes("resume"))).toBe(true);
-    expect((await (await run("wrong-id")).result()).errorMessage).toMatch(/different thread/u);
-    expect(onThreadId.mock.calls).toEqual([["thread-42"]]);
-    expect((await (await run("missing-id")).result()).stopReason).toBe("stop");
-    expect(calls().at(-1)!.args.slice(-2)).toEqual(["thread-42", "-"]);
-  });
-
-  it("blocks all side effects from mismatched threads and unconfirmed fresh threads", async () => {
-    const effects = { onTranscriptMessage: vi.fn(), onActivity: vi.fn(), onModifiedFile: vi.fn() };
-    const resume = testStream({ threadId: "thread-42", ...effects });
-    expect((await (await resume("wrong-id")).result()).errorMessage).toMatch(/different thread/u);
-    const fresh = testStream(effects);
-    expect((await (await fresh("missing-id")).result()).stopReason).toBe("error");
-    for (const callback of Object.values(effects)) expect(callback).not.toHaveBeenCalled();
-    expect((await (await fresh("early")).result()).stopReason).toBe("stop");
-    expect(effects.onModifiedFile).not.toHaveBeenCalledWith("too-early.ts");
-    expect(effects.onModifiedFile).toHaveBeenCalledWith("src/a.ts");
-  });
-
-  it("contains malformed statuses and bounds deep and wide structured tool payloads", async () => {
-    const onTranscriptMessage = vi.fn();
-    const run = testStream({ onTranscriptMessage });
-    expect((await (await run("deep payload")).result()).stopReason).toBe("stop");
-    const steps = onTranscriptMessage.mock.calls.map(([message]) => message);
-    expect(steps[1].content[0].text).toBe("completed\nvalid.ts");
-    expect(steps[3].content[0].text).toContain("[truncated]");
-    expect(steps[4].content[0].name).toHaveLength(128);
-    expect(steps[4].content[0].id).toHaveLength(128);
-    expect(steps[4].content[0].arguments.length).toBeLessThanOrEqual(512);
-  });
-
-  it("stops the process tree and returns a controlled error when a stream callback throws", async () => {
-    const run = testStream({ onActivity: () => { throw new Error("callback failed"); } });
-    const result = await (await run("hang")).result();
-    expect(result).toMatchObject({ stopReason: "error", errorMessage: "callback failed" });
-    const { pid, child } = calls()[0]!;
-    for (const id of [pid, child]) {
-      await expect.poll(() => {
-        try { process.kill(id, 0); return true; } catch { return false; }
-      }).toBe(false);
-    }
-  });
-
-  it("releases completed calls, caps concurrent calls and accepts a recovered retry", async () => {
-    const run = testStream({ reviewer: true });
-    expect((await (await run("You are an independent reviewer many calls")).result()).stopReason).toBe("stop");
-    expect((await (await run("You are an independent reviewer too many open")).result()).errorMessage).toMatch(/too many open/iu);
-    expect((await (await run("You are an independent reviewer retry")).result()).stopReason).toBe("stop");
-    expect(calls()[0]!.args).toEqual(["exec", "--json", ...readOnlyArgs, "--skip-git-repo-check", "-"]);
-  });
-
-  it("passes intact context and sends all pending user messages once, in order", async () => {
-    const { member_id } = await runtime.spawn(board, worker);
-    await runtime.wait(board, { timeoutSeconds: 4 });
-    const record = runtime["boardState"](board).members.get(member_id)!;
-    const agent = record.agent!;
-    expect(await runtime["metering"].transformContext(record, agent.state.messages)).toBe(agent.state.messages);
-    await agent.prompt([
-      { role: "user", content: "first queued", timestamp: 1 },
-      { role: "user", content: [{ type: "text", text: "second: " }, { type: "text", text: "details" }], timestamp: 2 },
-    ]);
-    expect(calls().map(call => call.input).slice(1)).toEqual(["first queued\n\nsecond: details"]);
-  });
-
-  it.each(["oversized", "bad-command", "bad-mcp", "bad-change", "no-reply", "malformed", "non-object",
-    "open", "error-event", "stale", "post-reasoning"])(
-    "rejects missing or unreliable reviewer verdicts (%s)", async reason => {
-      const onThreadId = vi.fn();
-      const run = testStream({ reviewer: true, readOnly: true, onThreadId });
-      const result = await (await run("You are an independent reviewer " + reason)).result();
-      expect(result).toMatchObject({ stopReason: "error", content: [], errorMessage: expect.stringMatching(/review failed/u) });
-      expect(onThreadId).not.toHaveBeenCalled();
-    },
-  );
-
-  it("redacts diagnostics before cutting the failure prefix and stderr tail", async () => {
-    const run = testStream({ redact: text => text.replaceAll("protected-value", "[redacted]") });
-    const result = await (await run("redact")).result();
-    expect(result.stopReason).toBe("error");
-    expect(result.errorMessage).toContain("[redact");
-    expect(result.errorMessage).not.toMatch(/protect|d-value/u);
-  });
-
-  it("skips invalid candidates without breaking the provider list", () => {
-    expect(resolveCodexBinary({ AGENT_TEAM_CODEX_BIN: "bad\0path" })).toBeUndefined();
-    const broken = { LOCALAPPDATA: "bad\0path", PATH: join(root, "bad\0path") };
-    expect(listModelProviders({ ...context(), env: broken }, "workspace").providers).toHaveLength(1);
-  });
-
-  it("starts keyless, meters cached input and resumes the same thread with only the new user text", async () => {
-    const { member_id } = await runtime.spawn(board, { ...worker, maxCostUsd: 0.01 });
-    const record = runtime["boardState"](board).members.get(member_id)!;
-    const first = await runtime.wait(board, { timeoutSeconds: 4 });
-    expect(first.members[0]).toMatchObject({
-      protocol: "codex-cli", status: "idle", last_summary: "finished", cost_estimable: true,
-      usage: { input: 1500, cache_read: 8500, output: 500, total_tokens: 10500, cost: { total: 0 } },
-    });
-    expect(record.codexThreadId).toBe("thread-42");
-    expect(record.costUnmeasurable).toBe(false);
-    expect(record.agent?.state.tools).toEqual([]);
-    expect(record.allowedTools.length).toBeGreaterThan(0);
-    expect(record.modifiedFiles).toEqual(new Set(["src/a.ts", "b.ts"]));
-    expect(record.activityLogs).toEqual(expect.arrayContaining([
-      expect.objectContaining({ state: "thinking" }), expect.objectContaining({ state: "reading", tool: "web_search" }),
-      expect.objectContaining({ state: "reading", tool: "mcp_tool_call" }),
-      expect.objectContaining({ state: "running_cmd", tool: "run_command" }),
-      expect.objectContaining({ state: "coding", tool: "edit_file" }),
-    ]));
-    const next = "继续检查\n" + "a".repeat(2048);
-    await runtime.message(board, { memberId: member_id, message: next });
-    const second = await runtime.wait(board, { timeoutSeconds: 4 });
-    expect(second.members[0]).toMatchObject({ status: "idle", usage: { total_tokens: 21000 } });
-    expect(record.compactionCount).toBe(0);
-    const log = calls();
-    expect(log).toHaveLength(2);
-    expect(log[0]!.args).toEqual(["exec", "--json", "--skip-git-repo-check", "-"]);
-    expect(log[0]!.input).toBe("Member: worker\nImplement carefully\nWorkspace: " + log[0]!.cwd
-      + "\nStay inside this workspace and respect task write scopes.\nAllowed tools: read_file, edit_file, run_command\n\nfirst task");
-    expect(log[1]).toMatchObject({ args: ["exec", "resume", "--json", "--skip-git-repo-check", "thread-42", "-"], input: next });
-  });
-
-  it("enforces read-only execution and refreshes model bindings when switching protocols", async () => {
-    await saveModelProvider(context(), "workspace", {
-      id: "api", displayName: "Local API", protocol: "openai-completions", baseUrl: "http://127.0.0.1/v1",
-      models: [{ id: "other", alias: "other" }],
-    });
-    const { member_id } = await runtime.spawn(board, { ...worker, readOnly: true });
-    await runtime.wait(board, { timeoutSeconds: 4 });
-    expect(calls()[0]!.args).toEqual(["exec", "--json", ...readOnlyArgs, "--skip-git-repo-check", "-"]);
-    expect(calls()[0]!.input).toContain("Read-only");
-    const record = runtime["boardState"](board).members.get(member_id)!;
-    await runtime.switchModel(board, member_id, "other");
-    expect(record.agent?.state.tools.length).toBeGreaterThan(0);
-    await runtime.switchModel(board, member_id, "high");
-    await runtime.message(board, { memberId: member_id, message: "check again" });
-    await runtime.wait(board, { timeoutSeconds: 4 });
-    expect(calls()[1]!.args).toEqual(["exec", "--json", "-m", "gpt-5.3-codex", "-c", 'model_reasoning_effort="high"',
-      ...readOnlyArgs, "--skip-git-repo-check", "-"]);
-    expect(record.agent?.state.tools).toEqual([]);
-  });
-
-  it("passes the original independent review prompt to a read-only reviewer and records its verdict", async () => {
-    const task = await board.createTask({ subject: "Inspect", description: "Inspect the patch.", caller: "lead",
-      reviewModel: "local", maxReviewRounds: 1 });
-    const author = { taskId: task.id, caller: "ext:worker", callerRole: "member" } as const;
-    const claimed = await board.updateTask({ ...author, action: "claim", expectedRevision: task.revision });
-    await board.updateTask({ ...author, action: "complete", expectedRevision: claimed.revision, output: "done" });
-    expect((await runtime.recoverReviewTasks(board)).redispatched).toEqual([task.id]);
-    await expect.poll(async () => (await board.getTask({ taskId: task.id })).review_verdict, { timeout: 4000 }).toBe("approved");
-    expect(await board.getTask({ taskId: task.id, includeReviewText: true })).toMatchObject({ accepted: true, review_output: "APPROVED: ok" });
-    expect(calls()[0]!.input).toMatch(/^You are an independent Fresh-Context Reviewer/u);
-    expect(calls()[0]!.args).toEqual(["exec", "--json", ...readOnlyArgs, "--skip-git-repo-check", "-"]);
-  });
-
-  it("reports activity before completion and kills the CLI and its child on abort", async () => {
-    const { member_id } = await runtime.spawn(board, { ...worker, initialMessage: "hang" });
-    const record = runtime["boardState"](board).members.get(member_id)!;
-    await expect.poll(() => record.activityState, { timeout: 3000 }).toBe("running_cmd");
-    const agent = record.agent!;
-    const { pid, child } = calls()[0]!;
-    expect((await runtime.kill(board, member_id)).status).toBe("killed");
-    expect(agent.state.messages.at(-1)).toMatchObject({ stopReason: "aborted" });
-    for (const id of [pid, child]) {
-      expect(id).toBeGreaterThan(0);
-      await expect.poll(() => {
-        try { process.kill(id, 0); return true; } catch { return false; }
-      }).toBe(false);
-    }
-  });
-
-  it("probes only --version for discovery and testing, and reports missing or broken installations", async () => {
-    const request = vi.fn();
-    const preset = listModelProviders(context(), "workspace").presets.find(row => row.id === "codex-cli")!;
-    expect(preset).toMatchObject({ displayName: draft.displayName, protocol: draft.protocol, baseUrl: draft.baseUrl });
-    expect(preset.apiKeyEnv).toBeUndefined();
-    const { models } = await discoverModelProvider(context(), "workspace", draft, undefined, request);
-    expect(models).toEqual(preset.models);
-    expect(models.map(model => model.id)).toEqual(["default", "gpt-6.2-sol", "gpt-6.3-astra", "gpt-5.3-codex", "gpt-5.2-codex"]);
-    expect(await testModelProvider(context(), "workspace", draft, undefined, request)).toEqual({ ok: true, modelCount: 5, models });
-    expect(calls().map(call => call.args)).toEqual([["--version"], ["--version"]]);
-    writeFileSync(join(root, "fail-version"), "");
-    await expect(testModelProvider(context(), "workspace", draft, undefined, request)).rejects.toThrow(/--version failed/u);
-    env.AGENT_TEAM_CODEX_BIN = join(root, "absent");
-    await expect(discoverModelProvider(context(), "workspace", draft, undefined, request)).rejects.toThrow(/AGENT_TEAM_CODEX_BIN.*COMMANDCODEX_CODEX_BIN/u);
-    expect(request).not.toHaveBeenCalled();
-  });
-
-  it("resolves explicit binaries, falls back on stale COMMANDCODEX_CODEX_BIN, and respects an ancestor Git checkout", () => {
-    const file = env.AGENT_TEAM_CODEX_BIN!;
-    expect(resolveCodexBinary({ COMMANDCODEX_CODEX_BIN: file })).toBe(file);
-    expect(resolveCodexBinary({ COMMANDCODEX_CODEX_BIN: join(root, "stale-codex"), PATH: dirname(file) })).toBe(
-      resolveCodexBinary({ PATH: dirname(file) }),
+    const overridden = buildCodexChildEnv(
+      { PATH: "/usr/bin", HOME: root, CODEX_HOME: join(root, ".codex") },
+      join(root, ".agent-team", ".codex"),
     );
-    expect(resolveCodexBinary({ AGENT_TEAM_CODEX_BIN: join(root, "stale-codex"), PATH: dirname(file) })).toBeUndefined();
-    if (process.platform === "win32") expect(resolveCodexBinary({ agent_team_codex_bin: file })).toBe(file);
-    mkdirSync(join(root, ".git"));
-    expect(buildCodexCliArgs({ cwd: join(root, "src"), modelId: "inherit", reasoningEffort: "off" })).toEqual(["exec", "--json", "-"]);
+    expect(overridden.CODEX_HOME).toBe(join(root, ".agent-team", ".codex"));
+
+    // Workspace isolation takes precedence over ambient CODEX_HOME, while AGENT_TEAM_CODEX_HOME overrides.
+    const wsTarget = resolveWorkspaceCodexHome({
+      env: { HOME: root, CODEX_HOME: join(root, ".codex") },
+      stateDir: join(root, ".agent-team"),
+    });
+    expect(wsTarget.codexHome).toBe(join(root, ".agent-team", ".codex"));
+    const explicitTarget = resolveWorkspaceCodexHome({
+      env: { HOME: root, AGENT_TEAM_CODEX_HOME: join(root, "custom-codex") },
+      stateDir: join(root, ".agent-team"),
+    });
+    expect(explicitTarget.codexHome).toBe(join(root, "custom-codex"));
+
+    // Rejects symlinked .agent-team/.codex pointing back at the user's main ~/.codex.
+    const symlinkWs = mkdtempSync(join(tmpdir(), "codex-symlink-guard-"));
+    try {
+      mkdirSync(join(symlinkWs, ".agent-team"), { recursive: true });
+      symlinkSync(join(root, ".codex"), join(symlinkWs, ".agent-team", ".codex"));
+      expect(() =>
+        ensureIsolatedCodexHome(resolveWorkspaceCodexHome({ env: { HOME: root }, stateDir: join(symlinkWs, ".agent-team") })),
+      ).toThrow(/symbolic link/u);
+    } finally {
+      rmSync(symlinkWs, { recursive: true, force: true });
+    }
+
+    const bin = env.AGENT_TEAM_CODEX_BIN!;
+    expect(resolveCodexBinary({ COMMANDCODEX_CODEX_BIN: bin })).toBe(bin);
+    expect(resolveCodexBinary({ COMMANDCODEX_CODEX_BIN: join(root, "missing"), PATH: dirname(bin) })).toBe(
+      resolveCodexBinary({ PATH: dirname(bin) }),
+    );
+
+    const args = buildCodexTuiArgs({
+      modelId: "gpt-6.3-astra",
+      reasoningEffort: "high",
+      readOnly: true,
+      profile: "work",
+      customBaseUrl: "https://provider.example.invalid/v1",
+      hasApiKey: true,
+      initialPrompt: "Inspect repo",
+    });
+    expect(args).toContain("--no-alt-screen");
+    expect(args).toContain("-p");
+    expect(args).toContain("work");
+    expect(args).toContain("-s");
+    expect(args).toContain("read-only");
+    expect(args).toContain("-a");
+    expect(args).toContain("never");
+    expect(args).toContain("-m");
+    expect(args).toContain("gpt-6.3-astra");
+    expect(args).toContain('model_provider="agy_provider"');
+    expect(args).toContain('model_providers.agy_provider.base_url="https://provider.example.invalid/v1"');
+    expect(args).toContain('model_providers.agy_provider.env_key="AGENT_TEAM_CODEX_API_KEY"');
+    expect(args.at(-1)).toBe("Inspect repo");
   });
 
-  it("streams final text, clamps negative usage, and redacts failed turns", async () => {
-    const run = testStream();
-    const stream = await run("boundary");
-    const events = [];
-    for await (const event of stream) events.push(event.type);
-    expect(events).toEqual(["start", "text_start", "text_delta", "text_end", "done"]);
-    const usage = (await stream.result()).usage;
-    expect(usage).toMatchObject({ input: 0, cacheRead: 2, output: 0, totalTokens: 2 });
-    expect(usage.input + usage.cacheRead + usage.output).toBe(usage.totalTokens);
-    const error = await (await run("fail")).result();
-    expect(error.stopReason).toBe("error");
-    expect(error.errorMessage).toContain("request rejected");
-    expect(error.errorMessage).toContain("[redacted]");
-    expect(error.errorMessage).not.toMatch(/secret123|Reconnecting/u);
+  it("keeps codex-cli out of presets, probes only --version, enforces credential guards, and tolerates legacy codexTransport on read", async () => {
+    const request = vi.fn();
+    expect(listModelProviders(ctx(), "workspace").presets.find((p) => p.id === "codex-cli")).toBeUndefined();
+
+    const discovered = await discoverModelProvider(ctx(), "workspace", baseDraft, undefined, request);
+    expect(discovered.models).toEqual(codexCliModels());
+    expect(await testModelProvider(ctx(), "workspace", baseDraft, undefined, request)).toEqual({
+      ok: true,
+      modelCount: 5,
+      models: discovered.models,
+    });
+    expect(request).not.toHaveBeenCalled();
+    const versionCalls = readCalls().filter((c) => c.cmd === "--version");
+    expect(versionCalls.length).toBeGreaterThanOrEqual(2);
+    expect(versionCalls.every((c) => c.codexHome === realpathSync(join(root, ".agent-team", ".codex")))).toBe(true);
+    expect(readdirSync(join(root, ".codex"))).toEqual([]);
+
+    // Rejects remote HTTPS without credentials and rejects placeholder loopback with credentials.
+    for (const bad of [{ baseUrl: "https://remote.invalid" }, { apiKey: "forbidden" }, { apiKeyEnv: "OPENAI_API_KEY" }]) {
+      await expect(saveModelProvider(ctx(), "workspace", { ...baseDraft, ...bad })).rejects.toThrow(/codex-cli/u);
+    }
+
+    // Backwards compatibility: existing models.json entries with legacy codexTransport load cleanly.
+    writeFileSync(
+      join(root, ".agent-team", "models.json"),
+      JSON.stringify({
+        providers: {
+          legacy: {
+            displayName: "Legacy Codex",
+            protocol: "codex-cli",
+            baseUrl: "https://api.legacy.invalid/v1",
+            apiKey: "sk-legacy-12345678",
+            codexTransport: "exec",
+            aliases: ["legacy/gpt-6.3-astra"],
+          },
+        },
+        models: {
+          "legacy/gpt-6.3-astra": {
+            protocol: "codex-cli",
+            baseUrl: "https://api.legacy.invalid/v1",
+            modelId: "gpt-6.3-astra",
+            apiKey: "sk-legacy-12345678",
+            codexTransport: "exec",
+          },
+        },
+      }),
+    );
+    const registry = loadModelRegistry(root, { globalConfigPath, env });
+    expect(registry.getModel("legacy/gpt-6.3-astra").protocol).toBe("codex-cli");
+    const listed = listModelProviders(ctx(), "workspace");
+    expect(listed.providers.find((p) => p.id === "legacy")).toBeDefined();
+    expect(listed.providers.find((p) => p.id === "legacy")).not.toHaveProperty("codexTransport");
+
+    // Probe failure when binary exits non-zero.
+    writeFileSync(join(root, "fail-version"), "");
+    await expect(testModelProvider(ctx(), "workspace", baseDraft, undefined, request)).rejects.toThrow(/--version failed/u);
+  });
+
+  it("runs multi-turn interactive TUI in one real PTY, dismisses trust prompt, streams tools/thinking/usage, and switches models cleanly", async () => {
+    await runtime.spawn(board, {
+      name: "coder",
+      modelAlias: "codex-default",
+      rolePrompt: "Work cleanly.",
+      initialMessage: "SHOW_TRUST_PROMPT DO_TOOLS initial task",
+      allowedTools,
+    });
+    const turn1 = await runtime.wait(board, { memberIds: ["ext:coder"], mode: "all", timeoutSeconds: 10 });
+    const snap1 = turn1.members.find((m) => m.member_id === "ext:coder");
+    expect(snap1?.status).toBe("idle");
+    expect(snap1?.last_summary).toContain("TUI turn 1");
+    expect(snap1?.usage.total_tokens).toBe(145);
+
+    const callsAfter1 = readCalls();
+    const tui1 = callsAfter1.find((c) => c.cmd === "tui");
+    expect(tui1?.isTTY).toBe(true);
+    expect(tui1?.term).toBe("xterm-256color");
+    expect(tui1?.sandbox).toBe("workspace-write");
+    expect(tui1?.codexHome).toBe(realpathSync(join(root, ".agent-team", ".codex")));
+    expect(existsSync(join(root, ".agent-team", ".codex", "sessions"))).toBe(true);
+    expect(readdirSync(join(root, ".codex"))).toEqual([]);
+    expect(callsAfter1.some((c) => c.event === "trust_confirmed")).toBe(true);
+    expect(tui1?.envKeys).not.toContain("OPENAI_API_KEY");
+
+    // Turn 2 reuses the SAME live PTY process via bracketed paste.
+    await runtime.message(board, { memberId: "ext:coder", message: "Follow-up question line 1\nline 2" });
+    const turn2 = await runtime.wait(board, { memberIds: ["ext:coder"], mode: "all", timeoutSeconds: 10 });
+    const snap2 = turn2.members.find((m) => m.member_id === "ext:coder");
+    expect(snap2?.status).toBe("idle");
+    expect(snap2?.last_summary).toContain("TUI turn 2");
+    expect(readCalls().filter((c) => c.cmd === "tui")).toHaveLength(1);
+
+    // Verify member transcript recorded thinking, tool call, tool result, and replies.
+    const transcript = await runtime.memberTranscript(board, "ext:coder", 0, 50);
+    const rawTranscript = JSON.stringify(transcript.entries);
+    expect(rawTranscript).toContain("Inspecting workspace files");
+    expect(rawTranscript).toContain("run_command");
+    expect(rawTranscript).toContain("src/app.ts");
+
+    // switchModel to read-only codex-astra restarts PTY with new model and read-only sandbox.
+    await runtime.switchModel(board, "ext:coder", "codex-astra");
+    await runtime.message(board, { memberId: "ext:coder", message: "Inspect after switch" });
+    const turn3 = await runtime.wait(board, { memberIds: ["ext:coder"], mode: "all", timeoutSeconds: 10 });
+    const snap3 = turn3.members.find((m) => m.member_id === "ext:coder");
+    expect(snap3?.status).toBe("idle");
+    expect(snap3?.last_summary).toContain("model=gpt-6.3-astra");
+    expect(snap3?.last_summary).toContain("sandbox=read-only");
+    expect(readCalls().filter((c) => c.cmd === "tui")).toHaveLength(2);
+  });
+
+  it("supports remote HTTPS baseUrl + API key with env isolation, redaction, and concurrent multi-teammate rollout matching", async () => {
+    const keyA = "sk-test-a-secret-11111111";
+    const keyB = "sk-test-b-secret-22222222";
+    await saveModelProvider(ctx(), "workspace", {
+      id: "provider-a",
+      displayName: "Provider A Codex",
+      protocol: "codex-cli",
+      baseUrl: "https://provider-a.example.invalid/v1",
+      apiKey: keyA,
+      codexProfile: "profile_a",
+      models: [{ id: "gpt-6.3-astra", alias: "provider-a/astra", allowedTools: [...allowedTools] }],
+    });
+    await saveModelProvider(ctx(), "workspace", {
+      id: "provider-b",
+      displayName: "Provider B Codex",
+      protocol: "codex-cli",
+      baseUrl: "https://provider-b.example.invalid/v1",
+      apiKey: keyB,
+      models: [{ id: "gpt-6.3-astra", alias: "provider-b/astra", allowedTools: [...allowedTools] }],
+    });
+
+    // Re-fetching without re-typing apiKey retains stored credential.
+    const refetched = await discoverModelProvider(ctx(), "workspace", {
+      id: "provider-a",
+      displayName: "Provider A Codex",
+      protocol: "codex-cli",
+      baseUrl: "https://provider-a.example.invalid/v1",
+      codexProfile: "profile_a",
+    });
+    expect(refetched.models).toEqual(codexCliModels());
+
+    // Spawn BOTH concurrently in the exact same workspace.
+    await Promise.all([
+      runtime.spawn(board, { name: "worker-a", modelAlias: "provider-a/astra", rolePrompt: "A", initialMessage: "ping-alpha", allowedTools }),
+      runtime.spawn(board, { name: "worker-b", modelAlias: "provider-b/astra", rolePrompt: "B", initialMessage: "ping-beta", allowedTools }),
+    ]);
+    const waited = await runtime.wait(board, { memberIds: ["ext:worker-a", "ext:worker-b"], mode: "all", timeoutSeconds: 10 });
+    const summaryA = waited.members.find((m) => m.member_id === "ext:worker-a")?.last_summary ?? "";
+    const summaryB = waited.members.find((m) => m.member_id === "ext:worker-b")?.last_summary ?? "";
+
+    expect(summaryA).toContain("ping-alpha");
+    expect(summaryA).toContain("profile=profile_a");
+    expect(summaryA).not.toContain(keyA);
+
+    expect(summaryB).toContain("ping-beta");
+    expect(summaryB).toContain("profile=default");
+    expect(summaryB).not.toContain(keyB);
+
+    const tuiCalls = readCalls().filter((c) => c.cmd === "tui");
+    const callA = tuiCalls.find((c) => c.codexApiKey === keyA);
+    const callB = tuiCalls.find((c) => c.codexApiKey === keyB);
+    expect(callA?.configOverrides).toContain('model_providers.agy_provider.base_url="https://provider-a.example.invalid/v1"');
+    expect(callB?.configOverrides).toContain('model_providers.agy_provider.base_url="https://provider-b.example.invalid/v1"');
+    expect(JSON.stringify(callA?.argv)).not.toContain(keyA);
+    expect(JSON.stringify(callB?.argv)).not.toContain(keyB);
+  });
+
+  it("delivers live mid-turn steering, handles ESC abort on kill, and surfaces 403 rollout errors cleanly", async () => {
+    // 1. Live mid-turn steering via PTY bracketed paste.
+    await runtime.spawn(board, {
+      name: "steerer",
+      modelAlias: "codex-default",
+      rolePrompt: "Work carefully.",
+      initialMessage: "HOLD_FOR_EVENT",
+      allowedTools,
+    });
+    await expect.poll(() => readCalls().some((c) => c.cmd === "tui"), { timeout: 5000 }).toBe(true);
+    await new Promise((r) => setTimeout(r, 250));
+
+    const steered = await runtime.message(board, {
+      memberId: "ext:steerer",
+      message: "Pivot to auth.ts",
+      deliveryMode: "steering",
+    });
+    expect(steered.delivery).toBe("queued_steering");
+    const steerDone = await runtime.wait(board, { memberIds: ["ext:steerer"], mode: "all", timeoutSeconds: 8 });
+    expect(steerDone.members.find((m) => m.member_id === "ext:steerer")?.last_summary).toBe("Steered mid-turn: Pivot to auth.ts");
+
+    // 2. ESC interrupt on kill.
+    await runtime.spawn(board, {
+      name: "abortable",
+      modelAlias: "codex-default",
+      rolePrompt: "Work carefully.",
+      initialMessage: "HOLD_FOR_EVENT",
+      allowedTools,
+    });
+    await expect.poll(() => readCalls().filter((c) => c.cmd === "tui").length >= 2, { timeout: 5000 }).toBe(true);
+    await new Promise((r) => setTimeout(r, 250));
+    const killed = await runtime.kill(board, "ext:abortable");
+    expect(killed.status).toBe("killed");
+
+    // 3. Structured 403 error from task_complete.error.
+    await runtime.spawn(board, {
+      name: "err403",
+      modelAlias: "codex-default",
+      rolePrompt: "Work carefully.",
+      initialMessage: "TRIGGER_403",
+      allowedTools,
+    });
+    const errDone = await runtime.wait(board, { memberIds: ["ext:err403"], mode: "all", timeoutSeconds: 8 });
+    const errSnap = errDone.members.find((m) => m.member_id === "ext:err403");
+    expect(errSnap?.status).toBe("failed");
+    expect(errSnap?.last_error).toContain("403 Forbidden");
+  });
+
+  it("meters per-step Codex turns, USD pricing, unpriced remote honesty, commentary/custom_tool_call transcripts, and mid-turn budget cutoffs", async () => {
+    await saveModelProvider(ctx(), "workspace", {
+      id: "priced-provider",
+      displayName: "Priced Provider",
+      protocol: "codex-cli",
+      baseUrl: "https://priced.example.invalid/v1",
+      apiKey: "sk-priced-secret-12345678",
+      models: [
+        {
+          id: "gpt-6.3-astra",
+          alias: "priced-provider/astra",
+          allowedTools: [...allowedTools],
+          pricing: { input: 2.5, output: 10, cacheRead: 0.5, cacheWrite: 0 },
+        },
+        {
+          id: "gpt-5.4",
+          alias: "priced-provider/unpriced",
+          allowedTools: [...allowedTools],
+        },
+      ],
+    });
+
+    // 1. Multi-step Codex turn: 2 model steps (no double-count from duplicate token_count),
+    // exact USD pricing calculation, and live commentary + custom_tool_call transcript capture.
+    await runtime.spawn(board, {
+      name: "auditor",
+      modelAlias: "priced-provider/astra",
+      rolePrompt: "Audit thoroughly.",
+      initialMessage: "MULTI_STEP_AUDIT",
+      allowedTools,
+    });
+    const auditDone = await runtime.wait(board, { memberIds: ["ext:auditor"], mode: "all", timeoutSeconds: 10 });
+    const auditSnap = auditDone.members.find((m) => m.member_id === "ext:auditor");
+    expect(auditSnap?.status).toBe("idle");
+    expect(auditSnap?.turn_count).toBe(2);
+    expect(auditSnap?.usage_by_model?.[0]?.requests).toBe(2);
+    expect(auditSnap?.usage.input).toBe(1800); // (1000-200) + (2000-1000)
+    expect(auditSnap?.usage.cache_read).toBe(1200); // 200 + 1000
+    expect(auditSnap?.usage.output).toBe(300); // 100 + 200
+    expect(auditSnap?.usage.total_tokens).toBe(3300);
+    expect(auditSnap?.cost_estimable).toBe(true);
+    // Expected USD: (1800 * 2.5 + 1200 * 0.5 + 300 * 10) / 1e6 = (4500 + 600 + 3000) / 1e6 = 0.0081
+    expect(auditSnap?.usage.cost.total).toBeCloseTo(0.0081, 6);
+
+    const transcript = await runtime.memberTranscript(board, "ext:auditor", 0, 50);
+    const rawTranscript = JSON.stringify(transcript.entries);
+    expect(rawTranscript).toContain("Checking diff and tools first.");
+    expect(rawTranscript).toContain("ALL_TOOLS.map");
+    expect(rawTranscript).toContain("git diff --stat");
+    expect(rawTranscript).toContain("Audit complete across 2 Codex model steps.");
+
+    // 2. Unpriced remote Codex endpoint honestly reports cost_estimable: false.
+    await runtime.spawn(board, {
+      name: "unpriced-w",
+      modelAlias: "priced-provider/unpriced",
+      rolePrompt: "Check.",
+      initialMessage: "simple check",
+      allowedTools,
+    });
+    const unpricedDone = await runtime.wait(board, { memberIds: ["ext:unpriced-w"], mode: "all", timeoutSeconds: 10 });
+    const unpricedSnap = unpricedDone.members.find((m) => m.member_id === "ext:unpriced-w");
+    expect(unpricedSnap?.status).toBe("idle");
+    expect(unpricedSnap?.cost_estimable).toBe(false);
+    expect(unpricedSnap?.usage_by_model?.[0]?.priced).toBe(false);
+
+    // 3. Mid-turn maxTurns cutoff: stops via ESC after Step 1 before Step 2 runs, pausing as blocked.
+    await runtime.spawn(board, {
+      name: "turn-capped",
+      modelAlias: "priced-provider/astra",
+      rolePrompt: "Audit.",
+      initialMessage: "MULTI_STEP_AUDIT",
+      allowedTools,
+      maxTurns: 1,
+    });
+    const cappedDone = await runtime.wait(board, { memberIds: ["ext:turn-capped"], mode: "all", timeoutSeconds: 10 });
+    const cappedSnap = cappedDone.members.find((m) => m.member_id === "ext:turn-capped");
+    expect(cappedSnap?.status).toBe("blocked");
+    expect(cappedSnap?.turn_count).toBe(1);
+    expect(cappedSnap?.budget.exhausted).toContain("turns");
+    expect(cappedSnap?.usage.total_tokens).toBe(1100); // Stopped after Step 1 (1000+100), Step 2 never ran!
+
+    // 4. Mid-turn maxCostUsd cutoff: Step 1 costs $0.0031 > $0.002 ceiling -> stops immediately via ESC.
+    await runtime.spawn(board, {
+      name: "cost-capped",
+      modelAlias: "priced-provider/astra",
+      rolePrompt: "Audit.",
+      initialMessage: "MULTI_STEP_AUDIT",
+      allowedTools,
+      maxCostUsd: 0.002,
+    });
+    const costDone = await runtime.wait(board, { memberIds: ["ext:cost-capped"], mode: "all", timeoutSeconds: 10 });
+    const costSnap = costDone.members.find((m) => m.member_id === "ext:cost-capped");
+    expect(costSnap?.status).toBe("blocked");
+    expect(costSnap?.turn_count).toBe(1);
+    expect(costSnap?.budget.exhausted).toContain("cost");
+    expect(costSnap?.usage.cost.total).toBeCloseTo(0.0031, 6);
   });
 });

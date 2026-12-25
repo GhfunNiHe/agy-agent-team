@@ -65,6 +65,7 @@ export interface ModelSettingsPanel {
 }
 
 const PROTOCOLS = ["openai-completions", "openai-responses", "anthropic", "google", "codex-cli"] as const;
+const CODEX_PROFILE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u;
 const PROTOCOL_LABELS: Record<Protocol, string> = {
   "codex-cli": "Codex CLI (Local Subscription)",
   "openai-completions": "OpenAI Chat Completions",
@@ -136,6 +137,7 @@ interface Provider {
   baseUrl: string;
   apiKeyEnv?: string;
   presetId?: string;
+  codexProfile?: string;
   models: Model[];
   credential: { configured: boolean; keyPreview?: string; envVar?: string; envDetected: boolean };
 }
@@ -178,6 +180,7 @@ interface ConnectionValues {
   protocol: string;
   address: string;
   env: string;
+  codexProfile: string;
 }
 
 interface Editor {
@@ -194,6 +197,8 @@ interface Editor {
   protocol: HTMLSelectElement;
   baseUrl: HTMLInputElement;
   apiKeyEnv: HTMLInputElement;
+  codexProfile: HTMLInputElement;
+  codexSection: HTMLElement;
   password: HTMLInputElement;
   clearKey: HTMLInputElement;
   clearLabel: HTMLElement;
@@ -304,9 +309,13 @@ function parseListing(value: unknown): Listing {
       const preview = text(credential.keyPreview, 40);
       const envVar = text(credential.envVar, 128);
       const presetId = text(row.presetId, 64);
+      const rawCodexProfile = text(row.codexProfile, 64)?.trim();
+      const codexProfile = rawCodexProfile && CODEX_PROFILE.test(rawCodexProfile) && !rawCodexProfile.includes("..")
+        ? rawCodexProfile : undefined;
       return {
         ...parseProviderBase(row),
         presetId: presetId && PROVIDER_ID.test(presetId) ? presetId : undefined,
+        ...(codexProfile === undefined ? {} : { codexProfile }),
         models: row.models.map(parseSavedModel),
         credential: {
           configured: credential.configured === true,
@@ -495,9 +504,11 @@ export function createModelSettingsPanel(root: HTMLElement, call: Call, onStateC
 
   function draftValues(target: Editor): string {
     // Only committed draft values matter. Picker filters, pending checkboxes and disclosure are view state.
+    const showCodex = target.mode === "custom" && target.protocol.value === "codex-cli";
     return JSON.stringify([
       target.mode === "preset" ? target.preset.value : "", target.id.value.trim(), target.displayName.value.trim(),
       target.protocol.value, target.baseUrl.value.trim(), target.apiKeyEnv.value.trim(), target.clearKey.checked,
+      showCodex ? target.codexProfile.value.trim() : "",
       [...target.models.values()].map((model) => {
         const controls = target.modelNodes.get(model.id);
         return [model.id, model.alias.trim(), model.contextWindow, model.maxTokens, model.reasoningEffort, model.maxTurns,
@@ -568,7 +579,15 @@ export function createModelSettingsPanel(root: HTMLElement, call: Call, onStateC
       if (!provider.presetId) title.append(el("span", "ms-caption", () => t("modelSettings.toolPresetLabels2")));
       const credential = credentialBadge(provider);
       credential.id = `ms-hint-${panelId}-${++nextHint}`;
-      info.append(title, actions(credential, el("span", "ms-caption", () => t("modelSettings.renderList.caption", { modelsCount: provider.models.length }))));
+      const metaNodes: Node[] = [
+        credential,
+        el("span", "ms-caption", () => t("modelSettings.renderList.caption", { modelsCount: provider.models.length })),
+      ];
+      if (provider.protocol === "codex-cli") {
+        const suffix = provider.codexProfile ? ` · -p ${provider.codexProfile}` : "";
+        metaNodes.push(el("span", "ms-caption ms-mono", `codex-tui${suffix}`));
+      }
+      info.append(title, actions(...metaNodes));
       const expanded = editor?.existing?.id === provider.id;
       const edit = button(() => expanded ? t("chrome.stats.collapseModels") : t("modelSettings.renderList.edit"), "ms-quiet");
       edit.dataset.action = "edit-provider";
@@ -709,6 +728,7 @@ export function createModelSettingsPanel(root: HTMLElement, call: Call, onStateC
     target.protocol.value = preset.protocol;
     target.baseUrl.value = preset.baseUrl;
     target.apiKeyEnv.value = preset.apiKeyEnv ?? "";
+    target.codexProfile.value = "";
   }
 
   function openEditor(existing?: Provider): void {
@@ -779,6 +799,16 @@ export function createModelSettingsPanel(root: HTMLElement, call: Call, onStateC
     const apiKeyEnv = input("text", () => t("modelSettings.openEditor.apiKeyEnv"), 128);
     apiKeyEnv.value = existing?.apiKeyEnv ?? "";
     apiKeyEnv.name = "apiKeyEnv";
+    const codexProfile = input("text", () => t("modelSettings.openEditor.codexProfilePlaceholder"), 64);
+    codexProfile.value = existing?.codexProfile ?? "";
+    codexProfile.name = "codexProfile";
+    const codexProfileField = field(
+      () => t("modelSettings.openEditor.codexProfileField"),
+      codexProfile,
+      () => t("modelSettings.openEditor.codexProfileHint"),
+    );
+    const codexSection = el("div", "ms-codex-fields");
+    codexSection.append(codexProfileField);
     const password = input("password", "", 4096);
     password.autocomplete = "new-password";
     const clearKey = el("input");
@@ -838,25 +868,30 @@ export function createModelSettingsPanel(root: HTMLElement, call: Call, onStateC
 
     const selected = presets.get(preset.value);
     const pristineConnection = (entry: Preset | undefined): ConnectionValues => entry
-      ? { id: defaultId(entry), name: entry.displayName, protocol: entry.protocol, address: entry.baseUrl, env: entry.apiKeyEnv ?? "" }
-      : { id: "", name: "", protocol: "openai-completions", address: "", env: "" };
+      ? { id: defaultId(entry), name: entry.displayName, protocol: entry.protocol, address: entry.baseUrl, env: entry.apiKeyEnv ?? "", codexProfile: "" }
+      : { id: "", name: "", protocol: "openai-completions", address: "", env: "", codexProfile: "" };
     const modePristine: Record<Mode, ConnectionValues> = {
       preset: pristineConnection(selected), custom: pristineConnection(undefined),
     };
     const mode = existing ? (existing.presetId ? "preset" : "custom") : selected ? "preset" : "custom";
     const models = new Map(existing?.models.map((model) => [model.id, editable({ ...model, label: selected?.models.find((entry) => entry.id === model.id)?.label })]));
     const target: Editor = {
-      existing, mode, baseline: "", form, fields, disclosure, id, displayName, protocol, baseUrl, apiKeyEnv, password, clearKey, clearLabel, credential, preset,
+      existing, mode, baseline: "", form, fields, disclosure, id, displayName, protocol, baseUrl, apiKeyEnv,
+      codexProfile, codexSection, password, clearKey, clearLabel, credential, preset,
       models, modelNodes: new Map(), pickerSection, modelList, modelCount, manual, manualToggle, discard,
       feedback: note, fetchButton, testButton, saveButton, cancelButton: cancel,
     };
-    const captureConnection = () => ({ id: id.value, name: displayName.value, protocol: protocol.value, address: baseUrl.value, env: apiKeyEnv.value });
+    const captureConnection = (): ConnectionValues => ({
+      id: id.value, name: displayName.value, protocol: protocol.value, address: baseUrl.value, env: apiKeyEnv.value,
+      codexProfile: codexProfile.value,
+    });
     function setConnection(values: ConnectionValues): void {
       id.value = values.id;
       displayName.value = values.name;
       protocol.value = values.protocol;
       baseUrl.value = values.address;
       apiKeyEnv.value = values.env;
+      codexProfile.value = values.codexProfile;
     }
     if (!existing && mode === "preset" && selected) applyPreset(target, selected);
     let typedOrigin = currentUrl(baseUrl.value)?.origin;
@@ -881,6 +916,7 @@ export function createModelSettingsPanel(root: HTMLElement, call: Call, onStateC
       }
       typedOrigin = origin;
       defaults.hidden = !presets.has(preset.value);
+      codexSection.hidden = target.mode !== "custom" || protocol.value !== "codex-cli";
       closePicker(target);
       for (const model of models.values()) updateModelCaption(target, model);
       updateCredential(target);
@@ -895,8 +931,9 @@ export function createModelSettingsPanel(root: HTMLElement, call: Call, onStateC
       bindSettingsCopy(modeHint, "textContent", () => builtIn ? t("modelSettings.renderMode.modeHintTextContent") : t("modelSettings.renderMode.modeHintTextContent2"));
       bindSettingsCopy(envLabel, "textContent", () => builtIn ? t("modelSettings.renderMode.envLabelTextContent") : t("modelSettings.openEditor.environmentField"));
       primary.replaceChildren(...(builtIn ? [presetField, passwordField, credential]
-        : [idField, nameField, addressField, protocolField, passwordField, credential]));
+        : [idField, nameField, addressField, protocolField, codexSection, passwordField, credential]));
       advanced.replaceChildren(...(builtIn ? [addressField, environmentField, clearLabel, defaults] : [environmentField, clearLabel]));
+      codexSection.hidden = builtIn || protocol.value !== "codex-cli";
       disclosure.open = false;
       refreshSettingsCopy(form);
     }
@@ -967,7 +1004,10 @@ export function createModelSettingsPanel(root: HTMLElement, call: Call, onStateC
         modePristine.preset = pristineConnection(next);
       }
       else if (existing?.presetId === preset.value) {
-        setConnection({ id: existing.id, name: existing.displayName, protocol: existing.protocol, address: existing.baseUrl, env: existing.apiKeyEnv ?? "" });
+        setConnection({
+          id: existing.id, name: existing.displayName, protocol: existing.protocol, address: existing.baseUrl,
+          env: existing.apiKeyEnv ?? "", codexProfile: existing.codexProfile ?? "",
+        });
       }
       clearFieldIssue(target);
       onConnectionChange();
@@ -986,7 +1026,13 @@ export function createModelSettingsPanel(root: HTMLElement, call: Call, onStateC
     const onAddressEdit = () => onConnectionChange(true);
     baseUrl.addEventListener("input", onAddressEdit);
     baseUrl.addEventListener("change", onAddressEdit);
-    protocol.addEventListener("change", () => closePicker(target));
+    protocol.addEventListener("change", () => {
+      if (protocol.value === "codex-cli" && !baseUrl.value.trim()) {
+        baseUrl.value = "http://127.0.0.1/codex-cli";
+      }
+      onConnectionChange();
+    });
+    codexProfile.addEventListener("input", () => closePicker(target));
     const onEnvEdit = (): void => {
       envOrigin = currentUrl(baseUrl.value)?.origin;
       target.envClearedForOrigin = false;
@@ -1434,8 +1480,23 @@ export function createModelSettingsPanel(root: HTMLElement, call: Call, onStateC
     if (!local && !apiKey && !retainsKey && !apiKeyEnv) {
       throw new FormIssue(() => t("modelSettings.requestEditor.copy10"), clearKey ? target.apiKeyEnv : target.password);
     }
+    let codexProfile: string | undefined;
+    if (protocol === "codex-cli") {
+      if (target.mode === "custom") {
+        const trimmedProfile = target.codexProfile.value.trim();
+        if (trimmedProfile) {
+          if (!CODEX_PROFILE.test(trimmedProfile) || trimmedProfile.includes("..")) {
+            throw new FormIssue(() => t("modelSettings.requestEditor.codexProfileInvalid"), target.codexProfile);
+          }
+          codexProfile = trimmedProfile;
+        }
+      } else {
+        codexProfile = target.existing?.codexProfile;
+      }
+    }
     const draft = {
       id, displayName, protocol, baseUrl,
+      ...(codexProfile === undefined ? {} : { codexProfile }),
       ...(apiKeyEnv ? { apiKeyEnv } : {}),
       ...(apiKey ? { apiKey } : {}),
       ...(clearKey ? { clearKey } : {}),

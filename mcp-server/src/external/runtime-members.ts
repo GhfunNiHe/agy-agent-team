@@ -8,10 +8,10 @@ import type { ActivityState } from "../activity.js";
 import { resolveRuntimePolicy } from "../runtime-policy.js";
 import type { TaskBoard } from "../task-board.js";
 import { TeamError, type CompactTaskView } from "../types.js";
-import { MAX_MODEL_ALIAS_LENGTH } from "./config.js";
+import { isCodexInheritBaseUrl, MAX_MODEL_ALIAS_LENGTH } from "./config.js";
 import type { ExternalModelConfig, ModelRegistry, Redactor, WorkspaceToolName } from "./config.js";
-import { createExternalModel } from "./model-factory.js";
-import { createCodexStreamFn } from "./codex-cli-adapter.js";
+import { createExternalModel, type ExternalModelRuntime } from "./model-factory.js";
+import { CodexTuiSession } from "./codex-tui-session.js";
 import { buildForkHandoff } from "./runtime-context.js";
 import type { KillResult, SpawnMemberArgs, SpawnResult, SwitchModelResult } from "./runtime-contracts.js";
 import type { RuntimeDelivery } from "./runtime-delivery.js";
@@ -66,7 +66,10 @@ interface RuntimeMembersDependencies {
   readonly home: string | undefined;
   readonly policyText: string;
   readonly tools: Pick<RuntimeTools, "buildTools" | "beforeToolCall" | "afterToolCall">;
-  readonly metering: Pick<RuntimeMetering, "switchModelBudget" | "transformContext" | "wrapStreamFn" | "finishTurn" | "cancelOverflowRecovery">;
+  readonly metering: Pick<
+    RuntimeMetering,
+    "switchModelBudget" | "transformContext" | "wrapStreamFn" | "finishTurn" | "cancelOverflowRecovery" | "noteCodexStep" | "checkCodexBudgetBeforeTool"
+  >;
   readonly runs: Pick<RuntimeRuns, "startRun" | "startContinuation" | "handleAgentEvent" | "resumeMemberTasks" | "pendingTaskBlocks">;
   readonly recovery: Pick<RuntimeRecovery, "persistExecution" | "persistExecutionBeforeRun" | "stopHeartbeat" | "drainHeartbeats" | "recordInterruptedByKill">;
   readonly delivery: Pick<RuntimeDelivery, "detachFollowUps" | "clearMemberQueue">;
@@ -245,7 +248,7 @@ export class RuntimeMembers {
   startMemberSetup(
     state: BoardState,
     record: MemberRecord,
-    external: { model: Model<Api>; streamFn: StreamFn },
+    external: ExternalModelRuntime,
     signal: AbortSignal | undefined,
     options?: MemberSetupOptions,
   ): Promise<void> {
@@ -345,10 +348,17 @@ export class RuntimeMembers {
         ? config.maxTurns
         : (record.readOnly ? policy.readOnlyMaxTurns : policy.defaultMaxTurns));
     const previousModelAlias = record.modelAlias;
+    const prevCodexTransport = record.config.codexTransport;
+    const prevCodexProfile = record.config.codexProfile;
+    const prevBaseUrl = record.config.baseUrl;
     record.modelAlias = config.alias;
     record.modelId = config.modelId;
     record.protocol = config.protocol;
     record.config = config;
+    if (prevCodexTransport !== config.codexTransport || prevCodexProfile !== config.codexProfile
+      || prevBaseUrl !== config.baseUrl) {
+      delete record.codexThreadId;
+    }
     record.policy = policy;
     this.deps.metering.switchModelBudget(record, resolvedMaxTurns);
     record.defaultEffort = config.reasoningEffort ?? "off";
@@ -562,36 +572,67 @@ export class RuntimeMembers {
     }
   }
 
-  private bindModel(record: MemberRecord, external: { model: Model<Api>; streamFn: StreamFn }) {
+  private bindModel(record: MemberRecord, external: ExternalModelRuntime) {
     if (record.protocol !== "codex-cli") {
       delete record.codexThreadId;
+      if (record.codexSession !== undefined) {
+        void record.codexSession.dispose().catch(() => undefined);
+        delete record.codexSession;
+      }
       record.streamFn = external.streamFn;
       return this.deps.tools.buildTools(record.state, record);
     }
     const effectiveReadOnly = codexReadOnly(record, record.allowedTools);
-    record.streamFn = createCodexStreamFn(external.model, {
-      cwd: record.workspacePath, env: this.deps.env, name: record.name, rolePrompt: record.rolePrompt,
-      readOnly: effectiveReadOnly, allowedTools: record.allowedTools,
-      reviewer: record.reviewTaskId !== undefined, threadId: record.codexThreadId,
-      reasoningEffort: record.defaultEffort, redact: record.redact,
-      onThreadId: id => { record.codexThreadId = id; },
-      onActivity: (state, tool) => this.deps.noteActivity(record, state, tool),
-      onModifiedFile: file => record.modifiedFiles.add(file),
-      onPublishedReply: reply => record.transcript.markPublished(reply),
-      onTranscriptMessage: (message, progress) => {
-        record.transcriptDiverged = true;
-        record.transcript.appendStep(message, progress);
-        record.updatedAt = Date.now();
-        this.deps.batchActivity(record.state);
-      },
-    });
+    const customBaseUrl = isCodexInheritBaseUrl(record.config.baseUrl) ? undefined : record.config.baseUrl;
+    const apiKey = external.getCodexApiKey?.();
+    const onTranscriptMessage = (message: unknown, progress?: boolean): void => {
+      record.transcriptDiverged = true;
+      record.transcript.appendStep(message, progress);
+      record.updatedAt = Date.now();
+      this.deps.batchActivity(record.state);
+    };
+    const relStateDir = path.relative(record.state.workspaceRoot, record.state.stateDir);
+    const codexStateDir = record.toolWorkspaceRoot
+      && relStateDir && !relStateDir.startsWith("..") && !path.isAbsolute(relStateDir)
+      ? path.join(record.toolWorkspaceRoot, relStateDir)
+      : record.state.stateDir;
+    const binding = {
+      cwd: record.workspacePath,
+      codexStateDir,
+      env: this.deps.env,
+      name: record.name,
+      profile: record.config.codexProfile,
+      customBaseUrl,
+      apiKey,
+      rolePrompt: record.rolePrompt,
+      readOnly: effectiveReadOnly,
+      allowedTools: record.allowedTools,
+      reviewer: record.reviewTaskId !== undefined,
+      reasoningEffort: record.defaultEffort,
+      redact: record.redact,
+      onThreadId: (id: string) => { record.codexThreadId = id; },
+      onActivity: (state: ActivityState, tool?: string) => this.deps.noteActivity(record, state, tool),
+      onModifiedFile: (file: string) => { record.modifiedFiles.add(file); },
+      onStepMetered: (usage: Parameters<RuntimeMetering["noteCodexStep"]>[1], sawTool: boolean) =>
+        this.deps.metering.noteCodexStep(record, usage, sawTool),
+      onToolBudgetCheck: () => this.deps.metering.checkCodexBudgetBeforeTool(record),
+      onPublishedReply: (reply: Parameters<MemberRecord["transcript"]["markPublished"]>[0]) =>
+        record.transcript.markPublished(reply),
+      onTranscriptMessage,
+    };
+    if (record.codexSession !== undefined) {
+      record.codexSession.updateBinding(binding);
+    } else {
+      record.codexSession = new CodexTuiSession(binding);
+    }
+    record.streamFn = record.codexSession.createStreamFn(external.model);
     return [];
   }
 
   private async setupMember(
     state: BoardState,
     record: MemberRecord,
-    external: { model: Model<Api>; streamFn: StreamFn },
+    external: ExternalModelRuntime,
     signal: AbortSignal | undefined,
     options: MemberSetupOptions = {},
   ): Promise<void> {
@@ -767,6 +808,10 @@ export class RuntimeMembers {
       }
     }
     const idleConfirmed = agent === null || await waitBounded(agent.waitForIdle(), IDLE_TIMEOUT_MS);
+    if (record.codexSession !== undefined) {
+      await record.codexSession.dispose().catch(() => undefined);
+      delete record.codexSession;
+    }
     const unsubscribe = record.unsubscribe;
     record.unsubscribe = null;
     if (unsubscribe !== null) {

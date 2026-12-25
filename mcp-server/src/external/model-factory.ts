@@ -66,6 +66,7 @@ import type {
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai/utils/event-stream";
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 import {
+  isCodexInheritBaseUrl,
   isModelAlias,
   type ExternalModelConfig,
   type ExternalProtocol,
@@ -73,7 +74,8 @@ import {
   type ReasoningEffort,
 } from "./config.js";
 import { isLoopbackHost } from "./configured-json.js";
-import { createCodexStreamFn } from "./codex-cli-adapter.js";
+import { CodexTuiSession } from "./codex-tui-session.js";
+import { redactCredentialShapes } from "./config.js";
 import { TeamError } from "../types.js";
 
 /**
@@ -197,6 +199,8 @@ export interface ExternalModelRuntime {
   readonly model: Model<Api>;
   /** Stream function with the configured credential bound in its closure. */
   readonly streamFn: StreamFn;
+  /** Closure-scoped credential accessor for custom remote codex-cli endpoints. */
+  readonly getCodexApiKey?: () => string | undefined;
 }
 
 /** The values the factory needs from a config entry, after validation. */
@@ -443,7 +447,7 @@ function buildModel(config: ResolvedConfig): Model<Api> {
     baseUrl: config.baseUrl,
     input: ["text"],
     cost:
-      config.protocol === "codex-cli" || config.pricing === undefined
+      config.pricing === undefined
         ? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
         : {
             input: config.pricing.input,
@@ -600,17 +604,35 @@ export function createExternalModel(config: ExternalModelConfig, apiKey: string)
   const resolved = readConfig(config);
   const endpoint = new URL(resolved.baseUrl);
   const keyless = apiKey === "" && isLoopbackHost(endpoint.hostname);
-  if (resolved.protocol === "codex-cli" && !keyless) {
-    throw configError(resolved.alias, "protocol", "codex-cli requires a keyless loopback endpoint");
+  if (resolved.protocol === "codex-cli") {
+    const inheritConfig = isCodexInheritBaseUrl(resolved.baseUrl);
+    if (inheritConfig && !keyless) {
+      throw configError(resolved.alias, "protocol", "codex-cli local config placeholder requires a keyless loopback endpoint");
+    }
+    const codexApiKey = keyless ? undefined : readApiKey(apiKey, resolved.alias);
+    const customBaseUrl = inheritConfig ? undefined : resolved.baseUrl;
+    const model = buildModel(resolved);
+    const session = new CodexTuiSession({
+      cwd: process.cwd(),
+      env: process.env,
+      name: config.alias,
+      profile: config.codexProfile,
+      customBaseUrl,
+      apiKey: codexApiKey,
+      readOnly: config.allowedTools.every((t) => t !== "write_file" && t !== "edit_file" && t !== "run_command"),
+      allowedTools: config.allowedTools,
+      reasoningEffort: resolved.reasoning,
+      redact: redactCredentialShapes,
+    });
+    return {
+      model,
+      streamFn: session.createStreamFn(model),
+      ...(codexApiKey === undefined ? {} : { getCodexApiKey: () => codexApiKey }),
+    };
   }
   const boundApiKey = keyless ? KEYLESS_SDK_MARKER : readApiKey(apiKey, resolved.alias);
   const model = buildModel(resolved);
   const protocol = resolved.protocol;
-  if (protocol === "codex-cli") {
-    return { model, streamFn: createCodexStreamFn(model, {
-      cwd: process.cwd(), env: process.env, name: config.alias, reasoningEffort: resolved.reasoning,
-    }) };
-  }
   const origin = endpoint.origin;
 
   const streamFn: StreamFn = (_requestedModel, context, options) => {
