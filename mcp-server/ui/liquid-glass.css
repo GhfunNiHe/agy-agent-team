@@ -432,82 +432,35 @@
   :root select::picker-icon, :root select::picker(select) { transition: none !important; }
 }
 
-/* v1.3.0: member-resume-effort */
-:root[data-surface="solid-minimal"] :is(.member-budget-grant, .member-budget-fields input, .member-effort-select),
-:root[data-lg-transparency="reduced"] :is(.member-budget-grant, .member-budget-fields input, .member-effort-select) { background: var(--bg-panel); box-shadow: none; backdrop-filter: none; -webkit-backdrop-filter: none; }
-@media (prefers-reduced-transparency: reduce) {
-  :root :is(.member-budget-grant, .member-budget-fields input, .member-effort-select) { background: var(--bg-panel); box-shadow: none; backdrop-filter: none; -webkit-backdrop-filter: none; }
-}
-:root[data-lg-motion="reduced"] :is(.member-budget-grant, .member-budget-grant *, .member-effort-select) { animation: none; transition: none; }
-@media (prefers-reduced-motion: reduce) {
-  :root :is(.member-budget-grant, .member-budget-grant *, .member-effort-select) { animation: none; transition: none; }
-}
-:root[data-lg-contrast="high"] :is(.member-budget-grant, .member-budget-fields input, .member-effort-select) { border-color: var(--ink); }
-@media (prefers-contrast: more) {
-  :root :is(.member-budget-grant, .member-budget-fields input, .member-effort-select) { border-color: var(--ink); }
-}
-@media (forced-colors: active) {
-  :root :is(.member-budget-grant, .member-budget-fields input, .member-effort-select) { background: Canvas; border-color: CanvasText; color: CanvasText; box-shadow: none; }
-  :root :is(.member-budget-windows, .member-budget-error) { color: CanvasText; }
-  :root .member-budget-error { text-decoration: underline; }
-}
-
-/* v1.3.0: summary & member-stats */
-:root:not([data-surface="solid-minimal"]) {
+/* v1.3.0 */
+:root:not([data-surface=solid-minimal]) {
   .summary-menu {
-    border-radius: var(--lg-r-panel); border-color: var(--lg-border);
-    background: color-mix(in srgb, var(--bg-panel) 50%, var(--lg-regular));
-    -webkit-backdrop-filter: blur(16px) saturate(180%); backdrop-filter: blur(16px) saturate(180%);
-    box-shadow: var(--lg-shadow), inset 0 1px 0 var(--lg-specular);
+    --sm-blur:var(--sm-flat,blur(16px) saturate(180%));
+    border-radius:var(--lg-r-panel);border-color:var(--lg-solid-line,var(--lg-border));
+    background:var(--sm-bg,color-mix(in srgb,var(--bg-panel) 50%,var(--lg-regular)));
+    -webkit-backdrop-filter:var(--sm-blur);backdrop-filter:var(--sm-blur);
+    box-shadow:var(--sm-flat,var(--lg-shadow),inset 0 1px 0 var(--lg-specular));
   }
-  :is(.summary-action, .stats-member-row) { background: var(--lg-card-bg); border-color: var(--lg-card-border); }
-  :is(.summary-action, .stats-member-row):hover { background: var(--lg-card-bg-hover); border-color: var(--lg-border); }
-}
-@media (prefers-reduced-motion: reduce) {
-  :root .header-tools .summary-trigger { transition: none; }
-}
-@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {
-  :root:not([data-surface="solid-minimal"]) .summary-menu {
-    background: var(--lg-solid-fill, var(--bg-panel)); box-shadow: none;
-    -webkit-backdrop-filter: none; backdrop-filter: none;
+  :is(.summary-action,.stats-member-row) {
+    --action-bg:var(--lg-card-bg);--action-line:var(--lg-card-border);
+    &:hover {--action-bg:var(--lg-card-bg-hover);--action-line:var(--lg-border)}
+    background:var(--sm-bg,var(--action-bg));border-color:var(--sm-line,var(--action-line));
   }
-  :root:not([data-surface="solid-minimal"]) :is(.summary-action, .stats-member-row),
-  :root:not([data-surface="solid-minimal"]) :is(.summary-action, .stats-member-row):hover {
-    background: var(--lg-solid-fill, var(--bg-panel)); border-color: var(--lg-solid-line, var(--line));
+  @media (prefers-reduced-transparency:reduce),(prefers-contrast:more),(forced-colors:active) {
+    --sm-bg:var(--lg-solid-fill,var(--bg-panel));--sm-flat:none;--sm-line:var(--lg-solid-line,var(--line));
   }
 }
-:root:is([data-lg-transparency="reduced"], [data-lg-contrast="high"]):not([data-surface="solid-minimal"]) {
-  .summary-menu { background: var(--bg-panel); box-shadow: none; -webkit-backdrop-filter: none; backdrop-filter: none; }
-  :is(.summary-action, .stats-member-row), :is(.summary-action, .stats-member-row):hover {
-    background: var(--bg-panel); border-color: var(--lg-solid-line, var(--line));
+:root:is([data-lg-transparency=reduced],[data-lg-contrast=high]) {
+  --sm-bg:var(--bg-panel);--sm-flat:none;--sm-line:var(--lg-solid-line,var(--line));
+  .task-card[data-dep-dim=true] {opacity:1}
+}
+:is(.board-extended-filters :is(input,select),.board-filter-action,.board-filter-note) {
+  :root:not([data-surface=solid-minimal]) & {
+    border-radius:var(--lg-r-card);background:var(--lg-card-bg);
+    &:not(:where(.board-filter-note)) {border-color:var(--lg-card-border)}
+    @media (prefers-reduced-transparency:reduce),(prefers-contrast:more) {
+      background:var(--bg-panel);border-color:var(--lg-solid-line,var(--line));box-shadow:none;
+    }
   }
-}
-@media (prefers-contrast: more) {
-  :root:not([data-surface="solid-minimal"]) .summary-menu { border-color: var(--ink); }
-}
-@media (forced-colors: active) {
-  :root:not([data-surface="solid-minimal"]) .summary-menu { border-color: CanvasText; }
-}
-
-/* v1.3.0: board-filter-deps */
-:root:not([data-surface="solid-minimal"]) {
-  :is(.board-extended-filters :is(input, select), .board-filter-action, .board-filter-note) {
-    border-radius: var(--lg-r-card); background: var(--lg-card-bg); color: var(--ink);
-  }
-  :is(.board-extended-filters :is(input, select), .board-filter-action) { border-color: var(--lg-card-border); }
-  .board-filter-action:disabled { color: var(--muted); }
-}
-@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
-  :root:not([data-surface="solid-minimal"]) :is(.board-extended-filters :is(input, select), .board-filter-action, .board-filter-note) {
-    background: var(--bg-panel); border-color: var(--lg-solid-line, var(--line)); box-shadow: none;
-  }
-}
-:root:is([data-lg-transparency="reduced"], [data-lg-contrast="high"]) {
-  :is(.board-extended-filters :is(input, select), .board-filter-action, .board-filter-note) {
-    background: var(--bg-panel); box-shadow: none;
-  }
-  .task-card[data-dep-dim="true"] { opacity: 1; }
-}
-@media (forced-colors: active) {
-  :root :is(.board-filter-action, .board-extended-filters :is(input, select)) { border-color: ButtonText; }
+  @media (forced-colors:active) {:root &:not(:where(.board-filter-note)) {border-color:ButtonText}}
 }

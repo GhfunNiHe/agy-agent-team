@@ -1449,6 +1449,29 @@ html[lang="en"] .app[data-width="tight"] .board-menu .board-menu-footer .btn {
 .member-budget-fields input { width: 100%; box-sizing: border-box; font-variant-numeric: tabular-nums; }
 :is(.member-budget-fields input, .member-effort-select) { max-width: 100%; min-height: 26px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg-panel); color: var(--ink); padding-inline: 5px; font: inherit; }
 .member-budget-error { color: var(--red); overflow-wrap: anywhere; }
+:root:is([data-surface="solid-minimal"], [data-lg-transparency="reduced"]) :is(.member-budget-grant, .member-budget-fields input, .member-effort-select) {
+  background: var(--bg-panel); box-shadow: none; backdrop-filter: none; -webkit-backdrop-filter: none;
+}
+@media (prefers-reduced-transparency: reduce) {
+  :root:root :is(.member-budget-grant, .member-budget-fields input, .member-effort-select) {
+    background: var(--bg-panel); box-shadow: none; backdrop-filter: none; -webkit-backdrop-filter: none;
+  }
+}
+:root[data-lg-motion="reduced"] :is(.member-budget-grant, .member-budget-grant *, .member-effort-select) { animation: none; transition: none; }
+@media (prefers-reduced-motion: reduce) {
+  :root:root :is(.member-budget-grant, .member-budget-grant *, .member-effort-select) { animation: none; transition: none; }
+}
+:root[data-lg-contrast="high"] :is(.member-budget-grant, .member-budget-fields input, .member-effort-select) { border-color: var(--ink); }
+@media (prefers-contrast: more) {
+  :root:root :is(.member-budget-grant, .member-budget-fields input, .member-effort-select) { border-color: var(--ink); }
+}
+@media (forced-colors: active) {
+  :root:root :is(.member-budget-grant, .member-budget-fields input, .member-effort-select) {
+    background: Canvas; border-color: CanvasText; color: CanvasText; box-shadow: none;
+  }
+  :root :is(.member-budget-windows, .member-budget-error) { color: CanvasText; }
+  :root .member-budget-error { text-decoration: underline; }
+}
 
 /* v1.3.0: summary & member-stats */
 .header-tools { position: relative; }
@@ -1499,7 +1522,9 @@ html[lang="en"] .app[data-width="tight"] .board-menu .board-menu-footer .btn {
   background: var(--bg-panel); border-color: var(--line); box-shadow: none;
 }
 :root[data-surface="solid-minimal"] .stats-member-row:hover { background: var(--panel-raised); }
+:root[data-lg-motion="reduced"] .header-tools .summary-trigger { transition: none; }
 @media (prefers-reduced-motion: reduce) {
+  :root .header-tools .summary-trigger { transition: none; }
   :is(.summary-trigger, .summary-menu, .summary-menu button, .stats-member-toggle, .stats-member-row) { transition: none; animation: none; }
 }
 @media (prefers-reduced-transparency: reduce) {
@@ -1539,7 +1564,9 @@ html[lang="en"] .app[data-width="tight"] .board-menu .board-menu-footer .btn {
 .task-card[data-dep-role="downstream"] { --dep-ink: var(--task-ink-cyan); }
 .task-card[data-dep-dim="true"] { opacity: .85; }
 .task-card[data-blocked="true"] .task-blocked { padding: 1px 5px; border: 1px solid currentColor; border-radius: 999px; font-weight: 600; }
-:root[data-surface="solid-minimal"] :is(.board-filter-note, .board-extended-filters :is(input, select), .board-filter-action) {
+/* Match the glass control group even though the base stylesheet loads first. */
+:root:root:is([data-surface="solid-minimal"], [data-lg-transparency="reduced"], [data-lg-contrast="high"])
+  :is(.board-filter-note, .board-extended-filters :is(input, select), .board-filter-action) {
   background: var(--bg-panel); box-shadow: none;
 }
 @media (width < 680px) {

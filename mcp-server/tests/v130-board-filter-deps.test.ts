@@ -239,18 +239,38 @@ describe("board filters", () => {
     expect(f.doc.activeElement).toBe(f.searchInput);
   });
 
-  it("syncs topology, owner clicks, member selection and clearing without losing Unclaimed", () => {
-    const f = mount(sampleTasks());
+  it("spotlights external focus and reserves hard filters for the member dropdown", () => {
+    const tasks = sampleTasks();
+    const f = mount(tasks);
+    function expectSpotlight(member: UiNode) {
+      expect(f.memberFilter.value).toBe("");
+      expect(f.ids()).toHaveLength(tasks.length);
+      for (const task of tasks) {
+        const card = f.card(task.id);
+        const focused = task.owner === member.id;
+        expect(card.classList.contains("is-member-focus")).toBe(focused);
+        expect(card.classList.contains("is-dimmed")).toBe(!focused);
+      }
+    }
+
+    f.render({ focusedMemberId: alice.id });
+    expectSpotlight(alice);
+    f.card("task-review").one(".task-owner").click();
+    expect(f.onMember).toHaveBeenLastCalledWith(bob.id);
+    expectSpotlight(bob);
+
+    f.selectMember(alice.id);
+    expect(f.onMember).toHaveBeenLastCalledWith(alice.id);
+    expect(f.memberFilter.value).toBe(alice.id);
+    expect(f.ids().sort()).toEqual(["task-blocked", "task-id-key", "task-rework"]);
     f.render({ focusedMemberId: alice.id });
     expect(f.memberFilter.value).toBe(alice.id);
     expect(f.ids()).toHaveLength(3);
     f.render({ focusedMemberId: null });
     expect(f.memberFilter.value).toBe("");
-    f.card("task-review").one(".task-owner").click();
-    expect(f.onMember).toHaveBeenCalledWith(bob.id);
-    expect(f.memberFilter.value).toBe(bob.id);
+    expect(f.ids()).toHaveLength(6);
+
     f.selectMember(alice.id);
-    expect(f.onMember).toHaveBeenLastCalledWith(alice.id);
     const unclaimed = f.memberFilter.children.find(option => option.textContent === "Unclaimed")!;
     f.selectMember(unclaimed.value);
     expect(f.onClearFocus).toHaveBeenCalledTimes(1);
@@ -259,10 +279,14 @@ describe("board filters", () => {
     expect(f.memberFilter.value).toBe(unclaimed.value);
     expect(f.ids()).toEqual(["task-unclaimed"]);
     f.render({ focusedMemberId: bob.id });
-    expect(f.memberFilter.value).toBe(bob.id);
+    expectSpotlight(bob);
+
+    f.selectMember(alice.id);
+    f.render({ focusedMemberId: bob.id });
+    expectSpotlight(bob);
     f.selectMember("");
     expect(f.onClearFocus).toHaveBeenCalledTimes(2);
-    expect(f.ids()).toHaveLength(6);
+    expect(f.cards().every(card => !card.classList.contains("is-dimmed") && !card.classList.contains("is-member-focus"))).toBe(true);
   });
 
   it("invalidates path search on a new poll and reveal only discards conflicting filters", () => {
@@ -295,7 +319,8 @@ describe("board filters", () => {
     expect(f.filterStatus.hidden).toBe(true);
     // Guard the two integration paths that invoke the reset, without loading main's host/runtime.
     const main = readFileSync(new URL("../ui/main.ts", import.meta.url), "utf8");
-    expect(main).toMatch(/function clearSessionState\(\)[\s\S]*?taskBoardView\.resetFilters\(\);\s+renderTopology\(\)/u);
+    const sessionReset = main.match(/^function clearSessionState\(\)[\s\S]*?^\}/mu)?.[0];
+    expect(sessionReset).toContain("renderBoard(true);");
     expect(main).toMatch(/function renderBoard\(resetFilters = false\)[^\n]+\n\s+if \(resetFilters\) taskBoardView\.resetFilters\(\);/u);
     expect(main.slice(main.indexOf("function applySnapshot("))).toContain("renderBoard(boardChanged);");
   });

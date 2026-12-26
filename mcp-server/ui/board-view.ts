@@ -768,8 +768,12 @@ export function createTaskBoardView(options: BoardOptions) {
     render(next: BoardState): void {
       if (disposed) return;
       if (memberSelect && state.focusedMemberId !== next.focusedMemberId) {
-        if (next.focusedMemberId) memberFilter = next.focusedMemberId;
-        else if (memberFilter === state.focusedMemberId) memberFilter = "";
+        // External focus spotlights; only the dropdown opts into a hard filter.
+        if (next.focusedMemberId === null) {
+          if (memberFilter === state.focusedMemberId) memberFilter = "";
+        } else if (memberFilter && memberFilter !== next.focusedMemberId) {
+          memberFilter = "";
+        }
       }
       if (memberFilter && memberFilter !== UNASSIGNED && !next.nodes.some(node => node.id === memberFilter)) {
         memberFilter = "";

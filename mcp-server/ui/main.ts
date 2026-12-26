@@ -865,9 +865,8 @@ function clearSessionState(): void {
   setActivityOpen(false);
   invalidateAvatarRequest();
   clearFocus(false);
-  taskBoardView.resetFilters();
   renderTopology();
-  renderBoard();
+  renderBoard(true);
   renderActivity();
 }
 
