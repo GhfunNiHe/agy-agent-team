@@ -1439,3 +1439,13 @@ html[lang="en"] .app[data-width="tight"] .board-menu .board-menu-footer .btn {
   white-space: normal;
   overflow-wrap: anywhere;
 }
+
+/* v1.3.0: member-resume-effort */
+.member-budget-grant { display: grid; gap: 5px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg-panel); font-size: 12px; }
+.member-budget-grant [hidden] { display: none; }
+.member-budget-windows { font-variant-numeric: tabular-nums; color: var(--muted); }
+.member-budget-fields, .member-switch-row { display: flex; flex-wrap: wrap; align-items: end; gap: 5px 8px; }
+.member-budget-fields label { display: grid; gap: 3px; flex: 0 1 14ch; min-width: 0; }
+.member-budget-fields input { width: 100%; box-sizing: border-box; font-variant-numeric: tabular-nums; }
+:is(.member-budget-fields input, .member-effort-select) { max-width: 100%; min-height: 26px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg-panel); color: var(--ink); padding-inline: 5px; font: inherit; }
+.member-budget-error { color: var(--red); overflow-wrap: anywhere; }
