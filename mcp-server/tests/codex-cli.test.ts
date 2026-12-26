@@ -26,6 +26,7 @@ import {
 } from "../src/external/provider-settings.js";
 import { ExternalRuntime } from "../src/external/runtime.js";
 import { TaskBoard } from "../src/task-board.js";
+import { buildUiSnapshot } from "../src/ui/snapshot.js";
 
 /**
  * Fake interactive `codex` CLI stub that runs inside our real Python3 PTY bridge,
@@ -141,6 +142,8 @@ log({
   term: process.env.TERM || "",
   cwd: process.cwd(),
   codexHome: process.env.CODEX_HOME || null,
+  noProxy: process.env.NO_PROXY || process.env.no_proxy || null,
+  hasMcpToken: Boolean(process.env.AGENT_TEAM_CODEX_MCP_TOKEN),
   profile,
   model,
   sandbox,
@@ -149,6 +152,22 @@ log({
   codexApiKey: process.env.AGENT_TEAM_CODEX_API_KEY || null,
   envKeys: Object.keys(process.env),
 });
+
+function extractMcpUrl() {
+  for (const ov of configOverrides) {
+    const m = /^mcp_servers\.agent_team\.url="([^"]+)"$/u.exec(ov);
+    if (m) return m[1];
+  }
+  return null;
+}
+
+async function callMcpJson(url, token, body) {
+  const headers = { "content-type": "application/json" };
+  if (token) headers.authorization = "Bearer " + token;
+  const res = await fetch(url, { method: "POST", headers, body: JSON.stringify(body) });
+  const text = await res.text();
+  return { status: res.status, body: text ? JSON.parse(text) : null };
+}
 
 let totalIn = 0;
 let totalCached = 0;
@@ -212,6 +231,62 @@ function emitTurn(promptText) {
       type: "event_msg",
       payload: { type: "task_complete", turn_id: turnId, last_agent_message: "Review summary despite failure" },
     });
+    return;
+  }
+
+  if (promptText.includes("MCP_BOARD_CLAIM_AND_COMPLETE")) {
+    const mcpUrl = extractMcpUrl();
+    const mcpToken = process.env.AGENT_TEAM_CODEX_MCP_TOKEN || "";
+    const matchTask = /TASK_ID=(task-\d+)/u.exec(promptText);
+    const targetTaskId = matchTask ? matchTask[1] : "task-1";
+    void (async () => {
+      try {
+        const unauth = await callMcpJson(mcpUrl, "", { jsonrpc: "2.0", id: 1, method: "tools/list" });
+        const init = await callMcpJson(mcpUrl, mcpToken, { jsonrpc: "2.0", id: 2, method: "initialize", params: { protocolVersion: "2025-06-18" } });
+        const listed = await callMcpJson(mcpUrl, mcpToken, { jsonrpc: "2.0", id: 3, method: "tools/list" });
+        const fetched = await callMcpJson(mcpUrl, mcpToken, {
+          jsonrpc: "2.0", id: 4, method: "tools/call",
+          params: { name: "team_task_get", arguments: { task_id: targetTaskId } },
+        });
+        const taskBefore = JSON.parse(fetched.body.result.content[0].text);
+        const claimed = await callMcpJson(mcpUrl, mcpToken, {
+          jsonrpc: "2.0", id: 5, method: "tools/call",
+          params: { name: "team_task_update", arguments: { task_id: targetTaskId, expected_revision: taskBefore.revision, action: "claim" } },
+        });
+        const taskClaimed = JSON.parse(claimed.body.result.content[0].text);
+        const leadDenied = await callMcpJson(mcpUrl, mcpToken, {
+          jsonrpc: "2.0", id: 6, method: "tools/call",
+          params: { name: "team_task_update", arguments: { task_id: targetTaskId, expected_revision: taskClaimed.revision, action: "delete" } },
+        });
+        log({
+          event: "mcp_board_checked",
+          unauthStatus: unauth.status,
+          initServer: init.body?.result?.serverInfo?.name,
+          toolNames: (listed.body?.result?.tools || []).map((t) => t.name),
+          claimedOwner: taskClaimed.owner,
+          claimedStatus: taskClaimed.status,
+          leadDeniedError: Boolean(leadDenied.body?.result?.isError),
+        });
+        totalIn += 200;
+        totalCached += 50;
+        totalOut += 40;
+        appendRollout({
+          type: "token_usage_record",
+          payload: { thread_token_usage: { input_tokens: totalIn, cached_input_tokens: totalCached, cache_write_input_tokens: 0, output_tokens: totalOut } },
+        });
+        const reply = "Claimed " + targetTaskId + " as " + taskClaimed.owner + " token=" + mcpToken;
+        appendRollout({
+          type: "event_msg",
+          payload: { type: "item_completed", thread_id: threadId, turn_id: turnId, item: { type: "AgentMessage", id: "m-mcp", content: [{ type: "Text", text: reply }] } },
+        });
+        appendRollout({ type: "event_msg", payload: { type: "task_complete", turn_id: turnId, last_agent_message: reply } });
+      } catch (err) {
+        appendRollout({
+          type: "event_msg",
+          payload: { type: "task_complete", turn_id: turnId, last_agent_message: null, error: { message: String(err) } },
+        });
+      }
+    })();
     return;
   }
 
@@ -990,5 +1065,52 @@ describe("codex-cli interactive TUI (PTY) transport", () => {
     expect(recovered.members.find((m) => m.member_id === "ext:hung-budget")?.status).toBe("idle");
     // A brand-new PTY process must have been spawned rather than pasting into the hung one.
     expect(readCalls().filter((c) => c.cmd === "tui").length).toBe(callsBeforeReset + 2);
+  });
+
+  it("mounts in-process authenticated MCP board tools so Codex teammates can claim tasks and display them on the panel", async () => {
+    const created = await board.createTask({
+      subject: "Audit workspace changes",
+      description: "Verify read-only Codex teammate can claim this task via MCP.",
+      caller: "lead",
+    });
+
+    await runtime.spawn(board, {
+      name: "mcp-auditor",
+      modelAlias: "codex-astra",
+      rolePrompt: "Claim and audit the assigned task.",
+      initialMessage: `MCP_BOARD_CLAIM_AND_COMPLETE TASK_ID=${created.id}`,
+      allowedTools: ["read_file", "list_dir"],
+      readOnly: true,
+    });
+    const done = await runtime.wait(board, { memberIds: ["ext:mcp-auditor"], mode: "all", timeoutSeconds: 10 });
+    const snap = done.members.find((m) => m.member_id === "ext:mcp-auditor");
+    expect(snap?.status).toBe("idle");
+    expect(snap?.last_summary).toContain(`Claimed ${created.id} as ext:mcp-auditor`);
+    // Per-session MCP bearer token must never leak in summary or argv.
+    expect(snap?.last_summary).toContain("token=[redacted]");
+
+    const mcpCheck = readCalls().find((c) => c.event === "mcp_board_checked");
+    expect(mcpCheck?.unauthStatus).toBe(401);
+    expect(mcpCheck?.initServer).toBe("agent-team-member");
+    expect(mcpCheck?.toolNames).toEqual(expect.arrayContaining([
+      "team_task_list", "team_task_get", "team_task_create", "team_task_update", "team_member_message",
+    ]));
+    expect(mcpCheck?.claimedOwner).toBe("ext:mcp-auditor");
+    expect(mcpCheck?.claimedStatus).toBe("in_progress");
+    expect(mcpCheck?.leadDeniedError).toBe(true);
+
+    const tuiCall = readCalls().find((c) => c.cmd === "tui");
+    expect(tuiCall?.hasMcpToken).toBe(true);
+    expect(String(tuiCall?.noProxy ?? "")).toContain("127.0.0.1");
+    expect(String(tuiCall?.noProxy ?? "")).toContain("localhost");
+
+    // Verify task ownership persisted on the TaskBoard AND surfaces on the UI panel snapshot!
+    const boardTask = await board.getTask({ taskId: created.id });
+    expect(boardTask.owner).toBe("ext:mcp-auditor");
+    expect(boardTask.status).toBe("in_progress");
+
+    const uiSnapshot = await buildUiSnapshot(board, env);
+    const memberNode = uiSnapshot.nodes.find((n) => n.id === "ext:mcp-auditor");
+    expect(memberNode?.task_ids).toContain(created.id);
   });
 });

@@ -65,7 +65,10 @@ interface RuntimeMembersDependencies {
   readonly env: NodeJS.ProcessEnv;
   readonly home: string | undefined;
   readonly policyText: string;
-  readonly tools: Pick<RuntimeTools, "buildTools" | "beforeToolCall" | "afterToolCall">;
+  readonly tools: Pick<
+    RuntimeTools,
+    "buildTools" | "buildBoardTools" | "checkCodexBoardToolAllowed" | "beforeToolCall" | "afterToolCall"
+  >;
   readonly metering: Pick<
     RuntimeMetering,
     "switchModelBudget" | "transformContext" | "wrapStreamFn" | "finishTurn" | "cancelOverflowRecovery" | "noteCodexStep" | "checkCodexBudgetBeforeTool"
@@ -596,6 +599,7 @@ export class RuntimeMembers {
       && relStateDir && !relStateDir.startsWith("..") && !path.isAbsolute(relStateDir)
       ? path.join(record.toolWorkspaceRoot, relStateDir)
       : record.state.stateDir;
+    const boardTools = this.deps.tools.buildBoardTools(record.state, record);
     const binding = {
       cwd: record.workspacePath,
       codexStateDir,
@@ -607,6 +611,13 @@ export class RuntimeMembers {
       rolePrompt: record.rolePrompt,
       readOnly: effectiveReadOnly,
       allowedTools: record.allowedTools,
+      boardTools,
+      checkBoardToolAllowed: (toolName: string) => this.deps.tools.checkCodexBoardToolAllowed(record, toolName),
+      onBoardMutated: () => {
+        record.updatedAt = Date.now();
+        this.deps.markDirty(record.state);
+        this.deps.batchActivity(record.state);
+      },
       reviewer: record.reviewTaskId !== undefined,
       reasoningEffort: record.defaultEffort,
       redact: record.redact,

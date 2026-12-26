@@ -109,6 +109,24 @@ export function ensureIsolatedCodexHome(target: CodexHomeTarget): string {
   return codexHome;
 }
 
+/**
+ * Ensures loopback addresses bypass HTTP/ALL proxies so Codex connects directly
+ * to our in-process 127.0.0.1 MCP bridge even when a host proxy is configured.
+ */
+export function ensureLoopbackNoProxy(env: NodeJS.ProcessEnv): void {
+  const required = ["127.0.0.1", "localhost"];
+  const keys = Object.keys(env).filter((key) => key.toUpperCase() === "NO_PROXY");
+  const targets = keys.length > 0 ? keys : ["NO_PROXY"];
+  for (const key of targets) {
+    const existing = (env[key] ?? "").split(",").map((part) => part.trim()).filter(Boolean);
+    const lower = new Set(existing.map((part) => part.toLowerCase()));
+    for (const host of required) {
+      if (!lower.has(host)) existing.push(host);
+    }
+    env[key] = existing.join(",");
+  }
+}
+
 export function buildCodexChildEnv(env: NodeJS.ProcessEnv, codexHome?: string): NodeJS.ProcessEnv {
   const child: NodeJS.ProcessEnv = {};
   for (const key of Object.keys(env)) {
@@ -307,6 +325,7 @@ export interface CodexPromptMember {
   threadId?: string;
   rolePrompt?: string;
   allowedTools?: readonly string[];
+  boardTools?: readonly string[];
   readOnly?: boolean;
   reviewer?: boolean;
   reasoningEffort?: ReasoningEffort;
@@ -347,6 +366,9 @@ export function promptFor(member: CodexPromptMember, context: TranscriptContext)
     "Member: " + member.name, sliceSurrogateSafe(redact(member.rolePrompt?.trim() ?? ""), 0, 2048),
     "Workspace: " + member.cwd, "Stay inside this workspace and respect task write scopes.",
     "Allowed tools: " + (tools?.join(", ") || "none"),
+    member.boardTools && member.boardTools.length > 0
+      ? "Team board MCP tools (server agent_team): " + member.boardTools.join(", ")
+      : "",
     member.readOnly ? "Read-only. Do not modify files." : "",
   ].filter(Boolean).join("\n");
   return redact(header) + "\n\n" + (history ? "Prior conversation:\n" + history : "") + text;

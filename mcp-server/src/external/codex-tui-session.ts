@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, openSync, closeSync, readSync, readdirSync, realpathSync, statSync } from "node:fs";
 import * as path from "node:path";
-import type { StreamFn } from "@earendil-works/pi-agent-core";
+import type { AgentTool, StreamFn } from "@earendil-works/pi-agent-core";
 import type { Api, AssistantMessage, Model, TranscriptContext, Usage } from "@earendil-works/pi-ai";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai/utils/event-stream";
 import type { ActivityState } from "../activity.js";
@@ -13,6 +13,7 @@ import {
   changedFile,
   CODEX_PROVIDER_KEY_ENV,
   ensureIsolatedCodexHome,
+  ensureLoopbackNoProxy,
   messageText,
   outputText,
   promptFor,
@@ -23,6 +24,12 @@ import {
   startCodex,
   stopTree,
 } from "./codex-cli-adapter.js";
+import {
+  CODEX_MCP_SERVER_NAME,
+  CODEX_MCP_TOKEN_ENV,
+  CodexMemberMcpBridge,
+  type CodexMemberMcpEndpoint,
+} from "./codex-mcp-bridge.js";
 import { EMPTY_USAGE, nonNegativeFiniteNumber } from "./runtime-usage.js";
 import { sliceSurrogateSafe } from "./utf16-slice.js";
 
@@ -782,6 +789,11 @@ function inspectRolloutHeader(filePath: string): { threadId?: string; cwd?: stri
   }
 }
 
+export interface CodexMcpServerArg {
+  readonly url: string;
+  readonly bearerTokenEnv: string;
+}
+
 export interface CodexTuiArgs {
   modelId?: string;
   reasoningEffort?: ReasoningEffort;
@@ -789,7 +801,16 @@ export interface CodexTuiArgs {
   profile?: string;
   customBaseUrl?: string;
   hasApiKey?: boolean;
+  mcpServer?: CodexMcpServerArg;
   initialPrompt?: string;
+}
+
+function buildCodexMcpArgs(mcpServer?: CodexMcpServerArg): string[] {
+  if (!mcpServer) return [];
+  return [
+    "-c", `mcp_servers.${CODEX_MCP_SERVER_NAME}.url=${JSON.stringify(mcpServer.url)}`,
+    "-c", `mcp_servers.${CODEX_MCP_SERVER_NAME}.bearer_token_env_var=${JSON.stringify(mcpServer.bearerTokenEnv)}`,
+  ];
 }
 
 /**
@@ -804,11 +825,13 @@ export function buildCodexTuiArgs({
   profile,
   customBaseUrl,
   hasApiKey,
+  mcpServer,
   initialPrompt,
 }: CodexTuiArgs): string[] {
   const args = [
     ...(profile ? ["-p", profile] : []),
     ...buildCodexEndpointArgs(customBaseUrl, hasApiKey),
+    ...buildCodexMcpArgs(mcpServer),
     "--no-alt-screen",
     "--disable", "shell_snapshot",
     "-c", "check_for_update_on_startup=false",
@@ -838,11 +861,13 @@ export function buildCodexExecFallbackArgs({
   profile,
   customBaseUrl,
   hasApiKey,
+  mcpServer,
   threadId,
 }: Omit<CodexTuiArgs, "initialPrompt"> & { threadId?: string }): string[] {
   const prefix = [
     ...(profile ? ["-p", profile] : []),
     ...buildCodexEndpointArgs(customBaseUrl, hasApiKey),
+    ...buildCodexMcpArgs(mcpServer),
   ];
   const modelArgs = modelId && modelId !== "default" && modelId !== "inherit" ? ["-m", modelId] : [];
   const effortArgs = reasoningEffort && reasoningEffort !== "off"
@@ -876,6 +901,9 @@ export interface CodexTuiBinding {
   rolePrompt?: string;
   readOnly: boolean;
   allowedTools: readonly string[];
+  boardTools?: readonly AgentTool[];
+  checkBoardToolAllowed?: (toolName: string) => string | undefined;
+  onBoardMutated?: () => void;
   reviewer?: boolean;
   reasoningEffort?: ReasoningEffort;
   redact: Redactor;
@@ -922,6 +950,7 @@ interface ActiveTurn {
 export class CodexTuiSession {
   private binding: CodexTuiBinding;
   private bridge: ChildProcess | null = null;
+  private mcpBridge: CodexMemberMcpBridge | null = null;
   private bridgeReady = false;
   private useExecFallback = false;
   private activeExecChild: ChildProcess | null = null;
@@ -942,13 +971,19 @@ export class CodexTuiSession {
   }
 
   updateBinding(next: CodexTuiBinding): void {
+    const prevToolNames = (this.binding.boardTools ?? []).map((tool) => tool.name).join(",");
+    const nextToolNames = (next.boardTools ?? []).map((tool) => tool.name).join(",");
     const restartRequired = this.binding.readOnly !== next.readOnly
       || this.binding.reviewer !== next.reviewer
       || this.binding.profile !== next.profile
       || this.binding.customBaseUrl !== next.customBaseUrl
       || this.binding.apiKey !== next.apiKey
-      || this.binding.codexStateDir !== next.codexStateDir;
+      || this.binding.codexStateDir !== next.codexStateDir
+      || prevToolNames !== nextToolNames;
     this.binding = next;
+    if (this.mcpBridge !== null && next.boardTools) {
+      this.mcpBridge.updateTools(next.boardTools);
+    }
     if (restartRequired) {
       this.threadId = null;
       if (this.bridge !== null || this.activeExecChild !== null) {
@@ -986,6 +1021,33 @@ export class CodexTuiSession {
       turn.resolve({ status: "interrupted", errorMessage: "Request was aborted" });
     }
     await this.resetProcess();
+    const mcp = this.mcpBridge;
+    this.mcpBridge = null;
+    if (mcp !== null) {
+      await mcp.close().catch(() => undefined);
+    }
+  }
+
+  private redactOutput(text: string): string {
+    const redacted = this.binding.redact(text);
+    const token = this.mcpBridge?.getEndpoint()?.token;
+    return token ? redacted.replaceAll(token, "[redacted]") : redacted;
+  }
+
+  private async ensureMcpEndpoint(): Promise<CodexMemberMcpEndpoint | undefined> {
+    const tools = this.binding.boardTools;
+    if (!tools || tools.length === 0) return undefined;
+    if (this.mcpBridge === null) {
+      this.mcpBridge = new CodexMemberMcpBridge({
+        tools,
+        redact: this.binding.redact,
+        beforeCall: (toolName) => this.binding.checkBoardToolAllowed?.(toolName),
+        onAfterMutate: () => this.binding.onBoardMutated?.(),
+      });
+    } else {
+      this.mcpBridge.updateTools(tools);
+    }
+    return this.mcpBridge.start();
   }
 
   createStreamFn(model: Model<Api>): StreamFn {
@@ -1053,6 +1115,7 @@ export class CodexTuiSession {
     modelId: string,
     reasoningEffort: ReasoningEffort | undefined,
     initialPrompt: string,
+    mcpEndpoint?: CodexMemberMcpEndpoint,
   ): { codexHome: string; existingRollouts: Set<string>; fallbackImmediate?: true } {
     const codexBin = resolveCodexBinary(this.binding.env);
     if (!codexBin) throw new Error(INSTALL_HINT);
@@ -1060,6 +1123,7 @@ export class CodexTuiSession {
     const customBaseUrl = this.binding.customBaseUrl && !isCodexInheritBaseUrl(this.binding.customBaseUrl)
       ? this.binding.customBaseUrl
       : undefined;
+    const mcpServer = mcpEndpoint ? { url: mcpEndpoint.url, bearerTokenEnv: CODEX_MCP_TOKEN_ENV } : undefined;
     const codexArgs = buildCodexTuiArgs({
       modelId,
       reasoningEffort,
@@ -1067,6 +1131,7 @@ export class CodexTuiSession {
       profile: this.binding.profile,
       customBaseUrl,
       hasApiKey: Boolean(this.binding.apiKey),
+      mcpServer,
       initialPrompt,
     });
 
@@ -1085,6 +1150,10 @@ export class CodexTuiSession {
     }
     if (this.binding.apiKey) {
       childEnv[CODEX_PROVIDER_KEY_ENV] = this.binding.apiKey;
+    }
+    if (mcpEndpoint) {
+      childEnv[CODEX_MCP_TOKEN_ENV] = mcpEndpoint.token;
+      ensureLoopbackNoProxy(childEnv);
     }
     const existingRollouts = new Set(listRecentRolloutFiles(codexHome));
 
@@ -1144,11 +1213,11 @@ export class CodexTuiSession {
       if (turn && !turn.settled) {
         turn.settled = true;
         if (!this.bridgeReady && this.allowExecFallback()) {
-          turn.resolve({ status: "pty_unavailable", errorMessage: this.binding.redact(error.message) });
+          turn.resolve({ status: "pty_unavailable", errorMessage: this.redactOutput(error.message) });
           return;
         }
         const hint = !WINDOWS && (error as NodeJS.ErrnoException).code === "ENOENT" ? ` ${PYTHON_PTY_HINT}` : "";
-        turn.resolve({ status: "failed", errorMessage: `Codex TUI PTY error: ${this.binding.redact(error.message)}${hint}` });
+        turn.resolve({ status: "failed", errorMessage: `Codex TUI PTY error: ${this.redactOutput(error.message)}${hint}` });
       }
     });
     bridge.on("close", (code, signal) => {
@@ -1172,8 +1241,8 @@ export class CodexTuiSession {
           turn.resolve({ status: "pty_unavailable" });
           return;
         }
-        const tail = this.binding.redact(stripAnsi(this.ptyTail).trim().slice(-1500));
-        const errDetail = [tail, this.binding.redact(bridgeStderr.trim())].filter(Boolean).join("\n");
+        const tail = this.redactOutput(stripAnsi(this.ptyTail).trim().slice(-1500));
+        const errDetail = [tail, this.redactOutput(bridgeStderr.trim())].filter(Boolean).join("\n");
         const suffix = errDetail ? `\n${errDetail}` : "";
         turn.resolve({
           status: "failed",
@@ -1636,8 +1705,9 @@ export class CodexTuiSession {
     partial: AssistantMessage,
     stream: ReturnType<typeof createAssistantMessageEventStream>,
     signal: AbortSignal | undefined,
+    mcpEndpoint?: CodexMemberMcpEndpoint,
   ): Promise<void> {
-    const redact = this.binding.redact;
+    const redact = (text: string) => this.redactOutput(text);
     const customBaseUrl = this.binding.customBaseUrl && !isCodexInheritBaseUrl(this.binding.customBaseUrl)
       ? this.binding.customBaseUrl
       : undefined;
@@ -1648,6 +1718,7 @@ export class CodexTuiSession {
         workspaceRoot: this.binding.cwd,
       }),
     );
+    const mcpServer = mcpEndpoint ? { url: mcpEndpoint.url, bearerTokenEnv: CODEX_MCP_TOKEN_ENV } : undefined;
     const args = buildCodexExecFallbackArgs({
       modelId: model.id,
       reasoningEffort,
@@ -1655,10 +1726,26 @@ export class CodexTuiSession {
       profile: this.binding.profile,
       customBaseUrl,
       hasApiKey: Boolean(this.binding.apiKey),
+      mcpServer,
       threadId: this.threadId ?? undefined,
     });
-    const extraEnv = this.binding.apiKey ? { [CODEX_PROVIDER_KEY_ENV]: this.binding.apiKey } : undefined;
-    const child = startCodex(this.binding.env, this.binding.cwd, args, extraEnv, codexHome);
+    const extraEnv: Record<string, string> = {};
+    if (this.binding.apiKey) extraEnv[CODEX_PROVIDER_KEY_ENV] = this.binding.apiKey;
+    if (mcpEndpoint) {
+      extraEnv[CODEX_MCP_TOKEN_ENV] = mcpEndpoint.token;
+      const noProxyEnv: NodeJS.ProcessEnv = {};
+      const existingNoProxy = readEnvValue(this.binding.env, "NO_PROXY");
+      if (existingNoProxy) noProxyEnv.NO_PROXY = existingNoProxy;
+      ensureLoopbackNoProxy(noProxyEnv);
+      if (noProxyEnv.NO_PROXY) extraEnv.NO_PROXY = noProxyEnv.NO_PROXY;
+    }
+    const child = startCodex(
+      this.binding.env,
+      this.binding.cwd,
+      args,
+      Object.keys(extraEnv).length > 0 ? extraEnv : undefined,
+      codexHome,
+    );
     this.activeExecChild = child;
 
     let turnError: string | undefined;
@@ -1814,7 +1901,7 @@ export class CodexTuiSession {
     stream: ReturnType<typeof createAssistantMessageEventStream>,
     signal: AbortSignal | undefined,
   ): Promise<void> {
-    const redact = this.binding.redact;
+    const redact = (text: string) => this.redactOutput(text);
     let turn: ActiveTurn | null = null;
     let onAbort: (() => void) | undefined;
     try {
@@ -1832,6 +1919,7 @@ export class CodexTuiSession {
       }
 
       const alive = !this.useExecFallback && this.bridge !== null && this.bridge.exitCode === null && this.bridge.signalCode === null;
+      const boardToolNames = (this.binding.boardTools ?? []).map((tool) => tool.name);
       const promptText = redact(promptFor(
         {
           cwd: this.binding.cwd,
@@ -1839,6 +1927,7 @@ export class CodexTuiSession {
           name: this.binding.name,
           rolePrompt: this.binding.rolePrompt,
           allowedTools: this.binding.allowedTools,
+          boardTools: boardToolNames,
           readOnly: this.binding.readOnly,
           reviewer: this.binding.reviewer,
           threadId: (alive || this.useExecFallback) && this.threadId ? this.threadId : undefined,
@@ -1847,10 +1936,12 @@ export class CodexTuiSession {
         context,
       ));
 
+      const mcpEndpoint = await this.ensureMcpEndpoint();
+
       if (this.useExecFallback) {
         this.launchedModelId = model.id;
         this.launchedEffort = reasoningEffort;
-        await this.executeExecFallbackTurn(model, reasoningEffort, promptText, partial, stream, signal);
+        await this.executeExecFallbackTurn(model, reasoningEffort, promptText, partial, stream, signal, mcpEndpoint);
         return;
       }
 
@@ -1902,14 +1993,14 @@ export class CodexTuiSession {
         this.threadTokenTotals = { ...ZERO_TOKENS };
         turn.meteredTokens = { ...ZERO_TOKENS };
         turn.latestTokens = { ...ZERO_TOKENS };
-        const launched = this.launchInteractivePty(model.id, reasoningEffort, promptText);
+        const launched = this.launchInteractivePty(model.id, reasoningEffort, promptText, mcpEndpoint);
         if (launched.fallbackImmediate) {
           this.activeTurn = null;
           if (onAbort && signal) signal.removeEventListener("abort", onAbort);
           this.useExecFallback = true;
           this.launchedModelId = model.id;
           this.launchedEffort = reasoningEffort;
-          await this.executeExecFallbackTurn(model, reasoningEffort, promptText, partial, stream, signal);
+          await this.executeExecFallbackTurn(model, reasoningEffort, promptText, partial, stream, signal, mcpEndpoint);
           return;
         }
         this.startRolloutPoller(launched.codexHome, launched.existingRollouts, promptText);
@@ -1929,7 +2020,7 @@ export class CodexTuiSession {
         this.useExecFallback = true;
         this.launchedModelId = model.id;
         this.launchedEffort = reasoningEffort;
-        await this.executeExecFallbackTurn(model, reasoningEffort, promptText, partial, stream, signal);
+        await this.executeExecFallbackTurn(model, reasoningEffort, promptText, partial, stream, signal, mcpEndpoint);
         return;
       }
 

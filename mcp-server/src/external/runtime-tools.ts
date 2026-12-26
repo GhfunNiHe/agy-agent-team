@@ -153,33 +153,12 @@ export class RuntimeTools {
     this.deps = deps;
   }
 
-  buildTools(state: BoardState, record: MemberRecord): AgentTool<any>[] {
-    const spillDir = path.join(state.boardDir, SPILL_DIR_NAME);
-    const relativeSpillDir = relativeInside(record.workspacePath, spillDir);
-    const baseOptions: WorkspaceToolsOptions = {
-      workspaceRoot: record.workspacePath,
-      allowedTools: record.allowedTools,
-      redact: record.redact,
-      protectedPaths: protectedPathsFor(state, record.workspacePath),
-      env: this.deps.env,
-      // In inherit mode the member shares the real workspace, so writing outside
-      // the write_scopes of its claimed task would change files the team did not
-      // hand to it. A worktree member is confined to its own worktree instead.
-      // Re-evaluate on every write: a once-private lease can acquire a second
-      // writer during a task handover without recreating the original agent.
-      writeScopeGuard: async (relativePath: string) => record.workspaceMode === "worktree"
-        && record.workspaceLease !== null && !record.workspaceLease.sharedWriters && !record.killed
-        ? true : writeAllowedByClaimedTask(record, relativePath),
-    };
+  /**
+   * Builds the member-scoped Task Board and messaging tools shared by both HTTP
+   * models (in-process pi-agent-core) and Codex CLI models (loopback MCP bridge).
+   */
+  buildBoardTools(_state: BoardState, record: MemberRecord): AgentTool<any>[] {
     const tools: AgentTool<any>[] = [
-      ...createWorkspaceTools({
-        ...baseOptions,
-        containsConfiguredCredential: record.containsConfiguredCredential,
-        artifactBoardId: state.boardId,
-        ...(relativeSpillDir === undefined ? {} : { readableSpillDir: relativeSpillDir }),
-      }),
-      ...createWorkspaceSearchTools(baseOptions),
-      ...createWebTools({ ...baseOptions, workspaceRoot: state.workspaceRoot }),
       ...createTeamTools(record.board, record.memberId, record.redact, {
         workspacePath: record.workspacePath,
         workspaceMode: record.workspaceMode,
@@ -203,6 +182,47 @@ export class RuntimeTools {
     ];
     if (record.allowedTools.includes("team_send_message")) tools.push(this.relayTool(record));
     return tools;
+  }
+
+  /** Pre-call guard for Codex CLI's loopback board MCP bridge. */
+  checkCodexBoardToolAllowed(record: MemberRecord, _toolName: string): string | undefined {
+    if (record.killed) return "member_killed";
+    if (budgetExceededByTurns(record) || budgetExceededByUsage(record)) {
+      this.deps.markBudgetReached(record);
+      return "budget_limit_reached: execution suspended after reaching budget limit.";
+    }
+    return undefined;
+  }
+
+  buildTools(state: BoardState, record: MemberRecord): AgentTool<any>[] {
+    const spillDir = path.join(state.boardDir, SPILL_DIR_NAME);
+    const relativeSpillDir = relativeInside(record.workspacePath, spillDir);
+    const baseOptions: WorkspaceToolsOptions = {
+      workspaceRoot: record.workspacePath,
+      allowedTools: record.allowedTools,
+      redact: record.redact,
+      protectedPaths: protectedPathsFor(state, record.workspacePath),
+      env: this.deps.env,
+      // In inherit mode the member shares the real workspace, so writing outside
+      // the write_scopes of its claimed task would change files the team did not
+      // hand to it. A worktree member is confined to its own worktree instead.
+      // Re-evaluate on every write: a once-private lease can acquire a second
+      // writer during a task handover without recreating the original agent.
+      writeScopeGuard: async (relativePath: string) => record.workspaceMode === "worktree"
+        && record.workspaceLease !== null && !record.workspaceLease.sharedWriters && !record.killed
+        ? true : writeAllowedByClaimedTask(record, relativePath),
+    };
+    return [
+      ...createWorkspaceTools({
+        ...baseOptions,
+        containsConfiguredCredential: record.containsConfiguredCredential,
+        artifactBoardId: state.boardId,
+        ...(relativeSpillDir === undefined ? {} : { readableSpillDir: relativeSpillDir }),
+      }),
+      ...createWorkspaceSearchTools(baseOptions),
+      ...createWebTools({ ...baseOptions, workspaceRoot: state.workspaceRoot }),
+      ...this.buildBoardTools(state, record),
+    ];
   }
 
   /**
