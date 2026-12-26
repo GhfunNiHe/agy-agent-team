@@ -1544,6 +1544,20 @@ export const EN: Record<I18nKey, string> = {
   "chrome.stats.memberUnbilled": "Unbilled",
   "chrome.stats.memberTokens": "{tokens} tokens",
   "chrome.stats.memberCacheHit": "Cache hit rate: {rate}",
+  "board.filter.more": "More Task Filters",
+  "board.filter.search": "Search tasks",
+  "board.filter.clearSearch": "Clear search",
+  "board.filter.member": "Assignee",
+  "board.filter.allMembers": "All assignees",
+  "board.filter.unassigned": "Unclaimed",
+  "board.filter.attention": "Attention or review status",
+  "board.filter.allAttention": "All attention states",
+  "board.filter.count": "Showing {shown} / {total}",
+  "board.filter.noMatches": "No tasks match the current filters.",
+  "board.filter.reset": "Reset filters",
+  "board.deps.waiting": "Waiting on {count}",
+  "board.deps.hidden": "Some related tasks are hidden by filters.",
+  "board.deps.reveal": "Clear filters to show the full dependency chain",
 };
 
 export const COMPACT_EN: Partial<Record<I18nKey, string>> = {

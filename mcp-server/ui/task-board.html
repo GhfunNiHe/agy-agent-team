@@ -78,6 +78,30 @@
           <div class="board-filters filter-row" id="board-filters" role="group" aria-label="筛选任务状态" data-i18n-aria="board.filter.label"></div>
           <button class="board-layout-toggle" id="board-layout-toggle" type="button" aria-label="切换看板或列表视图" aria-pressed="false" aria-controls="board" hidden data-i18n-aria="board.layout.toggle" data-i18n="board.layout.kanban">看板视图</button>
           <button class="board-plan" id="plan-pill" type="button" data-status="none" hidden></button>
+          <div class="board-extended-filters" role="group" aria-label="更多任务筛选" data-i18n-aria="board.filter.more">
+            <div class="board-search-group">
+              <input id="board-search" type="search" autocomplete="off" aria-controls="board" aria-label="搜索任务" placeholder="搜索任务" data-i18n-aria="board.filter.search" data-i18n-placeholder="board.filter.search">
+              <button class="board-filter-action" id="board-search-clear" type="button" aria-label="清空搜索" title="清空搜索" data-i18n-aria="board.filter.clearSearch" data-i18n-title="board.filter.clearSearch" disabled>×</button>
+            </div>
+            <select id="board-member-filter" aria-controls="board" aria-label="负责成员" data-i18n-aria="board.filter.member">
+              <option value="" data-i18n="board.filter.allMembers">全部成员</option>
+            </select>
+            <select id="board-attention-filter" aria-controls="board" aria-label="关注或复核状态" data-i18n-aria="board.filter.attention">
+              <option value="" data-i18n="board.filter.allAttention">全部关注状态</option>
+              <option value="blocked" data-i18n="board.status.blocked">已阻塞</option>
+              <option value="in_review" data-i18n="board.review.inProgress">审阅中</option>
+              <option value="changes_requested" data-i18n="board.review.changesRequested">待返工</option>
+              <option value="interrupted" data-i18n="board.status.interrupted">已中断</option>
+            </select>
+          </div>
+        </div>
+        <div class="board-filter-note" id="board-filter-status" hidden>
+          <span id="board-filter-feedback" role="status"></span>
+          <button class="board-filter-action" id="board-reset-filters" type="button" aria-controls="board" data-i18n="board.filter.reset">重置筛选</button>
+        </div>
+        <div class="board-filter-note board-deps-hint" id="board-deps-hint" hidden>
+          <span role="status" data-i18n="board.deps.hidden">部分依赖任务已被筛选隐藏。</span>
+          <button class="board-filter-action" id="board-show-deps" type="button" aria-controls="board" data-i18n="board.deps.reveal">清除筛选查看完整依赖链</button>
         </div>
         <div class="board-focus" id="board-focus" hidden>
           <span class="board-focus-label" id="board-focus-label"></span>

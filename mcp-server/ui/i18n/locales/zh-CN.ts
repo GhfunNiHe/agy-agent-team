@@ -1542,6 +1542,20 @@ export const ZH_CN = {
   "chrome.stats.memberUnbilled": "未计费",
   "chrome.stats.memberTokens": "{tokens} 个 Token",
   "chrome.stats.memberCacheHit": "缓存命中率：{rate}",
+  "board.filter.more": "更多任务筛选",
+  "board.filter.search": "搜索任务",
+  "board.filter.clearSearch": "清空搜索",
+  "board.filter.member": "负责成员",
+  "board.filter.allMembers": "全部成员",
+  "board.filter.unassigned": "未认领",
+  "board.filter.attention": "关注或复核状态",
+  "board.filter.allAttention": "全部关注状态",
+  "board.filter.count": "显示 {shown} / {total}",
+  "board.filter.noMatches": "没有符合当前筛选条件的任务。",
+  "board.filter.reset": "重置筛选",
+  "board.deps.waiting": "等待 {count} 个任务",
+  "board.deps.hidden": "部分依赖任务已被筛选隐藏。",
+  "board.deps.reveal": "清除筛选查看完整依赖链",
 } as const;
 
 export type I18nKey = keyof typeof ZH_CN;

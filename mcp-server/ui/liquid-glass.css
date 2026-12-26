@@ -488,3 +488,26 @@
 @media (forced-colors: active) {
   :root:not([data-surface="solid-minimal"]) .summary-menu { border-color: CanvasText; }
 }
+
+/* v1.3.0: board-filter-deps */
+:root:not([data-surface="solid-minimal"]) {
+  :is(.board-extended-filters :is(input, select), .board-filter-action, .board-filter-note) {
+    border-radius: var(--lg-r-card); background: var(--lg-card-bg); color: var(--ink);
+  }
+  :is(.board-extended-filters :is(input, select), .board-filter-action) { border-color: var(--lg-card-border); }
+  .board-filter-action:disabled { color: var(--muted); }
+}
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  :root:not([data-surface="solid-minimal"]) :is(.board-extended-filters :is(input, select), .board-filter-action, .board-filter-note) {
+    background: var(--bg-panel); border-color: var(--lg-solid-line, var(--line)); box-shadow: none;
+  }
+}
+:root:is([data-lg-transparency="reduced"], [data-lg-contrast="high"]) {
+  :is(.board-extended-filters :is(input, select), .board-filter-action, .board-filter-note) {
+    background: var(--bg-panel); box-shadow: none;
+  }
+  .task-card[data-dep-dim="true"] { opacity: 1; }
+}
+@media (forced-colors: active) {
+  :root :is(.board-filter-action, .board-extended-filters :is(input, select)) { border-color: ButtonText; }
+}
