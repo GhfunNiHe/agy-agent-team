@@ -1,5 +1,6 @@
 import { z } from 'zod/v4';
 import { decidePlanWithPolicy, proposePlanWithPolicy, readApproval, recordReviewWithPolicy, type ApprovalHost } from '../approval-actions.js';
+import { generateBoardSummary } from '../board-summary.js';
 import { activeReviewTaskIds } from '../review-execution.js';
 import type { TaskBoard } from '../task-board.js';
 import { normalizeArtifactPaths, toModelTaskListPage, toPlanReceipt } from '../task-view.js';
@@ -31,6 +32,7 @@ const createTaskSchema = z.strictObject({
 const createTaskArgs = createTaskSchema.extend({
   caller: z.string().optional(),
 }).strict();
+const boardSummaryArgs = z.strictObject({ ...boardFields, format: z.enum(['handover', 'pr']).optional(), locale: z.enum(['zh-CN', 'en']).optional() });
 const getTaskArgs = z.strictObject({ ...boardFields, task_id: z.string() });
 const listTaskArgs = z.strictObject({
   ...boardFields,
@@ -138,6 +140,7 @@ export const taskTools = [
   deferTool('team_task_create', 'Create a task with dependencies and advisory write scopes.', createTaskSchema),
   deferTool('team_task_get', 'Read a task and revision.', getTaskArgs, true),
   deferTool('team_task_list', 'Filter tasks by status, owner or readiness.', listTaskArgs, true),
+  deferTool('team_board_summary', 'Read a redacted Markdown handover or PR summary of the board.', boardSummaryArgs, true),
   deferTool('team_task_update', 'Revision-checked update. Lead only: reassign, delete, change dependencies, verification or write scopes. Review recording is model-sourced, requires server eligibility, and is not available to the model in strict mode.', updateTaskArgs),
 ];
 export const planTools = [
@@ -238,6 +241,12 @@ export function registerBoardTools(context: ToolContext) {
         // trail dropped). TaskBoard.listTasks itself is unchanged, so the UI snapshot,
         // hooks, the --board CLI and every in-process caller keep the full view.
         return options?.modelProjection === false ? page : toModelTaskListPage(page);
+      }
+      case 'team_board_summary': {
+        const args = validated(boardSummaryArgs, rawArgs);
+        const board = await boardFor(args, signal);
+        const redact = await verifyRedactorFor(board.workspaceRoot);
+        return generateBoardSummary(board, { format: args.format, locale: args.locale, redact });
       }
       case 'team_task_update': {
         const args = validated(updateTaskArgs, rawArgs);

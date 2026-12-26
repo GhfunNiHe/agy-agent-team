@@ -1525,6 +1525,23 @@ export const ZH_CN = {
   "memberDetail.effort.xhigh": "超高",
   "memberDetail.effort.max": "最高",
   "memberDetail.effort.apply": "应用",
+  "summary.open": "导出看板摘要",
+  "summary.copyHandover": "复制交接摘要",
+  "summary.copyPr": "复制 PR 描述",
+  "summary.copied": "已复制到剪贴板。",
+  "summary.copiedTruncated": "已复制到剪贴板。导出的文本已截断。",
+  "summary.failed": "无法导出看板摘要，请重试。",
+  "summary.manualHint": "剪贴板不可用，请选择并手动复制 Markdown。",
+  "summary.markdown": "摘要 Markdown",
+  "summary.selectAll": "全选",
+  "summary.close": "关闭",
+  "chrome.stats.memberTitle": "按成员明细",
+  "chrome.stats.memberExpand": "展开全部 {count} 名成员",
+  "chrome.stats.memberCollapse": "仅显示前 {count} 名成员",
+  "chrome.stats.memberHostUnbilled": "宿主内置 / 未计费",
+  "chrome.stats.memberUnbilled": "未计费",
+  "chrome.stats.memberTokens": "{tokens} 个 Token",
+  "chrome.stats.memberCacheHit": "缓存命中率：{rate}",
 } as const;
 
 export type I18nKey = keyof typeof ZH_CN;
