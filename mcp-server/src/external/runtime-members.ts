@@ -348,9 +348,12 @@ export class RuntimeMembers {
     if (effort !== undefined) {
       record.initialEffort = effort;
       record.switchedEffort = effort;
+    } else if (config.alias !== previousModelAlias) {
+      record.initialEffort = undefined;
+      record.switchedEffort = undefined;
     }
-    record.turnEffort = record.initialEffort ?? record.defaultEffort;
-    if (effort !== undefined) agent.state.thinkingLevel = effort;
+    record.turnEffort = record.switchedEffort ?? record.initialEffort ?? record.defaultEffort;
+    agent.state.thinkingLevel = record.turnEffort;
     const effortChange = effort === undefined ? {} : {
       previous_reasoning_effort: previousEffort, reasoning_effort: record.turnEffort,
     };

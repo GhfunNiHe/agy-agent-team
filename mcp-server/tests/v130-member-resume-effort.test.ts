@@ -216,8 +216,8 @@ describe('v1.3 runtime controls', () => {
     expect(f.calls).toHaveLength(1);
   });
 
-  it('switches effort in place, keeps it across new and queued turns, and omits it from legacy switch results/events', async () => {
-    const f = runtimeFixture({ hold: [2] });
+  it('keeps explicit effort until a model change without effort, and omits effort from legacy switch results/events', async () => {
+    const f = runtimeFixture({ hold: [2, 4] });
     await f.spawn();
     const ready = await f.waitFor('idle');
     expect(ready.reasoning_effort).toBe('minimal');
@@ -241,9 +241,15 @@ describe('v1.3 runtime controls', () => {
       member_id: worker.id, previous_model_alias: 'worker', model_alias: 'other', protocol: 'openai-completions',
       status: 'idle', max_turns: 10, default_effort: 'medium',
     });
-    await f.runtime.message(f.board, { memberId: worker.id, message: 'Retain switched effort after a legacy switch.' });
+    expect(await f.status()).toMatchObject({ reasoning_effort: 'medium' });
+    await f.runtime.message(f.board, { memberId: worker.id, message: 'Follow the new model default.' });
+    await vi.waitFor(() => expect(f.calls).toHaveLength(4));
+    expect(f.calls[3]).toMatchObject({ model: 'fixture-b', effort: 'medium' });
+    await f.runtime.message(f.board, { memberId: worker.id, message: 'Use the new default for steering too.', deliveryMode: 'steering' });
+    f.calls[3]!.finish();
     await f.waitFor('idle');
-    expect(f.calls.at(-1)).toMatchObject({ model: 'fixture-b', effort: 'high' });
+    expect(f.calls).toHaveLength(5);
+    expect(f.calls[4]).toMatchObject({ model: 'fixture-b', effort: 'medium' });
     const path = join(f.root, '.agent-team', f.board.boardId, 'external', memberFileName(worker.id));
     await vi.waitFor(() => {
       const events = readFileSync(path, 'utf8').trim().split('\n').map(line => JSON.parse(line) as Record<string, unknown>)
