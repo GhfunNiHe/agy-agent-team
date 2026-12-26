@@ -1505,6 +1505,20 @@ export const EN: Record<I18nKey, string> = {
   "worktree.merge.setBusy.mergeBtnTextContent": "Merging…",
   "worktree.merge.setBusy.mergeBtnTextContent2": "Click again to confirm merge",
   "worktree.merge.uncertainGuidance": "Verify main workspace HEAD, staged and working tree changes (git status), and merge markers (MERGE_HEAD / SQUASH_MSG) first. Do not auto-retry or force rollback.",
+  "board.filter.more": "More Task Filters",
+  "board.filter.search": "Search tasks",
+  "board.filter.clearSearch": "Clear search",
+  "board.filter.member": "Assignee",
+  "board.filter.allMembers": "All assignees",
+  "board.filter.unassigned": "Unclaimed",
+  "board.filter.attention": "Attention or review status",
+  "board.filter.allAttention": "All attention states",
+  "board.filter.count": "Showing {shown} / {total}",
+  "board.filter.noMatches": "No tasks match the current filters.",
+  "board.filter.reset": "Reset filters",
+  "board.deps.waiting": "Waiting on {count}",
+  "board.deps.hidden": "Some related tasks are hidden by filters.",
+  "board.deps.reveal": "Clear filters to show the full dependency chain",
 };
 
 export const COMPACT_EN: Partial<Record<I18nKey, string>> = {
