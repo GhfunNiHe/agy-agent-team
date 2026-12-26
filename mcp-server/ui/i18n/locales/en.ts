@@ -1505,6 +1505,23 @@ export const EN: Record<I18nKey, string> = {
   "worktree.merge.setBusy.mergeBtnTextContent": "Merging…",
   "worktree.merge.setBusy.mergeBtnTextContent2": "Click again to confirm merge",
   "worktree.merge.uncertainGuidance": "Verify main workspace HEAD, staged and working tree changes (git status), and merge markers (MERGE_HEAD / SQUASH_MSG) first. Do not auto-retry or force rollback.",
+  "summary.open": "Export board summary",
+  "summary.copyHandover": "Copy handover summary",
+  "summary.copyPr": "Copy PR description",
+  "summary.copied": "Copied to clipboard.",
+  "summary.copiedTruncated": "Copied to clipboard. The exported text was truncated.",
+  "summary.failed": "Could not export the board summary. Try again.",
+  "summary.manualHint": "Clipboard unavailable. Select and copy the Markdown manually.",
+  "summary.markdown": "Summary Markdown",
+  "summary.selectAll": "Select all",
+  "summary.close": "Close",
+  "chrome.stats.memberTitle": "Per-Member Breakdown",
+  "chrome.stats.memberExpand": "Show all {count} members",
+  "chrome.stats.memberCollapse": "Show top {count} members",
+  "chrome.stats.memberHostUnbilled": "Host built-in / Unbilled",
+  "chrome.stats.memberUnbilled": "Unbilled",
+  "chrome.stats.memberTokens": "{tokens} tokens",
+  "chrome.stats.memberCacheHit": "Cache hit rate: {rate}",
 };
 
 export const COMPACT_EN: Partial<Record<I18nKey, string>> = {

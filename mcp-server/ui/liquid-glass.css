@@ -431,3 +431,40 @@
 @media (min-resolution: 4dppx) {
   :root select::picker-icon, :root select::picker(select) { transition: none !important; }
 }
+
+/* v1.3.0: summary & member-stats */
+:root:not([data-surface="solid-minimal"]) {
+  .summary-menu {
+    border-radius: var(--lg-r-panel); border-color: var(--lg-border);
+    background: color-mix(in srgb, var(--bg-panel) 50%, var(--lg-regular));
+    -webkit-backdrop-filter: blur(16px) saturate(180%); backdrop-filter: blur(16px) saturate(180%);
+    box-shadow: var(--lg-shadow), inset 0 1px 0 var(--lg-specular);
+  }
+  :is(.summary-action, .stats-member-row) { background: var(--lg-card-bg); border-color: var(--lg-card-border); }
+  :is(.summary-action, .stats-member-row):hover { background: var(--lg-card-bg-hover); border-color: var(--lg-border); }
+}
+@media (prefers-reduced-motion: reduce) {
+  :root .header-tools .summary-trigger { transition: none; }
+}
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {
+  :root:not([data-surface="solid-minimal"]) .summary-menu {
+    background: var(--lg-solid-fill, var(--bg-panel)); box-shadow: none;
+    -webkit-backdrop-filter: none; backdrop-filter: none;
+  }
+  :root:not([data-surface="solid-minimal"]) :is(.summary-action, .stats-member-row),
+  :root:not([data-surface="solid-minimal"]) :is(.summary-action, .stats-member-row):hover {
+    background: var(--lg-solid-fill, var(--bg-panel)); border-color: var(--lg-solid-line, var(--line));
+  }
+}
+:root:is([data-lg-transparency="reduced"], [data-lg-contrast="high"]):not([data-surface="solid-minimal"]) {
+  .summary-menu { background: var(--bg-panel); box-shadow: none; -webkit-backdrop-filter: none; backdrop-filter: none; }
+  :is(.summary-action, .stats-member-row), :is(.summary-action, .stats-member-row):hover {
+    background: var(--bg-panel); border-color: var(--lg-solid-line, var(--line));
+  }
+}
+@media (prefers-contrast: more) {
+  :root:not([data-surface="solid-minimal"]) .summary-menu { border-color: var(--ink); }
+}
+@media (forced-colors: active) {
+  :root:not([data-surface="solid-minimal"]) .summary-menu { border-color: CanvasText; }
+}
