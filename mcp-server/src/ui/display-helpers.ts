@@ -11,7 +11,7 @@ export function uiI18n(key: string, params?: UiI18nDescriptor["params"]): UiI18n
 }
 
 export const STANDARD_AVATAR_KEYS = [
-  "gemini", "claude", "openai", "deepseek", "kimi", "qwen", "zai", "grok", "minimax", "llama", "default",
+  "gemini", "claude", "openai", "deepseek", "kimi", "qwen", "zai", "grok", "minimax", "llama", "hunyuan", "default",
 ] as const;
 
 /** Ordered model-family matchers; the first hit wins so `openai` beats a stray `gpt`. */
@@ -26,6 +26,7 @@ const STANDARD_AVATAR_MATCHERS: readonly (readonly [string, RegExp])[] = [
   ["grok", /grok|xai/i],
   ["minimax", /minimax|abab|hailuo/i],
   ["llama", /llama|meta/i],
+  ["hunyuan", /hunyuan|tencent|(?:^|[^a-z0-9])hy(?:[-_.]?\d+(?:\.\d+)*[a-z0-9]*)?(?=$|[^a-z0-9])/i],
 ];
 
 /**
@@ -128,7 +129,7 @@ function providerTail(value: string): string {
 }
 
 function shortModel(model: string): string {
-  const family = model.match(/(?:^|[^a-z0-9])(deepseek|claude|kimi|qwen|gemini|gpt|codex|grok|mistral|llama|minimax|glm|zai)(?=$|[^a-z0-9])/i)?.[1];
+  const family = model.match(/(?:^|[^a-z0-9])(deepseek|claude|kimi|qwen|gemini|gpt|codex|grok|mistral|llama|minimax|glm|zai|hunyuan|hy-?\d+(?:\.\d+)*)(?=$|[^a-z0-9])/i)?.[1];
   return family?.toLowerCase() ?? (model.split("/").at(-1) || model);
 }
 

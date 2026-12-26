@@ -4,7 +4,7 @@
   "name": "原厂商 Logo（社区测试包）",
   "version": "1.0.0",
   "author": "community",
-  "description": "10 家主流 AI 模型厂商原版徽标，统一圆角卡片风格，兼容深浅双主题（用于测试社区皮肤包加载与切换）。",
+  "description": "11 家主流 AI 模型厂商原版徽标，统一圆角卡片风格，兼容深浅双主题（用于测试社区皮肤包加载与切换）。",
   "defaultSize": 48,
   "displayMode": "portrait",
   "rendering": "smooth",
@@ -88,6 +88,14 @@
       "displayMode": "portrait",
       "rendering": "smooth",
       "src": "kimi.png"
+    },
+    "hunyuan": {
+      "label": "Hunyuan",
+      "accent": "#0053E0",
+      "mode": "single",
+      "displayMode": "portrait",
+      "rendering": "smooth",
+      "src": "hunyuan.png"
     }
   },
   "modelBindings": {
@@ -121,7 +129,12 @@
       "deepseek": "deepseek",
       "ds": "deepseek",
       "kimi": "kimi",
-      "moonshot": "kimi"
+      "moonshot": "kimi",
+      "hunyuan": "hunyuan",
+      "hy": "hunyuan",
+      "hy4": "hunyuan",
+      "hy-4": "hunyuan",
+      "tencent": "hunyuan"
     },
     "patterns": {
       "*claude*": "claude",
@@ -144,7 +157,14 @@
       "*abab*": "minimax",
       "*deepseek*": "deepseek",
       "*kimi*": "kimi",
-      "*moonshot*": "kimi"
+      "*moonshot*": "kimi",
+      "*hunyuan*": "hunyuan",
+      "*tencent*": "hunyuan",
+      "*hy4*": "hunyuan",
+      "*hy-4*": "hunyuan",
+      "hy-*": "hunyuan",
+      "*/hy": "hunyuan",
+      "*/hy-*": "hunyuan"
     },
     "roles": {
       "lead": "gemini",

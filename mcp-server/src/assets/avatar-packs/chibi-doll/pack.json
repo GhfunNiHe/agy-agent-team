@@ -86,6 +86,14 @@
       "displayMode": "sprite",
       "rendering": "smooth",
       "src": "kimi.png"
+    },
+    "hunyuan": {
+      "label": "HY 娘",
+      "accent": "#2B7FFF",
+      "mode": "single",
+      "displayMode": "sprite",
+      "rendering": "smooth",
+      "src": "hunyuan.png"
     }
   },
   "modelBindings": {
@@ -119,7 +127,12 @@
       "deepseek": "deepseek",
       "ds": "deepseek",
       "kimi": "kimi",
-      "moonshot": "kimi"
+      "moonshot": "kimi",
+      "hunyuan": "hunyuan",
+      "hy": "hunyuan",
+      "hy4": "hunyuan",
+      "hy-4": "hunyuan",
+      "tencent": "hunyuan"
     },
     "patterns": {
       "*claude*": "claude",
@@ -142,7 +155,14 @@
       "*abab*": "minimax",
       "*deepseek*": "deepseek",
       "*kimi*": "kimi",
-      "*moonshot*": "kimi"
+      "*moonshot*": "kimi",
+      "*hunyuan*": "hunyuan",
+      "*tencent*": "hunyuan",
+      "*hy4*": "hunyuan",
+      "*hy-4*": "hunyuan",
+      "hy-*": "hunyuan",
+      "*/hy": "hunyuan",
+      "*/hy-*": "hunyuan"
     },
     "roles": {
       "lead": "gemini",

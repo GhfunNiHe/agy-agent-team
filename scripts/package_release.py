@@ -60,7 +60,7 @@ PLUGIN_FILES = (
 )
 AVATAR_FILES = (
     "pack.json", "claude.png", "deepseek.png", "gemini.png", "grok.png",
-    "kimi.png", "llama.png", "minimax.png", "openai.png", "qwen.png", "zai.png",
+    "hunyuan.png", "kimi.png", "llama.png", "minimax.png", "openai.png", "qwen.png", "zai.png",
 )
 DIST_FILES = (
     "dist/hooks/check-write-scope.js",

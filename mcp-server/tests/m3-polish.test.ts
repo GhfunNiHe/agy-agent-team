@@ -100,11 +100,11 @@ describe("M3: legacy avatar pack removal and smooth fallback", () => {
   });
 });
 
-describe("M3: 10+1 standard avatar key global fallback", () => {
-  it("exports all 11 standard keys and matches model families with zero packBindings", () => {
+describe("M3: standard avatar key global fallback", () => {
+  it("exports all 12 standard keys and matches model families with zero packBindings", () => {
     expect(STANDARD_AVATAR_KEYS).toEqual([
       "gemini", "claude", "openai", "deepseek", "kimi",
-      "qwen", "zai", "grok", "minimax", "llama", "default",
+      "qwen", "zai", "grok", "minimax", "llama", "hunyuan", "default",
     ]);
 
     const avatars = new Map<string, AvatarAsset>(
@@ -123,7 +123,13 @@ describe("M3: 10+1 standard avatar key global fallback", () => {
       ["xai/grok-3", "grok"],
       ["minimax/abab6.5", "minimax"],
       ["meta/llama-4-scout", "llama"],
+      ["tencent/hunyuan-turbo", "hunyuan"],
+      ["relay/hy4", "hunyuan"],
+      ["relay/hy-4-turbo", "hunyuan"],
+      ["hy4free", "hunyuan"],
       ["custom/unknown-model-xyz", "default"],
+      ["custom/python-coder", "default"],
+      ["custom/hybrid-reasoning", "default"],
     ];
 
     for (const [alias, expected] of cases) {
@@ -137,6 +143,9 @@ describe("M3: 10+1 standard avatar key global fallback", () => {
     }
 
     expect(matchStandardAvatarKey("a6api/ds-coder")).toBe("deepseek");
+    expect(matchStandardAvatarKey("relay/hy4")).toBe("hunyuan");
+    expect(matchStandardAvatarKey("python-3")).toBeUndefined();
+    expect(matchStandardAvatarKey("hybrid-v2")).toBeUndefined();
     expect(matchStandardAvatarKey("unknown/plain")).toBeUndefined();
   });
 });

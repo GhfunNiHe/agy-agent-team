@@ -121,7 +121,7 @@ describe("avatar packs v2", () => {
     expectSinglePage(firstPage);
     const allAvatars = firstPage.avatars;
     expect(Object.keys(allAvatars).sort()).toEqual([
-      "claude", "deepseek", "gemini", "grok", "kimi", "llama", "minimax", "openai", "qwen", "zai",
+      "claude", "deepseek", "gemini", "grok", "hunyuan", "kimi", "llama", "minimax", "openai", "qwen", "zai",
     ]);
     expect(firstPage.packBindings?.roles).toEqual({ lead: "gemini", native: "gemini", default: "deepseek" });
     const plane = await getAvatarPlane(workspace);
@@ -134,9 +134,10 @@ describe("avatar packs v2", () => {
     }
     expect(allAvatars.openai?.label).toBe("GPT 娘");
     expect(allAvatars.zai?.label).toBe("GLM 娘");
+    expect(allAvatars.hunyuan?.label).toBe("HY 娘");
   });
 
-  it("serves the community-vendor-logos built-in pack with its NOTICE and 10 vendor logos", async () => {
+  it("serves the community-vendor-logos built-in pack with its NOTICE and 11 vendor logos", async () => {
     const directory = resolve("mcp-server/src/assets/avatar-packs/community-vendor-logos");
     expect(existsSync(join(directory, "NOTICE.txt"))).toBe(true);
     expect(readFileSync(join(directory, "NOTICE.txt"), "utf8")).toContain("LobeHub");
@@ -150,12 +151,13 @@ describe("avatar packs v2", () => {
     expect(plane.activePackId).toBe("community-vendor-logos");
     expect(plane.avatars.default).toBeDefined();
     expect(Object.keys(allAvatars).sort()).toEqual([
-      "claude", "deepseek", "gemini", "grok", "kimi", "llama", "minimax", "openai", "qwen", "zai",
+      "claude", "deepseek", "gemini", "grok", "hunyuan", "kimi", "llama", "minimax", "openai", "qwen", "zai",
     ]);
     expect(allAvatars.claude).toMatchObject({ label: "Claude", size: 48, displayMode: "portrait", rendering: "smooth" });
     expect(allAvatars.openai?.label).toBe("OpenAI");
     expect(allAvatars.llama?.label).toBe("Meta");
     expect(allAvatars.zai?.label).toBe("Z.AI");
+    expect(allAvatars.hunyuan?.label).toBe("Hunyuan");
     for (const [key, avatar] of Object.entries(allAvatars)) {
       expectBundledImage(avatar);
       expect(plane.avatars[key]?.src).toBe(avatar.src);

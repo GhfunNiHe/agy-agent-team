@@ -40,8 +40,9 @@ const dollDigests = {
   minimax: "ca276ff7819ecf65e89574915b39062ebba16ff249e99ba76be32420b0581937",
   deepseek: "33470ef4375b2ea3921c4fafc857d8930b9de947f17dfe0311621a69cd6d0b79",
   kimi: "1185c5ce5ca47399d85b4dcc7c7e7abf4e8d5da316dc60301321f897a4ffbe80",
+  hunyuan: "b814e898d5fdfe0d2f952ff2a2f6f0d36ab401df2400a3082d623491ab48839e",
 };
-const dollManifestDigest = "06725bdeaa0c87f29db1821edad6b4820557f48359a95ffc15b636207498fa24";
+const dollManifestDigest = "cdda6c5b16e342f2f9e791256353c261c2312e36cf53a980dc8972221a54e824";
 const capacitySize = 320;
 const avatarPageLimit = 512 * 1024;
 const leadId = "lead";

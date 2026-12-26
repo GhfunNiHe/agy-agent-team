@@ -77,6 +77,7 @@ const BUILTIN_SLOT_LABEL_KEYS: Readonly<Record<string, Readonly<Record<string, s
     minimax: "backend.avatarSlot.chibi-doll.minimax",
     deepseek: "backend.avatarSlot.chibi-doll.deepseek",
     kimi: "backend.avatarSlot.chibi-doll.kimi",
+    hunyuan: "backend.avatarSlot.chibi-doll.hunyuan",
   },
   "community-vendor-logos": {
     claude: "backend.avatarSlot.community-vendor-logos.claude",
@@ -89,6 +90,7 @@ const BUILTIN_SLOT_LABEL_KEYS: Readonly<Record<string, Readonly<Record<string, s
     minimax: "backend.avatarSlot.community-vendor-logos.minimax",
     deepseek: "backend.avatarSlot.community-vendor-logos.deepseek",
     kimi: "backend.avatarSlot.community-vendor-logos.kimi",
+    hunyuan: "backend.avatarSlot.community-vendor-logos.hunyuan",
   },
 };
 

@@ -10,11 +10,11 @@ const uiDir = resolveRoot("mcp-server/ui");
 const avatarPacks = {
   "chibi-doll": [
     "pack.json", "claude.png", "gemini.png", "openai.png", "grok.png", "llama.png",
-    "zai.png", "qwen.png", "minimax.png", "deepseek.png", "kimi.png",
+    "zai.png", "qwen.png", "minimax.png", "deepseek.png", "kimi.png", "hunyuan.png",
   ],
   "community-vendor-logos": [
     "pack.json", "NOTICE.txt", "claude.png", "gemini.png", "openai.png", "grok.png", "llama.png",
-    "zai.png", "qwen.png", "minimax.png", "deepseek.png", "kimi.png",
+    "zai.png", "qwen.png", "minimax.png", "deepseek.png", "kimi.png", "hunyuan.png",
   ],
 };
 const entrypoints = [

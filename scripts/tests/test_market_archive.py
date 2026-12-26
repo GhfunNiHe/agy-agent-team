@@ -54,7 +54,7 @@ EXPECTED_FILES = {
         for pack in ("chibi-doll", "community-vendor-logos")
         for file in (
             "pack.json", "claude.png", "deepseek.png", "gemini.png", "grok.png",
-            "kimi.png", "llama.png", "minimax.png", "openai.png", "qwen.png", "zai.png",
+            "hunyuan.png", "kimi.png", "llama.png", "minimax.png", "openai.png", "qwen.png", "zai.png",
         )
     ),
 }

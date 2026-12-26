@@ -1059,7 +1059,7 @@ describe('Antigravity stdio MCP task board', () => {
         deepseek: { displayMode: 'sprite', rendering: 'smooth', src: expect.stringMatching(/^data:image\/png;base64,/) },
       },
     });
-    const avatarKeys = ['claude', 'deepseek', 'gemini', 'grok', 'kimi', 'llama', 'minimax', 'openai', 'qwen', 'zai'];
+    const avatarKeys = ['claude', 'deepseek', 'gemini', 'grok', 'hunyuan', 'kimi', 'llama', 'minimax', 'openai', 'qwen', 'zai'];
     expect(preview.structuredContent).toHaveProperty('avatars', Object.fromEntries(avatarKeys.map(key => [key, expect.any(Object)])));
     expect(preview.structuredContent).not.toHaveProperty('nextCursor');
     expectAppTextOnly(preview);
