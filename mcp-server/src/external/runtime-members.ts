@@ -8,11 +8,11 @@ import type { ActivityState } from "../activity.js";
 import { resolveRuntimePolicy } from "../runtime-policy.js";
 import type { TaskBoard } from "../task-board.js";
 import { TeamError, type CompactTaskView } from "../types.js";
-import { MAX_MODEL_ALIAS_LENGTH } from "./config.js";
-import type { ExternalModelConfig, ModelRegistry, Redactor, WorkspaceToolName } from "./config.js";
+import { MAX_MODEL_ALIAS_LENGTH, TURN_REASONING_EFFORTS } from "./config.js";
+import type { ExternalModelConfig, ModelRegistry, Redactor, TurnReasoningEffort, WorkspaceToolName } from "./config.js";
 import { createExternalModel } from "./model-factory.js";
 import { buildForkHandoff } from "./runtime-context.js";
-import type { KillResult, SpawnMemberArgs, SpawnResult, SwitchModelResult } from "./runtime-contracts.js";
+import type { KillResult, SpawnMemberArgs, SpawnResult, SwitchModelOptions, SwitchModelResult } from "./runtime-contracts.js";
 import type { RuntimeDelivery } from "./runtime-delivery.js";
 import { errorMessageOf, fsFailure, runtimeError, sanitizeUnexpected, unsafeStateError } from "./runtime-errors.js";
 import type { RuntimeHandover } from "./runtime-handover.js";
@@ -259,8 +259,14 @@ export class RuntimeMembers {
    * streaming is refused, because its current request already runs on the old
    * model. The target is validated before anything is mutated.
    */
-  async switchModel(board: TaskBoard, memberId: string, newModelAlias: string): Promise<SwitchModelResult> {
+  async switchModel(board: TaskBoard, memberId: string, newModelAlias: string, options?: SwitchModelOptions): Promise<SwitchModelResult> {
     this.assertOpen();
+    const effort = options?.reasoningEffort;
+    if (effort !== undefined && !TURN_REASONING_EFFORTS.includes(effort)) {
+      throw runtimeError("TEAM_INVALID_ARGUMENT", "reasoning_effort must be off, low, medium, high, xhigh or max.", {
+        field: "reasoning_effort",
+      });
+    }
     const state = this.deps.boardState(board);
     if (typeof newModelAlias !== "string" || newModelAlias.trim().length === 0) {
       throw runtimeError("TEAM_INVALID_ARGUMENT", "model_alias must be a non-empty string", {
@@ -276,7 +282,7 @@ export class RuntimeMembers {
     if (record.killed) throw memberKilled(id, record.redact);
     const token = this.beginControl(record);
     try {
-      return await this.switchModelUnlocked(state, record, newModelAlias.trim(), token);
+      return await this.switchModelUnlocked(state, record, newModelAlias.trim(), token, effort);
     } finally {
       this.endControl(record, token);
     }
@@ -287,6 +293,7 @@ export class RuntimeMembers {
     record: MemberRecord,
     newModelAlias: string,
     token: { readonly token: number },
+    effort?: TurnReasoningEffort,
   ): Promise<SwitchModelResult> {
     const id = record.memberId;
     const setup = record.setupPromise;
@@ -330,6 +337,7 @@ export class RuntimeMembers {
         ? config.maxTurns
         : (record.readOnly ? policy.readOnlyMaxTurns : policy.defaultMaxTurns));
     const previousModelAlias = record.modelAlias;
+    const previousEffort = record.turnEffort;
     record.modelAlias = config.alias;
     record.modelId = config.modelId;
     record.protocol = config.protocol;
@@ -337,7 +345,18 @@ export class RuntimeMembers {
     record.policy = policy;
     this.deps.metering.switchModelBudget(record, resolvedMaxTurns);
     record.defaultEffort = config.reasoningEffort ?? "off";
-    record.turnEffort = record.initialEffort ?? record.defaultEffort;
+    if (effort !== undefined) {
+      record.initialEffort = effort;
+      record.switchedEffort = effort;
+    } else if (config.alias !== previousModelAlias) {
+      record.initialEffort = undefined;
+      record.switchedEffort = undefined;
+    }
+    record.turnEffort = record.switchedEffort ?? record.initialEffort ?? record.defaultEffort;
+    agent.state.thinkingLevel = record.turnEffort;
+    const effortChange = effort === undefined ? {} : {
+      previous_reasoning_effort: previousEffort, reasoning_effort: record.turnEffort,
+    };
     // Re-intersect allowed tools with the new model's policy so stricter models never inherit extra tools.
     record.allowedTools = intersectAllowedTools(config.allowedTools, record.allowedTools);
     record.containsConfiguredCredential = (text) => registry.containsConfiguredCredential(text);
@@ -366,6 +385,7 @@ export class RuntimeMembers {
       protocol: record.protocol,
       max_turns: resolvedMaxTurns,
       default_effort: record.defaultEffort,
+      ...effortChange,
     };
     if (record.redact(record.modelId) === record.modelId) {
       line.model_id = boundedText(record.modelId, MAX_JSONL_FIELD_LENGTH);
@@ -383,6 +403,7 @@ export class RuntimeMembers {
       status: statusOf(record),
       max_turns: resolvedMaxTurns,
       default_effort: record.defaultEffort,
+      ...effortChange,
     };
   }
 
