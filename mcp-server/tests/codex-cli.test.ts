@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   buildCodexChildEnv,
   ensureIsolatedCodexHome,
+  ensureLoopbackNoProxy,
   resolveCodexBinary,
   resolveWorkspaceCodexHome,
 } from "../src/external/codex-cli-adapter.js";
@@ -287,6 +288,75 @@ function emitTurn(promptText) {
         });
       }
     })();
+    return;
+  }
+
+  if (promptText.includes("DEDUP_AND_RETRY")) {
+    // 1. Direct function_call (exec_command) followed by paired item_completed (CommandExecution):
+    // must NOT duplicate a second run_command toolCall!
+    appendRollout({
+      type: "response_item",
+      payload: { type: "function_call", call_id: "call_sh_1", name: "exec_command", arguments: JSON.stringify({ cmd: "git status" }) },
+    });
+    appendRollout({
+      type: "response_item",
+      payload: { type: "function_call_output", call_id: "call_sh_1", output: "clean" },
+    });
+    appendRollout({
+      type: "event_msg",
+      payload: {
+        type: "item_completed",
+        thread_id: threadId,
+        turn_id: turnId,
+        item: { type: "CommandExecution", id: "cmd_item_1", command: "git status", exit_code: 0, aggregated_output: "clean" },
+      },
+    });
+    // 2. Direct custom_tool_call (apply_patch) followed by paired item_completed (FileChange):
+    // must record modified_files without duplicating a second edit_file toolCall!
+    appendRollout({
+      type: "response_item",
+      payload: { type: "custom_tool_call", call_id: "call_patch_1", name: "apply_patch", input: "*** Update File: src/dedup.ts" },
+    });
+    appendRollout({
+      type: "response_item",
+      payload: { type: "custom_tool_call_output", call_id: "call_patch_1", output: "patched" },
+    });
+    appendRollout({
+      type: "event_msg",
+      payload: {
+        type: "item_completed",
+        thread_id: threadId,
+        turn_id: turnId,
+        item: { type: "FileChange", id: "fc_item_1", status: "completed", changes: [{ path: "src/dedup.ts" }] },
+      },
+    });
+    // 3. Transient stream reconnect errors must NOT prematurely fail the turn!
+    appendRollout({
+      type: "event_msg",
+      payload: { type: "error", message: "Stream disconnected before completion: Reconnecting... 1/5", will_retry: true },
+    });
+    appendRollout({
+      type: "event_msg",
+      payload: { type: "error", message: "Reconnecting to upstream (2/5)" },
+    });
+    totalIn += 400;
+    totalCached += 100;
+    totalOut += 50;
+    appendRollout({
+      type: "token_usage_record",
+      payload: { thread_token_usage: { input_tokens: totalIn, cached_input_tokens: totalCached, cache_write_input_tokens: 0, output_tokens: totalOut } },
+    });
+    const reply = "Recovered cleanly after transient retry.";
+    appendRollout({
+      type: "event_msg",
+      payload: { type: "item_completed", thread_id: threadId, turn_id: turnId, item: { type: "AgentMessage", id: "m-retry", content: [{ type: "Text", text: reply }] } },
+    });
+    appendRollout({ type: "event_msg", payload: { type: "task_complete", turn_id: turnId, last_agent_message: reply } });
+    return;
+  }
+
+  if (promptText.includes("UNEXPECTED_ABORT") && !promptText.includes("fresh turn after abort")) {
+    appendRollout({ type: "event_msg", payload: { type: "turn_aborted", turn_id: turnId, reason: "interrupted" } });
     return;
   }
 
@@ -1112,5 +1182,56 @@ describe("codex-cli interactive TUI (PTY) transport", () => {
     const uiSnapshot = await buildUiSnapshot(board, env);
     const memberNode = uiSnapshot.nodes.find((n) => n.id === "ext:mcp-auditor");
     expect(memberNode?.task_ids).toContain(created.id);
+  });
+
+  it("deduplicates direct shell/patch tool calls, survives transient rollout retry errors, resets TUI on unexpected turn_aborted, and sets both NO_PROXY/no_proxy", async () => {
+    // 1. ensureLoopbackNoProxy populates both NO_PROXY and no_proxy on POSIX without duplicates.
+    const proxyEnv: NodeJS.ProcessEnv = { http_proxy: "http://127.0.0.1:7890", no_proxy: "internal.corp,localhost" };
+    ensureLoopbackNoProxy(proxyEnv);
+    expect(proxyEnv.NO_PROXY).toContain("127.0.0.1");
+    expect(proxyEnv.NO_PROXY).toContain("localhost");
+    expect(proxyEnv.NO_PROXY).toContain("internal.corp");
+    if (process.platform !== "win32") {
+      expect(proxyEnv.no_proxy).toBe(proxyEnv.NO_PROXY);
+    }
+
+    // 2. Direct function_call(exec_command) + CommandExecution and apply_patch + FileChange
+    // do not emit duplicate run_command / edit_file tool calls, keep modified_files, and survive transient errors.
+    await runtime.spawn(board, {
+      name: "dedup-retry",
+      modelAlias: "codex-default",
+      rolePrompt: "Work cleanly.",
+      initialMessage: "DEDUP_AND_RETRY",
+      allowedTools,
+    });
+    const done = await runtime.wait(board, { memberIds: ["ext:dedup-retry"], mode: "all", timeoutSeconds: 10 });
+    const snap = done.members.find((m) => m.member_id === "ext:dedup-retry");
+    expect(snap?.status).toBe("idle");
+    expect(snap?.last_summary).toBe("Recovered cleanly after transient retry.");
+
+    const transcript = await runtime.memberTranscript(board, "ext:dedup-retry", 0, 50);
+    const toolNames = transcript.entries.flatMap((entry) =>
+      entry.blocks.filter((b) => b.kind === "tool_call" && typeof b.tool === "string").map((b) => b.tool!),
+    );
+    expect(toolNames).toEqual(["exec_command", "apply_patch"]);
+
+    // 3. Unexpected turn_aborted resets the TUI bridge so the next prompt launches a fresh PTY process.
+    const tuiBefore = readCalls().filter((c) => c.cmd === "tui").length;
+    await runtime.spawn(board, {
+      name: "abort-reset",
+      modelAlias: "codex-default",
+      rolePrompt: "Work cleanly.",
+      initialMessage: "UNEXPECTED_ABORT",
+      allowedTools,
+    });
+    const aborted = await runtime.wait(board, { memberIds: ["ext:abort-reset"], mode: "all", timeoutSeconds: 10 });
+    expect(aborted.members.find((m) => m.member_id === "ext:abort-reset")?.status).toBe("failed");
+
+    await new Promise((r) => setTimeout(r, 300));
+    await runtime.message(board, { memberId: "ext:abort-reset", message: "fresh turn after abort" });
+    const afterRecovery = await runtime.wait(board, { memberIds: ["ext:abort-reset"], mode: "all", timeoutSeconds: 10 });
+    expect(afterRecovery.members.find((m) => m.member_id === "ext:abort-reset")?.status).toBe("idle");
+    expect(afterRecovery.members.find((m) => m.member_id === "ext:abort-reset")?.last_summary).toContain("fresh turn after abort");
+    expect(readCalls().filter((c) => c.cmd === "tui").length).toBe(tuiBefore + 2);
   });
 });

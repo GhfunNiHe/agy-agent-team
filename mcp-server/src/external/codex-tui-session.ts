@@ -924,6 +924,8 @@ interface ActiveTurn {
   readonly signal: AbortSignal | undefined;
   readonly seenToolCalls: Set<string>;
   readonly responseToolNames: Map<string, string>;
+  unpairedDirectCommands: number;
+  unpairedDirectEdits: number;
   sawToolInStep: boolean;
   budgetCutOff: boolean;
   sequence: number;
@@ -1512,14 +1514,23 @@ export class CodexTuiSession {
           status: reason === "interrupted" ? "interrupted" : "failed",
           errorMessage: reason === "interrupted" ? "Request was aborted" : `Codex CLI TUI turn aborted: ${redact(reason)}`,
         });
+        void this.resetProcess();
         return;
       }
 
       if (evType === "error") {
         if (turn.settled) return;
-        const errMsg = typeof payload.message === "string" ? redact(payload.message) : "Codex CLI TUI error.";
+        const rawMsg = typeof payload.message === "string" ? payload.message : "";
+        const isTransientRetry = payload.will_retry === true
+          || (payload.will_retry !== false && /\b(?:reconnecting|retrying)\b/iu.test(rawMsg));
+        if (isTransientRetry) {
+          this.binding.onActivity?.("thinking");
+          return;
+        }
+        const errMsg = rawMsg ? redact(rawMsg) : "Codex CLI TUI error.";
         turn.settled = true;
         turn.resolve({ status: "failed", errorMessage: errMsg });
+        void this.resetProcess();
         return;
       }
     }
@@ -1535,8 +1546,12 @@ export class CodexTuiSession {
           turn.sawToolInStep = true;
           turn.terminalReply = false;
           this.flushProgress(turn);
-          const isCmd = callName === "exec" || callName === "shell" || callName === "exec_command";
+          const isDirectShell = itemType === "function_call"
+            && (callName === "exec_command" || callName === "shell" || callName === "shell_command" || callName === "local_shell");
+          const isCmd = isDirectShell || callName === "exec" || callName === "shell" || callName === "exec_command";
           const isEdit = callName === "apply_patch" || callName === "write_file" || callName === "edit_file";
+          if (isDirectShell) turn.unpairedDirectCommands += 1;
+          if (isEdit) turn.unpairedDirectEdits += 1;
           this.binding.onActivity?.(isCmd ? "running_cmd" : isEdit ? "coding" : "reading", callName);
           const rawInput = itemType === "custom_tool_call" ? payload.input : payload.arguments;
           let argsObj: JsonObject = {};
@@ -1638,6 +1653,11 @@ export class CodexTuiSession {
         : typeof item.exitCode === "number" ? item.exitCode : undefined;
       const isError = exitCode !== undefined && exitCode !== 0;
       if (isError) turn.failedTool = true;
+      if (turn.seenToolCalls.has(id) || turn.unpairedDirectCommands > 0) {
+        if (turn.unpairedDirectCommands > 0) turn.unpairedDirectCommands -= 1;
+        this.binding.onActivity?.("thinking");
+        return;
+      }
       const command = typeof item.command === "string"
         ? item.command
         : Array.isArray(item.command)
@@ -1678,6 +1698,11 @@ export class CodexTuiSession {
       if (isError) turn.failedTool = true;
       else {
         for (const file of files) this.binding.onModifiedFile?.(file);
+      }
+      if (turn.seenToolCalls.has(id) || turn.unpairedDirectEdits > 0) {
+        if (turn.unpairedDirectEdits > 0) turn.unpairedDirectEdits -= 1;
+        this.binding.onActivity?.("thinking");
+        return;
       }
       this.binding.onActivity?.("coding", "edit_file");
       this.emitAssistantBlock({
@@ -1734,10 +1759,15 @@ export class CodexTuiSession {
     if (mcpEndpoint) {
       extraEnv[CODEX_MCP_TOKEN_ENV] = mcpEndpoint.token;
       const noProxyEnv: NodeJS.ProcessEnv = {};
-      const existingNoProxy = readEnvValue(this.binding.env, "NO_PROXY");
-      if (existingNoProxy) noProxyEnv.NO_PROXY = existingNoProxy;
+      for (const key of Object.keys(this.binding.env)) {
+        if (key.toUpperCase() === "NO_PROXY" && this.binding.env[key]) {
+          noProxyEnv[key] = this.binding.env[key];
+        }
+      }
       ensureLoopbackNoProxy(noProxyEnv);
-      if (noProxyEnv.NO_PROXY) extraEnv.NO_PROXY = noProxyEnv.NO_PROXY;
+      for (const [key, val] of Object.entries(noProxyEnv)) {
+        if (val) extraEnv[key] = val;
+      }
     }
     const child = startCodex(
       this.binding.env,
@@ -1759,6 +1789,8 @@ export class CodexTuiSession {
       signal,
       seenToolCalls: new Set(),
       responseToolNames: new Map(),
+      unpairedDirectCommands: 0,
+      unpairedDirectEdits: 0,
       sawToolInStep: false,
       budgetCutOff: false,
       sequence: 0,
@@ -1833,7 +1865,9 @@ export class CodexTuiSession {
               return;
             }
             if (evType === "error" && typeof parsed.message === "string") {
-              turnError = redact(parsed.message);
+              const isTransientRetry = parsed.will_retry === true
+                || (parsed.will_retry !== false && /\b(?:reconnecting|retrying)\b/iu.test(parsed.message));
+              if (!isTransientRetry) turnError = redact(parsed.message);
             }
           },
           () => { turn.malformedEvent = true; },
@@ -1957,6 +1991,8 @@ export class CodexTuiSession {
         signal,
         seenToolCalls: new Set(),
         responseToolNames: new Map(),
+        unpairedDirectCommands: 0,
+        unpairedDirectEdits: 0,
         sawToolInStep: false,
         budgetCutOff: false,
         sequence: 0,

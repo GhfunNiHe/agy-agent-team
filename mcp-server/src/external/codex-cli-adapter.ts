@@ -116,14 +116,29 @@ export function ensureIsolatedCodexHome(target: CodexHomeTarget): string {
 export function ensureLoopbackNoProxy(env: NodeJS.ProcessEnv): void {
   const required = ["127.0.0.1", "localhost"];
   const keys = Object.keys(env).filter((key) => key.toUpperCase() === "NO_PROXY");
-  const targets = keys.length > 0 ? keys : ["NO_PROXY"];
-  for (const key of targets) {
-    const existing = (env[key] ?? "").split(",").map((part) => part.trim()).filter(Boolean);
-    const lower = new Set(existing.map((part) => part.toLowerCase()));
-    for (const host of required) {
-      if (!lower.has(host)) existing.push(host);
+  const merged: string[] = [];
+  const lower = new Set<string>();
+  for (const key of keys) {
+    for (const part of (env[key] ?? "").split(",").map((s) => s.trim()).filter(Boolean)) {
+      const norm = part.toLowerCase();
+      if (!lower.has(norm)) {
+        lower.add(norm);
+        merged.push(part);
+      }
     }
-    env[key] = existing.join(",");
+  }
+  for (const host of required) {
+    if (!lower.has(host)) {
+      lower.add(host);
+      merged.push(host);
+    }
+  }
+  const value = merged.join(",");
+  const targets = WINDOWS
+    ? (keys.length > 0 ? keys : ["NO_PROXY"])
+    : Array.from(new Set([...keys, "NO_PROXY", "no_proxy"]));
+  for (const key of targets) {
+    env[key] = value;
   }
 }
 
