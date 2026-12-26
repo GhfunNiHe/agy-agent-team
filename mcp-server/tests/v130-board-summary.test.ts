@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { updateBoardActivity, type ActivityMember, type ActivityModelUsage } from '../src/activity.js';
-import { generateBoardSummary } from '../src/board-summary.js';
+import { generateBoardSummary, type BoardSummaryLiveMember } from '../src/board-summary.js';
 import { TaskBoard } from '../src/task-board.js';
 import { registerBoardTools } from '../src/tools/board-tools.js';
 import { createToolContext } from '../src/tools/context.js';
@@ -107,6 +107,47 @@ describe('generateBoardSummary', () => {
     expect(open).not.toContain(task.id);
   });
 
+  it.each([
+    ['en', 'effort', 'unknown'], ['zh-CN', '档位', '未知'],
+  ] as const)('labels exact live effort in %s without guessing the model', async (locale, label, unknown) => {
+    const matched = await claim('Recorded executor', 'ext:worker');
+    const liveOnly = await claim('Live-only executor', 'ext:live-only');
+    await updateBoardActivity(board, doc => {
+      doc.members.push(member('ext:worker', { created_at: now().toISOString(), model_alias: 'worker|model' }));
+    });
+    const liveMembers = [
+      { member_id: 'ext:worker', created_at: now().getTime(), reasoning_effort: 'high' },
+      { member_id: 'ext:live-only', reasoning_effort: 'high' },
+    ] as const;
+    const { markdown } = await generateBoardSummary(board, { locale, redact: identity, now, liveMembers });
+    expect(markdown).toContain(`| ${matched.id} | Recorded executor | in_progress | ext:worker | worker&#124;model (${label}: high) |`);
+    expect(markdown).toContain(`| ${liveOnly.id} | Live-only executor | in_progress | ext:live-only | ${unknown} (${label}: high) |`);
+  });
+
+  it('keeps the offline report byte-identical for stale, ambiguous, or invalid live evidence', async () => {
+    const created_at = now().toISOString();
+    const createdAt = now().getTime();
+    for (const id of ['stale', 'no-generation', 'non-finite', 'invalid-effort', 'absent-effort', 'wrong-id']) {
+      await claim(id, `ext:${id}`);
+    }
+    await updateBoardActivity(board, doc => {
+      for (const id of ['stale', 'non-finite', 'invalid-effort', 'absent-effort']) {
+        doc.members.push(member(`ext:${id}`, { created_at, model_alias: `${id}-model` }));
+      }
+      doc.members.push(member('ext:no-generation', { model_alias: 'legacy-model' }));
+    });
+    const liveMembers: readonly BoardSummaryLiveMember[] = [
+      { member_id: 'ext:stale', created_at: createdAt + 1, reasoning_effort: 'high' },
+      { member_id: 'ext:no-generation', created_at: createdAt, reasoning_effort: 'high' },
+      { member_id: 'ext:non-finite', created_at: Infinity, reasoning_effort: 'high' },
+      { member_id: 'ext:invalid-effort', created_at: createdAt, reasoning_effort: 'unexpected' as BoardSummaryLiveMember['reasoning_effort'] },
+      { member_id: 'ext:absent-effort', created_at: createdAt },
+      { member_id: 'ext:wrong-id-suffix', reasoning_effort: 'high' },
+    ];
+    const options = { locale: 'en', redact: identity, now } as const;
+    expect(await generateBoardSummary(board, { ...options, liveMembers })).toEqual(await generateBoardSummary(board, options));
+  });
+
   it('reports aggregate and per-model usage without double counting or zero-filling an unknown or partial cost', async () => {
     await updateBoardActivity(board, doc => {
       doc.members.push(member('ext:priced', { usage, cost_usd: 2, usage_by_model: [model('paid', { priced: true, cost_usd: 2 })] }));
@@ -133,20 +174,26 @@ describe('generateBoardSummary', () => {
     const fakeCredential = ['sk', 'NeverExposeThisFixture'].join('-');
     const prefix = 'a'.repeat(43);
     const subject = `${prefix}${confidential}😀\n| ${fakeCredential}`;
+    const owner = 'ext:unregistered'.padEnd(90, 'a');
+    const liveMembers = [{ member_id: owner, created_at: now().getTime(), reasoning_effort: 'high' }] as const;
+    await updateBoardActivity(board, doc => {
+      doc.members.push(member(owner, { created_at: now().toISOString(), model_alias: `model|${'中'.repeat(24)}` }));
+    });
     const tasks: TaskBoardSnapshot['tasks'] = Array.from({ length: 256 }, (_, index) => ({
       id: `task-${index + 1}`, revision: 1, subject: index === 0 ? subject : '中😀'.repeat(95),
-      status: 'pending', owner: 'ext:unregistered'.padEnd(90, 'a'), blocked_by: [], ready: true, write_scopes: [],
+      status: 'pending', owner, blocked_by: [], ready: true, write_scopes: [],
       review_model: 'reviewer'.padEnd(100, 'b'), max_review_rounds: 2,
       artifact_paths: [`src/${'档😀'.repeat(60)}.ts`], updated_at: now().toISOString(),
     }));
     vi.spyOn(board, 'readSnapshot').mockResolvedValue({ ...snapshot, tasks });
     const redact = vi.fn((text: string) => text.replaceAll(confidential, '!'));
-    const report = await generateBoardSummary(board, { locale: 'en', redact, now });
+    const report = await generateBoardSummary(board, { locale: 'en', redact, now, liveMembers });
     expect(redact).toHaveBeenCalledWith(subject);
     expect(report).toMatchObject({ truncated: true });
     expect(report.byte_length).toBe(Buffer.byteLength(report.markdown, 'utf8'));
     expect(report.byte_length).toBeLessThanOrEqual(65_536);
     expect(report.markdown).toContain(`| task-1 | ${prefix}!… |`);
+    expect(report.markdown).toContain(`| model&#124;${'中'.repeat(13)}… (effort: high) |`);
     expect(report.markdown).not.toMatch(/board-summary-test-marker|NeverExposeThisFixture|\p{Surrogate}|\uFFFD/u);
     expect(report.markdown).toContain('## Overview');
     expect(report.markdown).toContain('## Division & Acceptance');
@@ -185,6 +232,7 @@ it('dispatches the model and view-bound app tools with strict arguments and read
     await expect(dispatchTaskTool('team_board_summary', { ...args, format: 'pr', locale: 'en' }, signal)).resolves.toMatchObject({
       board_id: board.boardId, format: 'pr', locale: 'en', markdown: expect.stringContaining('# PR Description'),
     });
+    expect(context.currentRuntime).toBeUndefined();
     expect(await readdir(workspace)).toEqual([]);
     expect(remember).not.toHaveBeenCalled();
     expect(unarchive).not.toHaveBeenCalled();
@@ -194,11 +242,21 @@ it('dispatches the model and view-bound app tools with strict arguments and read
     expect(typeof view_token).toBe('string');
     const journal = join(workspace, context.stateDir, board.boardId, 'journal.jsonl');
     const before = await readFile(journal);
+    const filesBefore = await readdir(workspace, { recursive: true });
     const result = await dispatchUiTool('team_ui_board_summary', { view_token, format: 'handover', locale: 'zh-CN' }, signal);
     expect(result.structuredContent).toMatchObject({ board_id: board.boardId, locale: 'zh-CN', format: 'handover',
       markdown: expect.stringContaining('# 交付交接报告') });
     expect(result.content).toEqual([{ type: 'text', text: JSON.stringify(result.structuredContent) }]);
-    expect(await readFile(journal)).toEqual(before);
+    expect(context.currentRuntime).toBeUndefined();
+    expect((await readdir(workspace, { recursive: true })).sort()).toEqual(filesBefore.sort());
+    await claim('Cold external task', 'ext:worker');
+    const withTask = await readFile(journal);
+    await expect(dispatchTaskTool('team_board_summary', args, signal)).resolves.toMatchObject({
+      markdown: expect.stringContaining('| Cold external task | in_progress | ext:worker |'),
+    });
+    expect(context.currentRuntime).toBeUndefined();
+    expect((await readdir(workspace, { recursive: true })).sort()).toEqual(filesBefore);
+    expect(await readFile(journal)).toEqual(withTask);
     await expect(lstat(join(workspace, context.stateDir, board.boardId, 'activity.json'))).rejects.toMatchObject({ code: 'ENOENT' });
     await expect(dispatchUiTool('team_ui_board_summary', { view_token, board_id: 'other' }, signal)).rejects.toMatchObject({ code: 'TEAM_INVALID_ARGUMENT' });
     await expect(dispatchUiTool('team_ui_board_summary', { view_token: 'a'.repeat(43) }, signal)).rejects.toMatchObject({ code: 'TEAM_UI_VIEW_EXPIRED' });

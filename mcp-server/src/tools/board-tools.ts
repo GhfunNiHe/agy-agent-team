@@ -1,6 +1,6 @@
 import { z } from 'zod/v4';
 import { decidePlanWithPolicy, proposePlanWithPolicy, readApproval, recordReviewWithPolicy, type ApprovalHost } from '../approval-actions.js';
-import { generateBoardSummary } from '../board-summary.js';
+import { generateBoardSummary, type BoardSummaryLiveMember } from '../board-summary.js';
 import { activeReviewTaskIds } from '../review-execution.js';
 import type { TaskBoard } from '../task-board.js';
 import { normalizeArtifactPaths, toModelTaskListPage, toPlanReceipt } from '../task-view.js';
@@ -11,7 +11,7 @@ import {
   type CompactTaskView,
 } from '../types.js';
 import { boardFields, deferTool, validateExternal } from './shared.js';
-import type { ToolContext } from './context.js';
+import { createToolContext, type ToolContext } from './context.js';
 
 const reviewFields = {
   review_model: z.string().min(1).max(MAX_REVIEW_MODEL_LENGTH).describe('Independent reviewer alias.').optional(),
@@ -244,9 +244,24 @@ export function registerBoardTools(context: ToolContext) {
       }
       case 'team_board_summary': {
         const args = validated(boardSummaryArgs, rawArgs);
-        const board = await boardFor(args, signal);
-        const redact = await verifyRedactorFor(board.workspaceRoot);
-        return generateBoardSummary(board, { format: args.format, locale: args.locale, redact });
+        // Normal board lookup may run orphan recovery, even on a cold runtime.
+        const reader = createToolContext(context.server, false);
+        try {
+          const board = await reader.boardFor(args, signal);
+          context.assertActive(signal);
+          const redact = await verifyRedactorFor(board.workspaceRoot);
+          let liveMembers: readonly BoardSummaryLiveMember[] | undefined;
+          if (context.currentRuntime !== undefined) {
+            try {
+              const runtime = await context.currentRuntime;
+              const live = await runtime.status(board);
+              if ('members' in live) liveMembers = live.members;
+            } catch { /* Stay read-only if live evidence is unavailable. */ }
+          }
+          return await generateBoardSummary(board, { format: args.format, locale: args.locale, redact, liveMembers });
+        } finally {
+          await reader.closeBoards();
+        }
       }
       case 'team_task_update': {
         const args = validated(updateTaskArgs, rawArgs);

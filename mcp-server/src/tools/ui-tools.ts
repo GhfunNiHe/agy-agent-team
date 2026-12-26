@@ -6,7 +6,7 @@ import { ErrorCode, McpError, type CallToolResult, type Tool } from '@modelconte
 import { z } from 'zod/v4';
 import { APPROVAL_MODES } from '../approval.js';
 import { decideUiPlan, readApproval, reviewUiTask, saveApproval, uiPlanDecideArgs, uiTaskReviewArgs } from '../approval-actions.js';
-import { generateBoardSummary } from '../board-summary.js';
+import { generateBoardSummary, type BoardSummaryLiveMember } from '../board-summary.js';
 import { archiveBoard, isBoardArchived, isTempWorkspacePath, pickPreferredBoard, readActiveWorkspace, recentBoards, rememberActiveWorkspace, rememberBoard, sameWorkspace, scanWorkspaceBoards, type AvailableBoard } from '../ui/board-recovery.js';
 import type { TaskBoard } from '../task-board.js';
 import { normalizeBoardId, TeamError } from '../types.js';
@@ -886,7 +886,15 @@ export function registerUiTools(context: ToolContext) {
         const board = requireView(args.view_token);
         assertActive(signal);
         const redact = uiTextRedactor(await context.verifyRedactorFor(board.workspaceRoot));
-        const summary = await generateBoardSummary(board, { format: args.format, locale: args.locale, redact });
+        let liveMembers: readonly BoardSummaryLiveMember[] | undefined;
+        if (context.currentRuntime !== undefined) {
+          try {
+            const runtime = await context.currentRuntime;
+            const live = await runtime.status(board);
+            if ('members' in live) liveMembers = live.members;
+          } catch { /* Stay read-only if live evidence is unavailable. */ }
+        }
+        const summary = await generateBoardSummary(board, { format: args.format, locale: args.locale, redact, liveMembers });
         return uiResult({ ...summary });
       }
       case 'team_ui_get_snapshot': {

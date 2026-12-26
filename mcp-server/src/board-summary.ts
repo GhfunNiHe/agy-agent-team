@@ -1,4 +1,6 @@
 import { readBoardActivity, type ActivityMember, type ActivityModelUsage, type ActivityUsage } from './activity.js';
+import type { ReasoningEffort } from './external/config.js';
+import { reasoningEffortOf } from './external/member-capabilities.js';
 import { conservativeRedact, REDACTED, redactCredentialShapes } from './external/redaction-shapes.js';
 import { sliceSurrogateSafe } from './external/utf16-slice.js';
 import type { TaskBoard } from './task-board.js';
@@ -6,6 +8,11 @@ import type { CompactTaskView } from './types.js';
 
 export type BoardSummaryFormat = 'handover' | 'pr';
 export type BoardSummaryLocale = 'zh-CN' | 'en';
+export interface BoardSummaryLiveMember {
+  readonly member_id: string;
+  readonly created_at?: number;
+  readonly reasoning_effort?: ReasoningEffort;
+}
 export interface BoardSummaryResult {
   board_id: string;
   format: BoardSummaryFormat;
@@ -113,10 +120,11 @@ function fitSections(sections: Section[], notice: string): string {
   return renderSections(kept) + notice;
 }
 
-/** Deterministic Markdown from journal and activity projections; never initializes a board. */
+/** Deterministic Markdown from journal, activity, and optional live member evidence; never initializes a board. */
 export async function generateBoardSummary(board: TaskBoard, options: {
   format?: BoardSummaryFormat;
   locale?: BoardSummaryLocale;
+  liveMembers?: readonly BoardSummaryLiveMember[];
   redact: (text: string) => string;
   now?: () => Date;
 }): Promise<BoardSummaryResult> {
@@ -152,7 +160,7 @@ export async function generateBoardSummary(board: TaskBoard, options: {
     const evidence = aliases.flatMap(alias => alias === undefined ? [] : [safe(alias)])
       .filter(alias => alias && !alias.includes(REDACTED) && !/^(?:unknown|未知)$/iu.test(alias));
     return {
-      id: safe(member.member_id), label: safe(member.label), memberId: member.member_id,
+      id: safe(member.member_id), label: safe(member.label), memberId: member.member_id, createdAt: member.created_at,
       model: [...new Set(evidence)].join(', '),
       usage: member.usage ?? (models.length ? sumTokens(models) : undefined),
       price: memberPrice(member, models),
@@ -160,6 +168,7 @@ export async function generateBoardSummary(board: TaskBoard, options: {
     };
   });
   const byMember = new Map(memberData.map(member => [member.memberId, member]));
+  const liveByMember = new Map(options.liveMembers?.map(member => [member.member_id, member]));
   let accepted = 0;
   const tasks = snapshot.tasks.map(task => {
     taskCounts[task.status] += 1;
@@ -168,7 +177,18 @@ export async function generateBoardSummary(board: TaskBoard, options: {
     if (task.accepted === true) accepted += 1;
     // Only an exact recorded member ID can identify the executor's model. The
     // activity document is member-level evidence, not task-level attribution.
-    const model = task.owner === null ? '' : byMember.get(task.owner)?.model ?? '';
+    const activityMember = task.owner === null ? undefined : byMember.get(task.owner);
+    const model = activityMember?.model ?? '';
+    const liveMember = task.owner === null ? undefined : liveByMember.get(task.owner);
+    let effort: ReasoningEffort | undefined;
+    if (liveMember !== undefined) {
+      // An existing activity record may belong to a previous spawn of this ID.
+      const generation = activityMember?.createdAt === undefined ? Number.NaN : Date.parse(activityMember.createdAt);
+      if (activityMember === undefined
+        || (Number.isFinite(generation) && Number.isFinite(liveMember.created_at) && generation === liveMember.created_at)) {
+        effort = reasoningEffortOf(liveMember.reasoning_effort);
+      }
+    }
     const check = verification(task);
     const reasons: string[] = [];
     if (task.status !== 'completed') reasons.push(task.status);
@@ -177,7 +197,7 @@ export async function generateBoardSummary(board: TaskBoard, options: {
     if (check !== 'pass') reasons.push(check === 'fail' ? t('验证失败', 'verification failed') : t('未验证', 'unverified'));
     if (!model) reasons.push(t('模型未知', 'model unknown'));
     return {
-      task, id: safe(task.id), subject: safe(task.subject), owner: task.owner === null ? '' : safe(task.owner), model,
+      task, id: safe(task.id), subject: safe(task.subject), owner: task.owner === null ? '' : safe(task.owner), model, effort,
       check, review, reviewer: task.review_model === undefined ? '' : safe(task.review_model), reasons,
       artifacts: (task.artifact_paths ?? []).map(safe).join(', '),
     };
@@ -220,8 +240,9 @@ export async function generateBoardSummary(board: TaskBoard, options: {
       + `${t('模型来自成员活动记录，并非单项任务的模型归属。', 'Models are recorded member activity, not per-task attribution.')}\n\n`
       + table(t('任务 ID', 'Task ID'), t('主题', 'Subject'), t('状态', 'Status'), t('执行者', 'Executor'), t('模型', 'Model'),
         t('命令验证', 'Command verification'), t('独立审查', 'Independent review'), t('产物路径', 'Artifact paths'));
-    const divisionRows = tasks.map(({ task, id, subject, owner, model, check, review, reviewer, artifacts }) => row(
-      cell(id), cell(subject), task.status, cell(owner, unknown), cell(model, unknown),
+    const divisionRows = tasks.map(({ task, id, subject, owner, model, effort, check, review, reviewer, artifacts }) => row(
+      cell(id), cell(subject), task.status, cell(owner, unknown),
+      effort === undefined ? cell(model, unknown) : `${cell(model, unknown)} (${t('档位', 'effort')}: ${effort})`,
       `${{ pass: t('通过', 'pass'), fail: t('失败', 'fail'), unknown, none }[check]} (${t('尝试', 'attempts')}: ${task.verify_attempts ?? 0}, ${t('失败', 'failures')}: ${task.verify_total_failures ?? task.verify_failures ?? 0})`,
       review === 'not_required' && !reviewer ? noReview : [cell(reviewer, unknown),
         `${t('轮次', 'rounds')}: ${task.review_rounds ?? 0}/${task.max_review_rounds ?? unknown}`,

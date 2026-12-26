@@ -221,7 +221,19 @@ it('starts CLI and stdio without exporting schemas; caches the exact 61 schemas 
     expect(new Set(first.tools.map(tool => tool.name)).size).toBe(61);
     expect(first.tools.filter(tool => (tool._meta?.ui as { visibility?: string[] } | undefined)?.visibility?.[0] === 'app')).toHaveLength(45);
     const summaryTools = new Map([['team_board_summary', 'model'], ['team_ui_board_summary', 'app']]);
-    expect(digest(first.tools.filter(tool => !summaryTools.has(tool.name)))).toBe(EAGER_TOOL_DIGEST);
+    const switchModel = first.tools.find(tool => tool.name === 'team_ui_member_switch_model');
+    expect(switchModel?.inputSchema.properties?.reasoning_effort).toEqual({
+      type: 'string', enum: ['off', 'low', 'medium', 'high', 'xhigh', 'max'],
+    });
+    expect(switchModel?.inputSchema.required ?? []).not.toContain('reasoning_effort');
+    const legacyTools = first.tools.filter(tool => !summaryTools.has(tool.name)).map(tool => {
+      if (tool !== switchModel) return tool;
+      const properties = { ...tool.inputSchema.properties };
+      delete properties.reasoning_effort;
+      return { ...tool, inputSchema: { ...tool.inputSchema, properties } };
+    });
+    expect(legacyTools).toHaveLength(59);
+    expect(digest(legacyTools)).toBe(EAGER_TOOL_DIGEST);
     for (const [name, visibility] of summaryTools) {
       expect(first.tools.find(tool => tool.name === name)).toMatchObject({
         annotations: { readOnlyHint: true }, _meta: { ui: { visibility: [visibility] } },
