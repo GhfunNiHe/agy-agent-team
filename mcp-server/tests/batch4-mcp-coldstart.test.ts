@@ -19,6 +19,7 @@ const root = fileURLToPath(new URL('../../', import.meta.url));
 const modelEntry = fileURLToPath(new URL('../src/external/model-factory.ts', import.meta.url));
 // Captured from the eager ListTools definitions before Batch 4. Normalize object
 // key order, but preserve tool/enum order, defaults, annotations and all metadata.
+// Later additions are asserted explicitly, outside the legacy digest.
 const EAGER_TOOL_DIGEST = 'a118fdcc4d2da7c8c69f025a5097a36be5f7946670855270cdf99f0f3466db1b';
 const protocols = [
   ['openai-completions', 'openai'], ['openai-responses', 'openai'],
@@ -148,7 +149,7 @@ function digest(tools: Tool[]) {
   )).digest('hex');
 }
 
-it('starts CLI and stdio without exporting schemas; caches the exact 59 schemas on first ListTools', async () => {
+it('starts CLI and stdio without exporting schemas; caches the exact 61 schemas on first ListTools', async () => {
   const cli = launch(['--board', 'list', scratch, 'coldstart-cli']);
   let output = '';
   cli.stdout.setEncoding('utf8').on('data', text => { output += text; });
@@ -216,12 +217,33 @@ it('starts CLI and stdio without exporting schemas; caches the exact 59 schemas 
     const first = await rpc<{ tools: Tool[] }>('tools/list');
     const firstMs = performance.now() - firstStart;
     const listed = await stats();
-    expect(first.tools).toHaveLength(59);
-    expect(new Set(first.tools.map(tool => tool.name)).size).toBe(59);
-    expect(first.tools.filter(tool => (tool._meta?.ui as { visibility?: string[] } | undefined)?.visibility?.[0] === 'app')).toHaveLength(44);
-    expect(digest(first.tools)).toBe(EAGER_TOOL_DIGEST);
-    expect(listed.hits['schema:json']).toBe(59);
-    expect(listed.hits['schema:parse']).toBe(59);
+    expect(first.tools).toHaveLength(61);
+    expect(new Set(first.tools.map(tool => tool.name)).size).toBe(61);
+    expect(first.tools.filter(tool => (tool._meta?.ui as { visibility?: string[] } | undefined)?.visibility?.[0] === 'app')).toHaveLength(45);
+    const summaryTools = new Map([['team_board_summary', 'model'], ['team_ui_board_summary', 'app']]);
+    const switchModel = first.tools.find(tool => tool.name === 'team_ui_member_switch_model');
+    expect(switchModel?.inputSchema.properties?.reasoning_effort).toEqual({
+      type: 'string', enum: ['off', 'low', 'medium', 'high', 'xhigh', 'max'],
+    });
+    expect(switchModel?.inputSchema.required ?? []).not.toContain('reasoning_effort');
+    const legacyTools = first.tools.filter(tool => !summaryTools.has(tool.name)).map(tool => {
+      if (tool !== switchModel) return tool;
+      const properties = { ...tool.inputSchema.properties };
+      delete properties.reasoning_effort;
+      return { ...tool, inputSchema: { ...tool.inputSchema, properties } };
+    });
+    expect(legacyTools).toHaveLength(59);
+    expect(digest(legacyTools)).toBe(EAGER_TOOL_DIGEST);
+    for (const [name, visibility] of summaryTools) {
+      expect(first.tools.find(tool => tool.name === name)).toMatchObject({
+        annotations: { readOnlyHint: true }, _meta: { ui: { visibility: [visibility] } },
+        inputSchema: { additionalProperties: false, properties: {
+          format: { enum: ['handover', 'pr'] }, locale: { enum: ['zh-CN', 'en'] },
+        } },
+      });
+    }
+    expect(listed.hits['schema:json']).toBe(61);
+    expect(listed.hits['schema:parse']).toBe(61);
     const secondStart = performance.now();
     const second = await rpc<{ tools: Tool[] }>('tools/list');
     const secondMs = performance.now() - secondStart;
@@ -234,7 +256,7 @@ it('starts CLI and stdio without exporting schemas; caches the exact 59 schemas 
     expect(mcp.stderr()).toBe('');
     console.info(`Cold-start comparison: --board ${cliStats.elapsed.toFixed(1)} ms (0 schemas); ` +
       `MCP initialize ${started.elapsed.toFixed(1)} ms (0 schemas); ` +
-      `ListTools first ${firstMs.toFixed(1)} ms (59 conversions) vs cached ${secondMs.toFixed(1)} ms (0 additional).`);
+      `ListTools first ${firstMs.toFixed(1)} ms (61 conversions) vs cached ${secondMs.toFixed(1)} ms (0 additional).`);
   } finally {
     lines.close();
     if (mcp.child.exitCode === null) mcp.child.kill();
