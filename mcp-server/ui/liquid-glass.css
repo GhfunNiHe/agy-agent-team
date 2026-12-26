@@ -431,3 +431,23 @@
 @media (min-resolution: 4dppx) {
   :root select::picker-icon, :root select::picker(select) { transition: none !important; }
 }
+
+/* v1.3.0: member-resume-effort */
+:root[data-surface="solid-minimal"] :is(.member-budget-grant, .member-budget-fields input, .member-effort-select),
+:root[data-lg-transparency="reduced"] :is(.member-budget-grant, .member-budget-fields input, .member-effort-select) { background: var(--bg-panel); box-shadow: none; backdrop-filter: none; -webkit-backdrop-filter: none; }
+@media (prefers-reduced-transparency: reduce) {
+  :root :is(.member-budget-grant, .member-budget-fields input, .member-effort-select) { background: var(--bg-panel); box-shadow: none; backdrop-filter: none; -webkit-backdrop-filter: none; }
+}
+:root[data-lg-motion="reduced"] :is(.member-budget-grant, .member-budget-grant *, .member-effort-select) { animation: none; transition: none; }
+@media (prefers-reduced-motion: reduce) {
+  :root :is(.member-budget-grant, .member-budget-grant *, .member-effort-select) { animation: none; transition: none; }
+}
+:root[data-lg-contrast="high"] :is(.member-budget-grant, .member-budget-fields input, .member-effort-select) { border-color: var(--ink); }
+@media (prefers-contrast: more) {
+  :root :is(.member-budget-grant, .member-budget-fields input, .member-effort-select) { border-color: var(--ink); }
+}
+@media (forced-colors: active) {
+  :root :is(.member-budget-grant, .member-budget-fields input, .member-effort-select) { background: Canvas; border-color: CanvasText; color: CanvasText; box-shadow: none; }
+  :root :is(.member-budget-windows, .member-budget-error) { color: CanvasText; }
+  :root .member-budget-error { text-decoration: underline; }
+}

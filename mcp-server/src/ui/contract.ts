@@ -123,6 +123,7 @@ export interface UiUsage {
   cache_write_tokens?: number;
 }
 
+/** Live budget grant, prompt-window usage and effort are inherited from MemberRuntimeEvidence. */
 export interface UiNode extends MemberContinuationEvidence, MemberRuntimeEvidence {
   id: string;
   label: string;
